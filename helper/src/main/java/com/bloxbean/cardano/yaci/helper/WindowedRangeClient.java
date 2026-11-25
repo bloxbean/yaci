@@ -47,6 +47,9 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     private volatile AcceptVersion acceptedVersion;
     private volatile int lastKeepAliveResponseCookie;
     private volatile long lastKeepAliveResponseTime;
+    /** Runs on the loop just before D4c asks for direct delivery; tests put a barrier there. */
+    volatile Runnable beforeDirectGrant = () -> {
+    };
 
     /**
      * @param listener the start's listener chain, as {@code BlockfetchAgent} would call it
@@ -271,7 +274,7 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     }
 
     @Override
-    public boolean reserve(long bytes, WindowedRange waiting) {
+    public DeliveryQueue.Grant reserve(long bytes, WindowedRange waiting) {
         return queue.reserve(bytes, () -> lifecycle.execute(() -> {
             if (active() == waiting)
                 waiting.roomAgain();
@@ -292,7 +295,8 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     }
 
     @Override
-    public boolean deliverDirectlyIfDrained() {
+    public DeliveryQueue.Grant deliverDirectlyIfDrained() {
+        beforeDirectGrant.run();
         return queue.deliverDirectlyIfDrained();
     }
 

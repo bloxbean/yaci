@@ -82,13 +82,22 @@ class EndorserBlockResolverTest {
 
     @Test
     void theResolverReportsTheEndorserBlockTransactionsBytesAsReceivedWithTheCborFlagsOff() throws Exception {
-        Block complete = completeBlock(announcement, deadline(5_000));
+        cache.put(certifying.getHeader().getHeaderBody().getPrevHash(), point.getSlot(), announcement);
+        CompleteBlockAssembler.Completed completed = resolver.completeCounted(certifying, null, deadline(5_000));
 
         long received = transactions.stream().mapToLong(tx -> tx.length).sum();
-        assertThat(complete.getTransactionBodies()).allMatch(body -> body.getCbor() == null); //the flags are off
+        assertThat(completed.block().getTransactionBodies()).allMatch(body -> body.getCbor() == null); //flags off
         assertThat(received).isPositive();
-        assertThat(resolver.transactionBytes(complete)).isEqualTo(received);
-        assertThat(resolver.transactionBytes(certifying)).as("not the block it completed").isZero();
+        assertThat(completed.transactionBytes()).isEqualTo(received);
+    }
+
+    @Test
+    void neitherEndorserBlockSourceKeepsACompletedBlock() {
+        for (Class<?> source : List.of(EndorserBlockResolver.class, PooledEndorserBlockSource.class)) {
+            assertThat(java.util.Arrays.stream(source.getDeclaredFields()).map(java.lang.reflect.Field::getType))
+                    .as(source.getSimpleName() + " has no field that could hold a block")
+                    .doesNotContain(Block.class, CompleteBlockAssembler.Completed.class, Object.class);
+        }
     }
 
     @Test

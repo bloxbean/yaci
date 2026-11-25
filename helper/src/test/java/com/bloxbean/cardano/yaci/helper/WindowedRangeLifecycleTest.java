@@ -157,6 +157,36 @@ class WindowedRangeLifecycleTest {
     }
 
     @Test
+    void aStopBetweenD4csLastChecksAndItsDirectGrantWritesNoRequest() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(20);
+        peer.select(c);
+        wrongBlockAt9(c, FakeRangePeer.Ending.BATCH_DONE);
+        DeliveryQueue queue = new DeliveryQueue(listener, 32L << 20);
+        client = new WindowedRangeClient("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
+                RangeSettings.of(3, 4, 2L * 1024 * 1024),
+                com.bloxbean.cardano.yaci.core.network.NodeClientConfig.builder()
+                        .initialRetryDelayMs((int) RECONNECT_MILLIS).build(),
+                new BlockFetchAgentListenerAdapter(queue), queue, () -> false,
+                new StartConnection.Timings(StartConnection.Timings.DEFAULT.promotionMillis(),
+                        HANDSHAKE_TIMEOUT_MILLIS));
+        CountDownLatch atGrant = new CountDownLatch(1);
+        client.beforeDirectGrant = () -> { //on the loop: the range passed its liveness checks, the grant follows
+            queue.close(); //stop(), as SyncControl does it
+            client.shutdown();
+            atGrant.countDown();
+        };
+        DeliveryQueue.startingOnThisThread(client::start);
+
+        client.fetch(c.get(0).point(), c.get(19).point());
+        assertThat(atGrant.await(20, TimeUnit.SECONDS)).isTrue();
+        waitUntil(() -> client.lifecycle().isTerminated(), 10_000);
+
+        assertThat(peer.connections.get()).as("D4c's fresh connection was up").isEqualTo(2);
+        assertThat(peer.received.stream().filter(r -> r.connection() == 2 && r.protocol() == 3))
+                .as("no BlockFetch request on it").isEmpty();
+    }
+
+    @Test
     void aStopDuringTheReplacementGapLeavesNoConnection() throws Exception {
         List<RangeTestBlock> c = WindowedRangeTest.chain(20);
         peer.select(c);

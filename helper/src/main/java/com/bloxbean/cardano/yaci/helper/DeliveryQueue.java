@@ -99,6 +99,13 @@ final class DeliveryQueue implements BlockChainDataListener {
     private enum Closure {OPEN, HALTED, CLOSED}
 
     /**
+     * The answer to a request for credit or for direct delivery: {@code GRANTED}; {@code WAIT}, not now (a wake-up
+     * is arranged); {@code CLOSED}, never: the start is stopped, replaced or halted, so nothing is written and no
+     * wait is registered.
+     */
+    enum Grant {GRANTED, WAIT, CLOSED}
+
+    /**
      * One callback, in order. {@code passesRetirement}: a close's {@code onDisconnect}; {@code ends}: the range a
      * terminal callback ends.
      */
@@ -129,6 +136,8 @@ final class DeliveryQueue implements BlockChainDataListener {
     };
     private volatile Consumer<Throwable> markerFailure = e -> log.warn("A listener callback failed", e);
     private final AtomicLong drainRuns = new AtomicLong();
+    /** Runs the gate's idle notification of an ended drain; tests put a barrier before it. */
+    volatile Consumer<Runnable> idleHook = Runnable::run;
 
     /** @param budget the credit: queued and reserved bytes up to which requests are admitted (D5) */
     DeliveryQueue(BlockChainDataListener listener, long budget) {
@@ -212,19 +221,19 @@ final class DeliveryQueue implements BlockChainDataListener {
 
     /**
      * Reserves {@code bytes} of credit for a request (D5), or, in the same step, registers {@code whenRoom} to run
-     * once that much credit can be had. Granted when nothing is queued or reserved, or when the credit stays within
-     * the budget. Never waits.
-     *
-     * @return true if reserved
+     * once that much credit can be had. Granted when the queue is empty with nothing reserved, or when the credit
+     * stays within the budget. Never waits.
      */
-    synchronized boolean reserve(long bytes, Runnable whenRoom) {
+    synchronized Grant reserve(long bytes, Runnable whenRoom) {
+        if (closure != Closure.OPEN)
+            return Grant.CLOSED;
         if (fits(bytes)) {
             charged = Math.addExact(charged, bytes);
-            return true;
+            return Grant.GRANTED;
         }
         onRoom = whenRoom;
         roomFor = bytes;
-        return false;
+        return Grant.WAIT;
     }
 
     /** Returns reserved credit: its request was answered, or abandoned. */
@@ -240,6 +249,8 @@ final class DeliveryQueue implements BlockChainDataListener {
     /** Runs {@code task} once every queued entry was delivered and no drain runs (now, or on the drain). */
     void whenDrained(Runnable task) {
         synchronized (this) {
+            if (closure != Closure.OPEN)
+                return; //closed: no more waits
             if (!drained()) {
                 onDrained = task;
                 return;
@@ -249,17 +260,17 @@ final class DeliveryQueue implements BlockChainDataListener {
     }
 
     /**
-     * D4c (ADR 0018 D4c entry): if the queue is drained, delivery becomes direct from now on, in the same step: at
-     * once, on the calling thread, as today's path. Otherwise nothing changes. (A closed queue admits nothing, direct
-     * or not.)
-     *
-     * @return true if delivery is now direct
+     * D4c (ADR 0018 D4c entry): if the queue is open and drained, delivery becomes direct from now on, in the same
+     * step: at once, on the calling thread, as today's path. {@code WAIT}: not drained yet; {@code CLOSED}: D4c must
+     * not start.
      */
-    synchronized boolean deliverDirectlyIfDrained() {
+    synchronized Grant deliverDirectlyIfDrained() {
+        if (closure != Closure.OPEN)
+            return Grant.CLOSED;
         if (!drained())
-            return false;
+            return Grant.WAIT;
         direct = true;
-        return true;
+        return Grant.GRANTED;
     }
 
     /** A range starts: its callbacks go through the queue (only D4c delivers directly). */
@@ -276,6 +287,7 @@ final class DeliveryQueue implements BlockChainDataListener {
             return;
         closure = Closure.HALTED;
         haltedAfter = nextSeq - 1;
+        onRoom = null; //halted: no window is requested any more
     }
 
     /**
@@ -283,7 +295,6 @@ final class DeliveryQueue implements BlockChainDataListener {
      * goes at once, and a halt's position no longer counts. A close's {@code onDisconnect} still passes.
      */
     void close() {
-        Runnable room;
         synchronized (this) {
             closure = Closure.CLOSED;
             haltedAfter = -1;
@@ -293,9 +304,9 @@ final class DeliveryQueue implements BlockChainDataListener {
                 charged = Math.max(0, charged - entry.bytes());
                 return true;
             });
-            room = takeRoomTask();
+            onRoom = null; //a held request is never woken: it will not be sent
+            onDrained = null;
         }
-        runQuietly(room);
     }
 
     /** The drain runs started so far (tests: a busy start gives up its pool thread per quantum). */
@@ -309,8 +320,9 @@ final class DeliveryQueue implements BlockChainDataListener {
         return entries.isEmpty() && !scheduled;
     }
 
+    /** Within the budget; or nothing at all queued or reserved, which admits one request of any size. */
     private boolean fits(long bytes) {
-        return charged == 0 || (bytes <= budget && charged <= budget - bytes);
+        return charged == 0 && entries.isEmpty() || bytes <= budget && charged <= budget - bytes;
     }
 
     /** Under the lock: may this entry still be delivered? */
@@ -413,7 +425,7 @@ final class DeliveryQueue implements BlockChainDataListener {
         if (more)
             schedule();
         else
-            gate.idle(this); //a turn kept for this queue, which has nothing to deliver, passes on
+            idleHook.accept(() -> gate.idle(this)); //a turn kept for this queue, with nothing to deliver, passes on
         runQuietly(drained);
     }
 
@@ -659,18 +671,24 @@ final class DeliveryQueue implements BlockChainDataListener {
         }
 
         /**
-         * {@code queue}'s drain ended with nothing to deliver. If its turn was kept for it (its backlog was pruned
-         * meanwhile), the turn passes on to the next waiting start.
+         * {@code queue}'s drain ended with nothing to deliver. If the turn is kept for it and it still has nothing to
+         * deliver (its backlog was pruned), the turn passes on to the next waiting start. The backlog is read under
+         * this lock, then the queue's (the one lock order), so a grant made after the drain ended stays with it.
          */
         void idle(DeliveryQueue queue) {
             DeliveryQueue next;
             synchronized (this) {
-                if (holder != queue || inside)
-                    return;
+                if (holder != queue || inside || queue.hasEntries())
+                    return; //a backlog that arrived meanwhile keeps the turn: its drain enters with it
                 next = passTurn();
             }
             if (next != null)
                 next.schedule();
+        }
+
+        /** The starts waiting (tests). */
+        synchronized int waiting() {
+            return waiting.size();
         }
 
         /** Under the lock: the gate goes to the first waiting start, kept for it; null if none waits. */

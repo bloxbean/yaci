@@ -16,6 +16,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.bloxbean.cardano.yaci.helper.EndorserBlockResolverTest.waitUntil;
+import static com.bloxbean.cardano.yaci.helper.DeliveryQueue.Grant.CLOSED;
+import static com.bloxbean.cardano.yaci.helper.DeliveryQueue.Grant.GRANTED;
+import static com.bloxbean.cardano.yaci.helper.DeliveryQueue.Grant.WAIT;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** {@link DeliveryQueue} on its own: the gate's turns, terminal identity, throwables, halt position, pruning. */
@@ -162,8 +165,8 @@ class DeliveryQueueUnitTest {
         assertThat(stopping.blocked.await(10, TimeUnit.SECONDS)).isTrue();
         stopQueue.onRollback(slot(2));
         stopQueue.close(); //stop(): no callback is admitted after it returns
-        assertThat(stopQueue.reserve(BUDGET, () -> {
-        })).as("the backlog's credit is back at once").isTrue();
+        assertThat(stopQueue.reserve(1, () -> {
+        })).as("a closed queue grants nothing").isEqualTo(CLOSED);
         stopping.release.countDown();
         Thread.sleep(300);
         assertThat(stopping.slots).containsExactly(1L);
@@ -240,15 +243,15 @@ class DeliveryQueueUnitTest {
         DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
         }, 1_000);
         AtomicInteger woken = new AtomicInteger();
-        assertThat(queue.reserve(600, woken::incrementAndGet)).isTrue();
+        assertThat(queue.reserve(600, woken::incrementAndGet)).isEqualTo(GRANTED);
         assertThat(queue.reserve(500, woken::incrementAndGet)).as("0 < charged < budget, and it does not fit")
-                .isFalse();
+                .isEqualTo(WAIT);
         assertThat(woken.get()).as("refused: not run at once").isZero();
         queue.release(50); //550 charged: 500 still does not fit
         assertThat(woken.get()).isZero();
         queue.release(50); //500 charged: it fits
         assertThat(woken.get()).isEqualTo(1);
-        assertThat(queue.reserve(500, woken::incrementAndGet)).isTrue();
+        assertThat(queue.reserve(500, woken::incrementAndGet)).isEqualTo(GRANTED);
         queue.release(5_000);
         assertThat(woken.get()).as("woken once").isEqualTo(1);
     }
@@ -266,7 +269,7 @@ class DeliveryQueueUnitTest {
         DeliveryQueue.withEndorserBlockBytes(6_000_000, () -> queue.onBlock(Era.Babbage, block, List.of()));
 
         assertThat(queue.reserve(5_000_000, () -> {
-        })).as("6 MB of EB transactions are held").isFalse();
+        })).as("6 MB of EB transactions are held").isEqualTo(WAIT);
         busy.release.countDown();
     }
 
@@ -334,13 +337,14 @@ class DeliveryQueueUnitTest {
         DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
         }, 1_000);
         AtomicInteger room = new AtomicInteger();
-        assertThat(queue.reserve(5_000, room::incrementAndGet)).as("an empty queue admits one request").isTrue();
-        assertThat(queue.reserve(1, room::incrementAndGet)).isFalse();
+        assertThat(queue.reserve(5_000, room::incrementAndGet)).as("an empty queue admits one request")
+                .isEqualTo(GRANTED);
+        assertThat(queue.reserve(1, room::incrementAndGet)).isEqualTo(WAIT);
         queue.release(5_000);
         assertThat(room.get()).isEqualTo(1);
-        assertThat(queue.reserve(600, room::incrementAndGet)).isTrue();
-        assertThat(queue.reserve(400, room::incrementAndGet)).isTrue();
-        assertThat(queue.reserve(1, room::incrementAndGet)).isFalse();
+        assertThat(queue.reserve(600, room::incrementAndGet)).isEqualTo(GRANTED);
+        assertThat(queue.reserve(400, room::incrementAndGet)).isEqualTo(GRANTED);
+        assertThat(queue.reserve(1, room::incrementAndGet)).isEqualTo(WAIT);
     }
 
     @Test
@@ -358,8 +362,9 @@ class DeliveryQueueUnitTest {
             }
 
             @Override
-            public long transactionBytes(Block complete) {
-                return 6_000_000;
+            public CompleteBlockAssembler.Completed completeCounted(Block block, Point knownParent,
+                                                                   AttemptDeadline deadline) {
+                return new CompleteBlockAssembler.Completed(block, 6_000_000);
             }
         };
         CompleteBlockAssembler assembler = new CompleteBlockAssembler(queue, new EbAnnouncementCache(), source, false,
@@ -369,7 +374,81 @@ class DeliveryQueueUnitTest {
         assembler.onBlock(Era.Conway, certifying, List.of());
 
         assertThat(queue.reserve(5_000_000, () -> {
-        })).as("the 6 MB the resolver received are held with the block").isFalse();
+        })).as("the 6 MB the resolver received are held with the block").isEqualTo(WAIT);
         busy.release.countDown();
+    }
+
+    // ---- review round 7 ----
+
+    @Test
+    void anOversizedRequestWaitsForQueuedMarkersAndIsWokenByTheLastOnesRemoval() throws Exception {
+        Slots listener = new Slots();
+        listener.blockAt = 1;
+        DeliveryQueue queue = new DeliveryQueue(listener, 1_000);
+        queue.onRollback(slot(1)); //being delivered: blocked
+        assertThat(listener.blocked.await(10, TimeUnit.SECONDS)).isTrue();
+        queue.onRollback(slot(2)); //a marker still queued: nothing charged, but the queue is not empty
+        AtomicInteger woken = new AtomicInteger();
+
+        assertThat(queue.reserve(5_000, woken::incrementAndGet)).as("larger than the budget, markers queued")
+                .isEqualTo(WAIT);
+        listener.release.countDown();
+        waitUntil(() -> woken.get() == 1, 10_000);
+        assertThat(queue.reserve(5_000, woken::incrementAndGet)).as("the queue is empty now").isEqualTo(GRANTED);
+    }
+
+    @Test
+    void aClosedQueueGrantsNeitherCreditNorDirectDeliveryAndWakesNoHeldRequest() {
+        DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
+        }, 1_000);
+        AtomicInteger woken = new AtomicInteger();
+        assertThat(queue.reserve(900, woken::incrementAndGet)).isEqualTo(GRANTED);
+        assertThat(queue.reserve(900, woken::incrementAndGet)).isEqualTo(WAIT);
+
+        queue.close();
+        queue.release(900);
+
+        assertThat(woken.get()).as("the held request is not woken").isZero();
+        assertThat(queue.reserve(1, woken::incrementAndGet)).isEqualTo(CLOSED);
+        assertThat(queue.deliverDirectlyIfDrained()).isEqualTo(CLOSED);
+        AtomicInteger drained = new AtomicInteger();
+        queue.whenDrained(drained::incrementAndGet);
+        assertThat(drained.get()).as("no wait registered or run").isZero();
+    }
+
+    @Test
+    void aGrantMadeAfterADrainEndedStaysWithThatStart() throws Exception {
+        Slots listener = new Slots();
+        DeliveryQueue a = new DeliveryQueue(listener, BUDGET);
+        DeliveryQueue c = new DeliveryQueue(listener, BUDGET);
+        DeliveryQueue x = new DeliveryQueue(listener, BUDGET); //holds the gate, from the test, with no entries
+        DeliveryQueue.Gate gate = DeliveryQueue.Gate.of(listener);
+        CountDownLatch done = new CountDownLatch(1);
+        a.idleHook = idle -> { //a's drain ended empty; its idle notification has not run yet
+            a.idleHook = Runnable::run;
+            assertThat(gate.enterOrWait(x)).isTrue();
+            a.onRollback(slot(11)); //a's backlog, and a new drain that waits at the gate
+            waitUntilQuietly(() -> gate.waiting() == 1);
+            c.onRollback(slot(21));
+            waitUntilQuietly(() -> gate.waiting() == 2);
+            synchronized (gate) { //a's new drain cannot enter before the stale notification has run
+                gate.exit(x); //the turn is kept for a, first in line
+                idle.run(); //stale: a has a backlog now
+            }
+            done.countDown();
+        };
+        a.onRollback(slot(10));
+        assertThat(done.await(10, TimeUnit.SECONDS)).isTrue();
+        waitUntil(() -> listener.slots.size() == 3, 10_000);
+
+        assertThat(listener.slots).containsExactly(10L, 11L, 21L);
+    }
+
+    private static void waitUntilQuietly(java.util.function.BooleanSupplier condition) {
+        try {
+            waitUntil(condition, 10_000);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
     }
 }

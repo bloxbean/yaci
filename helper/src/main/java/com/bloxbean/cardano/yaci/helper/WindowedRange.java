@@ -70,9 +70,10 @@ final class WindowedRange {
 
         /**
          * Reserves credit for a window's bytes before it is requested (D5), or, in the same step, arranges a call of
-         * {@link #roomAgain()} on the loop once that much credit can be had. Never waits.
+         * {@link #roomAgain()} on the loop once that much credit can be had ({@code WAIT}). {@code CLOSED}: the start
+         * is retired; nothing is requested. Never waits.
          */
-        boolean reserve(long bytes, WindowedRange range);
+        DeliveryQueue.Grant reserve(long bytes, WindowedRange range);
 
         /** Returns credit: the reserved bytes arrived, or were abandoned. */
         void release(long bytes);
@@ -80,8 +81,11 @@ final class WindowedRange {
         /** Calls {@link #drainedForD4c(int)} on the loop once the delivery queue delivered everything. */
         void whenDrained(WindowedRange range, int generation);
 
-        /** If the delivery queue is drained, delivery becomes direct (D4c, as today's path), in the same step. */
-        boolean deliverDirectlyIfDrained();
+        /**
+         * If the delivery queue is open and drained, delivery becomes direct (D4c, as today's path), in the same step.
+         * {@code WAIT}: not drained yet; {@code CLOSED}: the start is retired, D4c must not start.
+         */
+        DeliveryQueue.Grant deliverDirectlyIfDrained();
 
         /** A range starts: its callbacks go through the delivery queue. */
         void deliverThroughQueue();
@@ -446,8 +450,9 @@ final class WindowedRange {
                 sizes[i] = header.bodySize() > 0 ? header.bodySize() : byronBlockBytes();
                 bytes += sizes[i];
             }
-            if (!connection.reserve(bytes, this)) { //credit first (D5): the request waits for it, no thread does
-                heldWindow = headers;
+            DeliveryQueue.Grant credit = connection.reserve(bytes, this); //credit first (D5); no thread waits
+            if (credit != DeliveryQueue.Grant.GRANTED) {
+                heldWindow = credit == DeliveryQueue.Grant.WAIT ? headers : null; //CLOSED: never requested
                 return;
             }
             reserved += bytes;
@@ -558,18 +563,20 @@ final class WindowedRange {
 
     /**
      * On the loop, the queue drained: D4c starts on this range's connection, if it is still the start's current one
-     * and the wait was not invalidated by a loss. Switching delivery to direct and sending the request are one step;
-     * if the queue is no longer drained, the range waits again. Otherwise it stays in {@code D4C_ENTRY}, and the
-     * next connection enters D4c.
+     * and the wait was not invalidated by a loss. Switching delivery to direct and sending the request are one step,
+     * granted only while the queue is open: a start stopped after the checks above sends nothing. If the queue is no
+     * longer drained, the range waits again. Otherwise it stays in {@code D4C_ENTRY}, and the next connection enters
+     * D4c.
      */
     void drainedForD4c(int gen) {
         if (gen != generation || state != State.D4C_ENTRY || !live() || link == null || !connection.isCurrent(link))
             return;
-        if (!connection.deliverDirectlyIfDrained()) {
-            connection.whenDrained(this, generation);
-            return;
+        switch (connection.deliverDirectlyIfDrained()) {
+            case GRANTED -> startD4c();
+            case WAIT -> connection.whenDrained(this, generation);
+            case CLOSED -> {
+            } //retired: the start's stop() freezes this range
         }
-        startD4c();
     }
 
     private void startD4c() {

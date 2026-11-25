@@ -64,16 +64,21 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
         Block complete(Block certifying, Point knownParent, AttemptDeadline deadline) throws Exception;
 
         /**
-         * The bytes, as received, of the EB transactions {@code complete} carries, if this source completed it last;
-         * else 0. A delivery queue charges them to the block's entry (ADR 0018 D5).
+         * As {@link #complete}, with the bytes of the EB transactions as received, returned with the block: a
+         * delivery queue charges them to the block's entry (ADR 0018 D5). Nothing is kept once it returns.
          */
-        default long transactionBytes(Block complete) {
-            return 0;
+        default Completed completeCounted(Block certifying, Point knownParent, AttemptDeadline deadline)
+                throws Exception {
+            return new Completed(complete(certifying, knownParent, deadline), 0);
         }
 
         /** Closes the side connections, without waiting. */
         default void close() {
         }
+    }
+
+    /** A completed certifying block, and its EB transactions' bytes as received (0 if not counted). */
+    record Completed(Block block, long transactionBytes) {
     }
 
     /** The state of one certifying block's call: it moves once, from ACTIVE. */
@@ -406,10 +411,16 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
             }
             attempt++;
             Block complete;
+            long ebBytes = 0; //counted on the front's own fetch; read-ahead is today's path only
             List<Transaction> completeTransactions;
             try {
-                complete = ahead != null ? deadline.await(ahead, null, "the endorser block fetched ahead")
-                        : source.complete(block, knownParent, deadline);
+                if (ahead != null) {
+                    complete = deadline.await(ahead, null, "the endorser block fetched ahead");
+                } else {
+                    Completed completed = source.completeCounted(block, knownParent, deadline);
+                    complete = completed.block();
+                    ebBytes = completed.transactionBytes();
+                }
                 completeTransactions = TransactionListBuilder.build(complete);
                 deadline.check("before the block was complete");
             } catch (InterruptedException e) {
@@ -451,7 +462,6 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
                 return;
             }
             current = null; //committed: from here on this is an ordinary delivery
-            long ebBytes = ahead != null ? 0 : source.transactionBytes(complete); //read-ahead is today's path only
             Block delivered = complete;
             List<Transaction> deliveredTransactions = completeTransactions;
             DeliveryQueue.withEndorserBlockBytes(ebBytes, //a listener exception propagates, as on next
