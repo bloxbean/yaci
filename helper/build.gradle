@@ -17,3 +17,12 @@ publishing {
         }
     }
 }
+
+// The LeiosFetch benchmark of ADR 0018 phase 1; in the integrationTest source set, so in no published jar.
+// ./gradlew :helper:leiosFetchBench -PbenchArgs="host port magic fromBlock count [maxInFlight] [capKB] [targetsFile]"
+tasks.register('leiosFetchBench', JavaExec) {
+    classpath = sourceSets.integrationTest.runtimeClasspath
+    mainClass = 'com.bloxbean.cardano.yaci.helper.LeiosFetchBench'
+    workingDir = layout.buildDirectory.get().asFile
+    args = providers.gradleProperty('benchArgs').getOrElse('').split(' ').findAll { !it.isEmpty() }
+}
