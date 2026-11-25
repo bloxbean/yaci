@@ -42,7 +42,7 @@ class RangeHeaderPathTest {
             assertThat(path.accept(c.get(i))).isEqualTo(EXTENDED);
         List<Long> taken = new ArrayList<>();
         List<RangeHeader> window;
-        while (!(window = path.takeWindow()).isEmpty()) {
+        while (!(window = path.takeWindow(1, false)).isEmpty()) {
             assertThat(window.size()).isLessThanOrEqualTo(4);
             taken.addAll(numbers(window));
         }
@@ -50,9 +50,9 @@ class RangeHeaderPathTest {
 
         assertThat(path.accept(c.get(19))).isEqualTo(REACHED_TO);
         assertThat(path.reachedTo()).isTrue();
-        assertThat(numbers(path.takeWindow())).containsExactly(16L, 17L, 18L, 19L);
-        assertThat(numbers(path.takeWindow())).containsExactly(20L);
-        assertThat(path.takeWindow()).isEmpty();
+        assertThat(numbers(path.takeWindow(1, false))).containsExactly(16L, 17L, 18L, 19L);
+        assertThat(numbers(path.takeWindow(1, false))).containsExactly(20L);
+        assertThat(path.takeWindow(1, false)).isEmpty();
         assertThat(path.headersWanted()).isZero();
     }
 
@@ -60,10 +60,10 @@ class RangeHeaderPathTest {
     void aFromInTheMutableZoneHeadsItsFirstWindow() {
         List<RangeHeader> c = chain(10, 100);
         RangeHeaderPath path = new RangeHeaderPath(c.get(7), true, c.get(9), RangeSettings.of(5, 10, 1_000_000));
-        assertThat(path.takeWindow()).isEmpty(); //8 is above F = 5: it waits
+        assertThat(path.takeWindow(1, false)).isEmpty(); //8 is above F = 5: it waits
         path.accept(c.get(8));
         path.accept(c.get(9));
-        assertThat(numbers(path.takeWindow())).containsExactly(8L, 9L, 10L);
+        assertThat(numbers(path.takeWindow(1, false))).containsExactly(8L, 9L, 10L);
     }
 
     @Test
@@ -72,13 +72,33 @@ class RangeHeaderPathTest {
         RangeHeaderPath path = new RangeHeaderPath(c.get(0), false, c.get(5), RangeSettings.of(1, 100, 2_000));
         for (int i = 1; i < 6; i++)
             path.accept(c.get(i));
-        assertThat(numbers(path.takeWindow())).containsExactly(2L, 3L);
-        assertThat(numbers(path.takeWindow())).containsExactly(4L, 5L);
-        assertThat(numbers(path.takeWindow())).containsExactly(6L);
+        assertThat(numbers(path.takeWindow(1, false))).containsExactly(2L, 3L);
+        assertThat(numbers(path.takeWindow(1, false))).containsExactly(4L, 5L);
+        assertThat(numbers(path.takeWindow(1, false))).containsExactly(6L);
 
         RangeHeaderPath big = new RangeHeaderPath(c.get(0), false, c.get(1), RangeSettings.of(1, 100, 10));
         big.accept(c.get(1));
-        assertThat(numbers(big.takeWindow())).containsExactly(2L); //one block larger than B still goes
+        assertThat(numbers(big.takeWindow(1, false))).containsExactly(2L); //one block larger than B still goes
+    }
+
+    @Test
+    void behindAWindowInFlightOnlyAFullWindowIsTaken() {
+        List<RangeHeader> c = chain(20, 100);
+        RangeHeaderPath path = new RangeHeaderPath(c.get(0), false, c.get(19), RangeSettings.of(5, 4, 1_000_000));
+        for (int i = 1; i <= 3; i++)
+            path.accept(c.get(i));
+        assertThat(path.takeWindow(1, true)).as("3 of W = 4, more may come").isEmpty();
+        path.accept(c.get(4));
+        assertThat(numbers(path.takeWindow(1, true))).containsExactly(2L, 3L, 4L, 5L); //W reached
+        for (int i = 5; i <= 15; i++)
+            path.accept(c.get(i)); //up to block 16; F = 20 - 5 = 15
+        assertThat(numbers(path.takeWindow(1, true))).containsExactly(6L, 7L, 8L, 9L);
+        assertThat(numbers(path.takeWindow(1, true))).containsExactly(10L, 11L, 12L, 13L);
+        assertThat(numbers(path.takeWindow(1, true))).as("ends at the mutable zone").containsExactly(14L, 15L);
+        for (int i = 16; i <= 19; i++)
+            path.accept(c.get(i));
+        assertThat(numbers(path.takeWindow(1, true))).containsExactly(16L, 17L, 18L, 19L);
+        assertThat(numbers(path.takeWindow(1, true))).as("the tail at to").containsExactly(20L);
     }
 
     @Test
@@ -86,8 +106,23 @@ class RangeHeaderPathTest {
         List<RangeHeader> c = chain(300, 1);
         RangeHeaderPath path = new RangeHeaderPath(c.get(0), false, c.get(4), RangeSettings.of(2160, 100, 1));
         assertThat(path.headersWanted()).isEqualTo(4); //blocks 2..5
-        RangeHeaderPath far = new RangeHeaderPath(c.get(0), false, c.get(299), RangeSettings.of(2160, 100, 1));
+        RangeHeaderPath far = new RangeHeaderPath(c.get(0), false, c.get(299),
+                RangeSettings.of(2160, 100, 1, 2, 100));
         assertThat(far.headersWanted()).isEqualTo(100); //the in-flight cap
+    }
+
+    @Test
+    void headersInFlightAndBufferedStayWithinTheBuffer() {
+        List<RangeHeader> c = chain(30, 1);
+        RangeSettings settings = RangeSettings.of(2, 3, 1_000, 2, 4); //buffer: 4 in flight + a window of 3
+        assertThat(settings.headerBuffer()).isEqualTo(7);
+        RangeHeaderPath path = new RangeHeaderPath(c.get(0), false, c.get(29), settings);
+        assertThat(path.headersWanted()).isEqualTo(4);
+        for (int i = 1; i <= 5; i++)
+            path.accept(c.get(i));
+        assertThat(path.headersWanted()).isEqualTo(2); //7 - 5 buffered
+        assertThat(numbers(path.takeWindow(1, false))).containsExactly(2L, 3L, 4L);
+        assertThat(path.headersWanted()).isEqualTo(4);
     }
 
     @Test
@@ -138,12 +173,23 @@ class RangeHeaderPathTest {
         assertThat(toBoundary.accept(boundary)).isEqualTo(REACHED_TO);
 
         //to = the regular block after the boundary block, which shares its slot
-        RangeHeaderPath toNext = new RangeHeaderPath(regular, false, next, RangeSettings.of(2160, 10, 1));
+        RangeHeaderPath toNext = new RangeHeaderPath(regular, false, next, RangeSettings.of(2160, 10, 1_000));
         assertThat(toNext.headersWanted()).isEqualTo(1);
         assertThat(toNext.accept(boundary)).isEqualTo(EXTENDED);
         assertThat(toNext.headersWanted()).isEqualTo(1);
         assertThat(toNext.accept(next)).isEqualTo(REACHED_TO);
-        assertThat(numbers(toNext.takeWindow())).containsExactly(7L, 8L); //Byron: by count
+        assertThat(numbers(toNext.takeWindow(500, false))).containsExactly(7L, 8L); //Byron: by the estimate given
+    }
+
+    @Test
+    void byronBlocksCountAsTheEstimateGiven() {
+        List<RangeHeader> c = chain(10, 0); //Byron: no body size in the header
+        RangeHeaderPath path = new RangeHeaderPath(c.get(0), false, c.get(9), RangeSettings.of(1, 100, 2_000));
+        for (int i = 1; i < 10; i++)
+            path.accept(c.get(i));
+        assertThat(numbers(path.takeWindow(600, false))).containsExactly(2L, 3L, 4L); //3 × 600 <= 2,000 < 4 × 600
+        assertThat(numbers(path.takeWindow(5_000, false))).containsExactly(5L); //never empty
+        assertThat(numbers(path.takeWindow(1, false))).containsExactly(6L, 7L, 8L, 9L, 10L);
     }
 
     @Test
@@ -154,7 +200,18 @@ class RangeHeaderPathTest {
                 .isInstanceOf(IllegalArgumentException.class);
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> RangeSettings.of(2160, 100, 0))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThat(RangeSettings.of(2160, 100, 1).headerBuffer()).isEqualTo(2162);
-        assertThat(RangeSettings.of(108, 100, 1).headerBuffer()).isEqualTo(2000);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> RangeSettings.of(2160, 100, 1, 0, 100))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> RangeSettings.of(2160, 100, 1, 2, 0))
+                .isInstanceOf(IllegalArgumentException.class);
+        //headers in flight plus a window, and at least k + 2 for the mutable zone
+        assertThat(RangeSettings.of(2160, 100, 1, 2, 100).headerBuffer()).isEqualTo(2162);
+        assertThat(RangeSettings.of(108, 100, 1, 2, 2_000).headerBuffer()).isEqualTo(2100);
+        RangeSettings defaults = RangeSettings.of(LeiosConfig.defaultConfig());
+        assertThat(defaults.windowBlocks()).isEqualTo(2_000);
+        assertThat(defaults.windowBytes()).isEqualTo(2L * 1024 * 1024);
+        assertThat(defaults.windowsInFlight()).isEqualTo(2);
+        assertThat(defaults.headersInFlight()).isEqualTo(2_000);
+        assertThat(defaults.headerBuffer()).isEqualTo(4_000);
     }
 }

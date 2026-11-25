@@ -29,6 +29,7 @@ import lombok.extern.slf4j.Slf4j;
 public class RangeChainSyncAgent extends Agent<RangeChainSyncListener> {
     private int outstanding;
     private boolean intersecting;
+    private volatile long receivedBytes;
 
     public RangeChainSyncAgent() {
         super(true);
@@ -62,7 +63,13 @@ public class RangeChainSyncAgent extends Agent<RangeChainSyncListener> {
 
     @Override
     public Message deserializeResponse(byte[] bytes) {
+        receivedBytes += bytes.length; //only the connection's event loop writes it
         return ChainSyncState.Idle.handleInbound(bytes);
+    }
+
+    /** The bytes of every ChainSync reply received by this agent, over all its connections (a metric). */
+    public long getReceivedBytes() {
+        return receivedBytes;
     }
 
     /**

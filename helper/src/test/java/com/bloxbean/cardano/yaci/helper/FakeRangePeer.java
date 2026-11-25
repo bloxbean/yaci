@@ -44,6 +44,8 @@ import java.util.function.Consumer;
  *       peer that checks the range exists).</li>
  *   <li>{@link #rangeHook} can change any BlockFetch reply; {@link #onMessage} sees each message before it is
  *       answered, so a test can switch the selected chain at a chosen moment.</li>
+ *   <li>{@link #holdRange} holds a {@code RequestRange} unanswered until the next one arrives on its connection,
+ *       then answers both in order: that shows a client that pipelines its requests ({@link #pipelined}).</li>
  * </ul>
  */
 final class FakeRangePeer implements AutoCloseable {
@@ -90,6 +92,8 @@ final class FakeRangePeer implements AutoCloseable {
     final Set<String> missingBodies = ConcurrentHashMap.newKeySet();
     volatile RangeHook rangeHook;
     volatile Consumer<Received> onMessage;
+    volatile java.util.function.Predicate<Received> holdRange;
+    final AtomicInteger pipelined = new AtomicInteger();
 
     FakeRangePeer() throws IOException {
         Thread acceptor = new Thread(this::acceptLoop, "fake-range-peer");
@@ -149,10 +153,11 @@ final class FakeRangePeer implements AutoCloseable {
         }
     }
 
-    /** One connection's ChainSync read pointer. */
+    /** One connection's ChainSync read pointer, and its held {@code RequestRange}. */
     private static final class Reader {
         RangeTestBlock pointer;
         boolean rollBackFirst;
+        Received heldRange;
     }
 
     private void serve(Socket socket, int connection) {
@@ -183,8 +188,20 @@ final class FakeRangePeer implements AutoCloseable {
             case 0 -> send(out, 0, new AcceptVersion(14, new N2NVersionData(MAGIC, false, 0, false)).serialize());
             case 2 -> chainSync(message, reader, out);
             case 3 -> {
-                if (message.tag() == 0)
-                    return blockFetch(message, out);
+                if (message.tag() != 0)
+                    return true;
+                if (reader.heldRange != null) { //a pipelined request: answer the held one first
+                    pipelined.incrementAndGet();
+                    Received held = reader.heldRange;
+                    reader.heldRange = null;
+                    return blockFetch(held, out) && blockFetch(message, out);
+                }
+                java.util.function.Predicate<Received> hold = holdRange;
+                if (hold != null && hold.test(message)) {
+                    reader.heldRange = message;
+                    return true;
+                }
+                return blockFetch(message, out);
             }
             case 8 -> {
                 Array items = (Array) CborDecoder.decode(message.payload()).get(0);

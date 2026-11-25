@@ -16,7 +16,8 @@ import java.util.Objects;
  *   <li><b>Mutable zone</b>, above {@code F}: held until the path reaches {@code to}'s hash. At most k + 2 such
  *       headers; a zone that needs more goes to D4c.</li>
  *   <li>{@link #headersWanted()} keeps requests from passing {@code to}: never more than the blocks left before it,
- *       and one more at equal block number, for a Byron epoch-boundary block.</li>
+ *       and one more at equal block number, for a Byron epoch-boundary block. Headers in flight and buffered
+ *       together stay within the header buffer.</li>
  * </ul>
  */
 final class RangeHeaderPath {
@@ -113,20 +114,32 @@ final class RangeHeaderPath {
      * Takes the next window: buffered headers from the front, final-zone ones only until the path reached
      * {@code to}, at most W blocks and B bytes (always at least one block).
      *
+     * @param byronBlockBytes the size to count for a Byron block, whose header gives none
+     * @param fullOnly        take it only if it is full: it reached W or B, or it ends where no later header could
+     *                        join it (the mutable zone before {@code to} is reached, or {@code to})
      * @return the window's headers in chain order; empty if none may be fetched yet
      */
-    List<RangeHeader> takeWindow() {
-        List<RangeHeader> window = new ArrayList<>();
+    List<RangeHeader> takeWindow(long byronBlockBytes, boolean fullOnly) {
+        int count = 0;
         long bytes = 0;
-        while (!buffered.isEmpty() && window.size() < settings.windowBlocks()) {
-            RangeHeader next = buffered.peek();
-            if (!reachedTo && isMutable(next))
+        boolean full = false;
+        for (RangeHeader next : buffered) {
+            long size = next.bodySize() > 0 ? next.bodySize() : byronBlockBytes;
+            if ((!reachedTo && isMutable(next)) || (count > 0 && bytes + size > settings.windowBytes())) {
+                full = true;
                 break;
-            if (!window.isEmpty() && bytes + next.bodySize() > settings.windowBytes())
+            }
+            bytes += size;
+            if (++count == settings.windowBlocks()) {
+                full = true;
                 break;
-            bytes += next.bodySize();
-            window.add(buffered.poll());
+            }
         }
+        List<RangeHeader> window = new ArrayList<>(count);
+        if (fullOnly && !full && !reachedTo)
+            return window;
+        for (int i = 0; i < count; i++)
+            window.add(buffered.poll());
         return window;
     }
 }

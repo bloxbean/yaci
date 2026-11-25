@@ -23,8 +23,10 @@ import java.util.concurrent.atomic.AtomicLong;
  *   <li><b>Publish {@code from}</b> at once if it is in the final zone; otherwise it heads the mutable zone and is
  *       fetched again in its window once the zone is verified.</li>
  *   <li><b>Stream</b> ({@code STREAM}): one {@code RequestNext}, answered by the roll back to the start, then
- *       pipelined headers into {@link RangeHeaderPath}, and one BlockFetch window at a time from it, each verified
- *       point by point ({@link RangeWindow}) and published as it arrives. {@code batchDone} after {@code to}.</li>
+ *       pipelined headers into {@link RangeHeaderPath}, and BlockFetch windows from it, up to
+ *       {@link RangeSettings#windowsInFlight()} requested at a time (pipelined: the peer answers them in order). Each
+ *       is verified point by point ({@link RangeWindow}) and published as it arrives. {@code batchDone} after
+ *       {@code to}.</li>
  * </ol>
  * <b>Faults.</b> The range freezes at its last delivered block ({@link RangePublisher#lastDelivered()}); work beyond
  * it is abandoned, and late replies are ignored by generation.
@@ -81,9 +83,16 @@ final class WindowedRange {
     private boolean resuming;
     private RangeHeader toHeader;
     private RangeHeaderPath path;
-    private RangeWindow window;
+    /** Windows requested and not yet fully received. */
+    private int windowsInFlight;
     private boolean awaitingFirstReply;
     private long windows;
+    /** Byron blocks received by this range, and their bytes: their average sizes Byron windows. */
+    private long byronBlocks;
+    private long byronBytes;
+    private long blocksReceived;
+    private long blockBytesReceived;
+    private final long headerBytesAtStart;
 
     WindowedRange(Point from, Point to, RangeSettings settings, RangeChainSyncAgent chainSync,
                   BlockFetchOwnership blockFetch, RangePublisher publisher, Connection connection) {
@@ -94,6 +103,7 @@ final class WindowedRange {
         this.blockFetch = blockFetch;
         this.publisher = publisher;
         this.connection = connection;
+        this.headerBytesAtStart = chainSync.getReceivedBytes();
     }
 
     /** The number of ranges, in this process, that went to D4c (a metric: a sync that falls back often shows). */
@@ -268,6 +278,7 @@ final class WindowedRange {
                 return;
             }
             received = true;
+            received(block);
             anchored(block);
         }
 
@@ -341,7 +352,7 @@ final class WindowedRange {
                     + " headers");
             default -> {
                 requestHeaders();
-                pumpWindow();
+                pumpWindows();
             }
         }
     }
@@ -354,24 +365,48 @@ final class WindowedRange {
             chainSync.requestNext(more);
     }
 
-    private void pumpWindow() {
-        if (window != null)
-            return;
-        List<RangeHeader> headers = path.takeWindow();
-        if (headers.isEmpty())
-            return;
-        window = new RangeWindow(headers);
-        windows++;
-        int gen = generation;
-        blockFetch.begin(BlockFetchOwnership.Purpose.WINDOW, window.first().point(), window.last().point(),
-                new WindowOperation(gen));
+    /**
+     * Requests windows while fewer than {@link RangeSettings#windowsInFlight()} are. With none in flight, any window
+     * the headers allow goes at once; behind one in flight, only a full window, so that the peer always has a full
+     * window of work queued behind the one it is sending (a small one would leave it idle for a round trip).
+     */
+    private void pumpWindows() {
+        while (windowsInFlight < settings.windowsInFlight()) {
+            List<RangeHeader> headers = path.takeWindow(byronBlockBytes(), windowsInFlight > 0);
+            if (headers.isEmpty())
+                return;
+            RangeWindow window = new RangeWindow(headers);
+            windowsInFlight++;
+            windows++;
+            blockFetch.begin(BlockFetchOwnership.Purpose.WINDOW, window.first().point(), window.last().point(),
+                    new WindowOperation(generation, window));
+        }
+    }
+
+    /**
+     * The size to count for a Byron block in a window: the average of the Byron blocks received so far (the anchors
+     * are the first), else a 100th of a window.
+     */
+    private long byronBlockBytes() {
+        return byronBlocks > 0 ? Math.max(1, byronBytes / byronBlocks) : Math.max(1, settings.windowBytes() / 100);
+    }
+
+    private void received(RangeBlock block) {
+        blocksReceived++;
+        blockBytesReceived += block.size();
+        if (block.header().bodySize() == 0) { //Byron: its header gives no size
+            byronBlocks++;
+            byronBytes += block.size();
+        }
     }
 
     private final class WindowOperation implements BlockFetchOwnership.Operation {
         private final int gen;
+        private final RangeWindow window;
 
-        WindowOperation(int gen) {
+        WindowOperation(int gen, RangeWindow window) {
             this.gen = gen;
+            this.window = window;
         }
 
         @Override
@@ -382,6 +417,7 @@ final class WindowedRange {
                 d4c("window block " + block.header().point() + " is not the expected one");
                 return;
             }
+            received(block);
             publisher.publish(block);
         }
 
@@ -403,12 +439,11 @@ final class WindowedRange {
                 d4c("a window ended early");
                 return;
             }
-            boolean last = window.last().is(to);
-            window = null;
-            if (last) {
-                finish();
+            windowsInFlight--;
+            if (window.last().is(to)) {
+                finish(); //windows are answered in order: this was the last one
             } else {
-                pumpWindow();
+                pumpWindows();
                 requestHeaders();
             }
         }
@@ -486,7 +521,8 @@ final class WindowedRange {
     private void finish() {
         state = State.DONE;
         if (log.isDebugEnabled())
-            log.debug("Range {} .. {} done: {} windows", from, to, windows);
+            log.debug("Range {} .. {} done: {} windows, {} blocks of {} bytes, {} header bytes", from, to, windows,
+                    blocksReceived, blockBytesReceived, chainSync.getReceivedBytes() - headerBytesAtStart);
         publisher.batchDone(); //last: the listener may fetch the next range from inside it
     }
 
@@ -494,7 +530,7 @@ final class WindowedRange {
     private void freeze() {
         generation++;
         blockFetch.abandon();
-        window = null;
+        windowsInFlight = 0;
         path = null;
         awaitingFirstReply = false;
     }

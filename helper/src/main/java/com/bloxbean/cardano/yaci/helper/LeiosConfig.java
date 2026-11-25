@@ -71,16 +71,48 @@ public class LeiosConfig {
     @Builder.Default
     private int securityParameter = 2_160;
 
-    /** The most blocks one BlockFetch window asks for (ADR 0018 D4, {@link #oneConnection}). Default 100. */
-    @Builder.Default
-    private int windowBlocks = 100;
+    /*
+     * Window and header limits of oneConnection (ADR 0018 D4, #261). A windowed range keeps up with today's single
+     * request only if the peer always has work queued: a full window behind the one it is sending, and enough
+     * headers requested to name the next window. On a public relay a reply can wait about a second behind the data
+     * already in the relay's send buffer, so a small window, or one requested late, leaves BlockFetch idle.
+     */
 
     /**
-     * The most block-body bytes one BlockFetch window asks for (ADR 0018 D4, {@link #oneConnection}); Byron windows,
-     * whose headers give no size, are bounded by {@link #windowBlocks} only. Default 2 MB.
+     * The most block-body bytes one BlockFetch window asks for (ADR 0018 D4, {@link #oneConnection}). Byron headers
+     * give no size, so a Byron block counts as the average size of the Byron blocks the range has received. Default
+     * 2 MB: half a second or more of a public relay's single-connection rate, so the window queued behind the one
+     * being sent covers the round trip and the relay's send buffer.
      */
     @Builder.Default
     private long windowBytes = 2L * 1024 * 1024;
+
+    /**
+     * The most blocks one BlockFetch window asks for (ADR 0018 D4, {@link #oneConnection}): a ceiling for windows of
+     * very small blocks, which {@link #windowBytes} alone would let grow to many thousands. Default 2,000: mainnet
+     * Byron blocks average 750 to 1,050 bytes, so a Byron window is 1.5 to 2 MB.
+     */
+    @Builder.Default
+    private int windowBlocks = 2_000;
+
+    /**
+     * The most BlockFetch windows requested and not yet fully received (ADR 0018 D4, {@link #oneConnection}). Default
+     * 2: one being received and one queued at the peer, so a window boundary costs no idle round trip. Behind a
+     * window in flight, a window is requested only once it is full (W blocks, B bytes, or up to the mutable zone or
+     * {@code to}). 1 waits for each window to end before requesting the next.
+     */
+    @Builder.Default
+    private int windowsInFlight = 2;
+
+    /**
+     * The most ChainSync {@code RequestNext} outstanding (ADR 0018 D4, {@link #oneConnection}); never more than the
+     * blocks left before the range's last block. Default 2,000: enough to name the next full window while one is
+     * received (6,000 measured no faster on mainnet Byron), and at most 2.2 MB in flight (a header is at most
+     * 1,100 bytes, mainnet's {@code maxBlockHeaderSize}). The node queues pipelined requests by bytes: 2,000
+     * requests are about 4 kB of its 462 kB ChainSync ingress limit.
+     */
+    @Builder.Default
+    private int headersInFlight = 2_000;
 
     /**
      * @return the default settings: inline EB transactions, and halt when they cannot be had

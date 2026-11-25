@@ -81,8 +81,11 @@ class WindowedRangeTest {
     }
 
     private void start(int k, int windowBlocks) {
-        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC, LeiosConfig.builder()
-                .oneConnection(true).securityParameter(k).windowBlocks(windowBlocks).build());
+        start(LeiosConfig.builder().securityParameter(k).windowBlocks(windowBlocks));
+    }
+
+    private void start(LeiosConfig.LeiosConfigBuilder config) {
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC, config.oneConnection(true).build());
         sync.start(listener);
     }
 
@@ -294,6 +297,40 @@ class WindowedRangeTest {
         assertThat(listener.withoutDisconnects()).containsExactly(
                 "noBlockFound " + c.get(9).point().getSlot() + " " + c.get(4).point().getSlot());
         assertThat(d4c()).isEqualTo(1);
+    }
+
+    @Test
+    void theNextWindowIsRequestedBeforeTheLastIsAnswered() throws Exception {
+        List<RangeTestBlock> c = chain(30);
+        peer.select(c);
+        java.util.concurrent.atomic.AtomicInteger requests = new java.util.concurrent.atomic.AtomicInteger();
+        peer.holdRange = r -> requests.incrementAndGet() == 3; //the first window, after the two anchors
+        start(5, 4);
+
+        fetch(c.get(0), c.get(29));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        assertThat(peer.pipelined.get()).as("a second window went out while the first was held").isEqualTo(1);
+        assertThat(d4c()).isZero();
+        assertThat(peer.connections.get()).isEqualTo(1);
+    }
+
+    @Test
+    void withOneWindowInFlightNothingMoreIsRequestedWhileAWindowIsUnanswered() throws Exception {
+        List<RangeTestBlock> c = chain(30);
+        peer.select(c);
+        java.util.concurrent.atomic.AtomicInteger requests = new java.util.concurrent.atomic.AtomicInteger();
+        peer.holdRange = r -> requests.incrementAndGet() == 3; //the first window, held for ever
+        start(LeiosConfig.builder().securityParameter(5).windowBlocks(4).windowsInFlight(1));
+
+        fetch(c.get(0), c.get(29));
+        waitUntil(() -> requests.get() == 3, 20_000);
+        Thread.sleep(1_000);
+
+        assertThat(peer.rangesRequested()).hasSize(3);
+        assertThat(peer.pipelined.get()).isZero();
+        assertThat(listener.withoutDisconnects()).containsExactly("batchStarted", "block " + c.get(0).hash());
     }
 
     // ---- faults ----
@@ -609,6 +646,23 @@ class WindowedRangeTest {
         assertThat(d4c()).isZero();
         for (List<Point> window : ranges(1))
             assertThat(indexOf(c, window.get(1)) - indexOf(c, window.get(0)) + 1).isBetween(1, 3);
+    }
+
+    @Test
+    void byronWindowsAreBoundedByTheAverageSizeOfTheByronBlocksReceived() throws Exception {
+        List<RangeTestBlock> c = byronChain();
+        peer.select(c);
+        int size = c.get(0).blockBytes().length; //the anchors, from and to, are regular blocks of this size
+        start(LeiosConfig.builder().securityParameter(4).windowBlocks(100).windowBytes(size * 5L / 2));
+
+        fetch(c.get(0), c.get(12));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        assertThat(d4c()).isZero();
+        List<Integer> sizes = ranges(1).subList(2, ranges(1).size()).stream() //after the two anchors
+                .map(w -> indexOf(c, w.get(1)) - indexOf(c, w.get(0)) + 1).toList();
+        assertThat(sizes).allMatch(n -> n <= 2).contains(2);
     }
 
     @Test

@@ -25,10 +25,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * {@link BlockFetchOwnership} over a real {@link BlockfetchAgent} on Yaci's client pipeline (an embedded channel):
- * one operation at a time, ended by {@code BatchDone} or {@code NoBlocks}, with the agent's cursor reset (ADR 0018 D4).
+ * operations ended by {@code BatchDone} or {@code NoBlocks} in request order, windows pipelined, anything else alone
+ * (ADR 0018 D4).
  */
 class BlockFetchOwnershipTest {
     private static final RangeTestBlock BLOCK = RangeTestBlock.babbage(7, 121, "99".repeat(32), 1000, 0);
+    private static final RangeTestBlock NEXT = RangeTestBlock.babbage(8, 124, BLOCK.hash(), 1000, 0);
     private static final Point P = BLOCK.point();
 
     private BlockfetchAgent agent;
@@ -48,7 +50,7 @@ class BlockFetchOwnershipTest {
     }
 
     /** Records what an operation is told. */
-    private static final class Recorded implements BlockFetchOwnership.Operation {
+    private static class Recorded implements BlockFetchOwnership.Operation {
         final List<String> calls = new ArrayList<>();
         Runnable onDone = () -> {
         };
@@ -103,10 +105,52 @@ class BlockFetchOwnershipTest {
     }
 
     @Test
-    void oneOperationAtATime() {
+    void onlyWindowsArePipelined() {
         ownership.begin(BlockFetchOwnership.Purpose.WINDOW, P, P, new Recorded());
         assertThatThrownBy(() -> ownership.begin(BlockFetchOwnership.Purpose.ANCHOR, P, P, new Recorded()))
                 .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> ownership.begin(BlockFetchOwnership.Purpose.D4C, P, P, new Recorded()))
+                .isInstanceOf(IllegalStateException.class);
+        ownership.begin(BlockFetchOwnership.Purpose.WINDOW, P, P, new Recorded());
+        assertThat(ownership.inFlight()).isEqualTo(2);
+        assertThat(requestsWritten()).as("both requests went out at once").isEqualTo(2);
+
+        BlockFetchOwnership other = new BlockFetchOwnership(new BlockfetchAgent(), this, () -> {
+        });
+        other.begin(BlockFetchOwnership.Purpose.ANCHOR, P, P, new Recorded());
+        assertThatThrownBy(() -> other.begin(BlockFetchOwnership.Purpose.WINDOW, P, P, new Recorded()))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void pipelinedWindowsAreAnsweredInRequestOrder() {
+        Recorded first = new Recorded();
+        Recorded second = new Recorded();
+        ownership.begin(BlockFetchOwnership.Purpose.WINDOW, P, P, first);
+        ownership.begin(BlockFetchOwnership.Purpose.WINDOW, NEXT.point(), NEXT.point(), second);
+        reply(0x81, 0x02);
+        replyBytes(new MsgBlock(BLOCK.blockBytes()).serialize());
+        reply(0x81, 0x05);
+        reply(0x81, 0x02);
+        replyBytes(new MsgBlock(NEXT.blockBytes()).serialize());
+        reply(0x81, 0x05);
+        assertThat(first.calls).containsExactly("started", "block 7", "done");
+        assertThat(second.calls).containsExactly("started", "block 8", "done");
+        assertThat(ownership.inFlight()).isZero();
+    }
+
+    @Test
+    void aBlockCarriesItsSizeAsSent() {
+        List<Integer> sizes = new ArrayList<>();
+        ownership.begin(BlockFetchOwnership.Purpose.WINDOW, P, P, new Recorded() {
+            @Override
+            public void block(RangeBlock block) {
+                sizes.add(block.size());
+            }
+        });
+        reply(0x81, 0x02);
+        replyBytes(new MsgBlock(BLOCK.blockBytes()).serialize());
+        assertThat(sizes).containsExactly(BLOCK.blockBytes().length);
     }
 
     @Test
@@ -132,6 +176,44 @@ class BlockFetchOwnershipTest {
         replyBytes(new MsgBlock(BLOCK.blockBytes()).serialize());
         reply(0x81, 0x05);
         assertThat(window.calls).containsExactly("started");
+    }
+
+    @Test
+    void repliesToAbandonedRequestsNeverReachALaterOperation() {
+        Recorded first = new Recorded();
+        Recorded second = new Recorded();
+        ownership.begin(BlockFetchOwnership.Purpose.WINDOW, P, P, first);
+        ownership.begin(BlockFetchOwnership.Purpose.WINDOW, P, P, second);
+        reply(0x81, 0x02);
+        ownership.abandon(); //both: the first is being answered, the second not yet
+        assertThat(ownership.inFlight()).isZero();
+        Recorded later = new Recorded();
+        ownership.begin(BlockFetchOwnership.Purpose.D4C, NEXT.point(), NEXT.point(), later);
+        replyBytes(new MsgBlock(BLOCK.blockBytes()).serialize());
+        reply(0x81, 0x05); //the first's end
+        reply(0x81, 0x03); //the second's: NoBlocks
+        assertThat(later.calls).isEmpty();
+        reply(0x81, 0x02);
+        replyBytes(new MsgBlock(NEXT.blockBytes()).serialize());
+        reply(0x81, 0x05);
+        assertThat(first.calls).containsExactly("started");
+        assertThat(second.calls).isEmpty();
+        assertThat(later.calls).containsExactly("started", "block 8", "done");
+    }
+
+    @Test
+    void aNewConnectionStartsWithNothingOutstanding() {
+        Recorded window = new Recorded();
+        ownership.begin(BlockFetchOwnership.Purpose.WINDOW, P, P, window);
+        ownership.abandon();
+        agent.disconnected(); //a connection start or close: the abandoned request will never be answered
+        Recorded next = new Recorded();
+        ownership.begin(BlockFetchOwnership.Purpose.ANCHOR, P, P, next);
+        reply(0x81, 0x02);
+        replyBytes(new MsgBlock(BLOCK.blockBytes()).serialize());
+        reply(0x81, 0x05);
+        assertThat(next.calls).containsExactly("started", "block 7", "done");
+        assertThat(window.calls).isEmpty();
     }
 
     @Test

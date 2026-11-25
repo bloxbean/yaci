@@ -28,6 +28,7 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
     private final long startTime;
     private long counter;
     private long errorBlks;
+    private volatile int blockSize;
 
     public BlockfetchAgent() {
         this(true);
@@ -97,6 +98,7 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
 
     private void onReceiveBlocks(MsgBlock message) {
         byte[] body = message.getBytes();
+        blockSize = body.length;
 
         try {
             int eraValue = EraUtil.getEraValue(body);
@@ -190,5 +192,23 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
     public void resetPoints(Point from, Point to) {
         this.from = from;
         this.to = to;
+    }
+
+    /**
+     * Sends {@code RequestRange(from, to)} now, even while earlier requests are unanswered: BlockFetch allows a client
+     * to pipeline its requests, and the peer answers them in order, each with {@code StartBatch} ... {@code BatchDone}
+     * or with {@code NoBlocks}. The caller matches the answers to its requests; this agent's cursor and state are not
+     * used, so do not mix this with {@link #resetPoints} and {@code sendNextMessage} on one connection.
+     */
+    public void requestRange(Point from, Point to) {
+        writeMessage(new RequestRange(from, to), null);
+    }
+
+    /**
+     * The size in bytes of the last block received, as sent ({@code MsgBlock}'s block bytes). Set before the block's
+     * listeners are called, so within a listener's callback for a block (or its parse error) it is that block's size.
+     */
+    public int getBlockSize() {
+        return blockSize;
     }
 }
