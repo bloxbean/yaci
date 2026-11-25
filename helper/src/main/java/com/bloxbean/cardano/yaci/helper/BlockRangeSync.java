@@ -15,12 +15,17 @@ import java.util.function.Supplier;
  * Leios (experimental): a block that certifies an endorser block is delivered complete, with the endorser block's
  * transactions first, as {@link LeiosConfig} describes. Every other block is delivered as received. After a halt,
  * resume with {@link #restart(BlockChainDataListener)} then {@link #fetch(Point, Point)}.
+ * <p>
+ * Experimental: with {@link LeiosConfig#isOneConnection()} on, a range is fetched in bounded BlockFetch windows along
+ * its verified header path, on one connection (ADR 0018 D4). The listener receives the same callbacks.
  */
 public class BlockRangeSync {
     private String host;
     private int port;
     private long protocolMagic;
     private final SyncControl<BlockFetcher> control;
+    /** The windowed range's limits with {@link LeiosConfig#isOneConnection()} on (ADR 0018 D4); null when off. */
+    private final RangeSettings rangeSettings;
 
     /**
      * Construct a {@link BlockRangeSync} instance
@@ -49,6 +54,7 @@ public class BlockRangeSync {
         this.host = host;
         this.port = port;
         this.protocolMagic = protocolMagic;
+        this.rangeSettings = leiosConfig != null && leiosConfig.isOneConnection() ? RangeSettings.of(leiosConfig) : null;
 
         EbAnnouncementCache cache = new EbAnnouncementCache();
         this.control = new SyncControl<>(leiosConfig, cache,
@@ -70,7 +76,9 @@ public class BlockRangeSync {
      */
     public void start(BlockChainDataListener blockChainDataListener) {
         control.startNew(blockChainDataListener, listener -> {
-            BlockFetcher fetcher = new BlockFetcher(host, port, protocolMagic);
+            BlockFetcher fetcher = rangeSettings != null
+                    ? new WindowedBlockFetcher(host, port, protocolMagic, rangeSettings)
+                    : new BlockFetcher(host, port, protocolMagic);
 
             BlockFetchAgentListenerAdapter blockfetchAgentListener = new BlockFetchAgentListenerAdapter(listener);
             fetcher.addBlockFetchListener(blockfetchAgentListener);

@@ -2,6 +2,7 @@ package com.bloxbean.cardano.yaci.helper;
 
 import com.bloxbean.cardano.yaci.core.model.Block;
 import com.bloxbean.cardano.yaci.core.network.TCPNodeClient;
+import com.bloxbean.cardano.yaci.core.protocol.Agent;
 import com.bloxbean.cardano.yaci.core.protocol.blockfetch.BlockfetchAgent;
 import com.bloxbean.cardano.yaci.core.protocol.blockfetch.BlockfetchAgentListener;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
@@ -81,18 +82,29 @@ public class BlockFetcher implements Fetcher<Block> {
      * @param versionTable VersionTable for N2N protocol
      */
     public BlockFetcher(String host, int port, VersionTable versionTable) {
+        this(host, port, versionTable, new Agent[0]);
+    }
+
+    /**
+     * @param extraAgents more mini-protocols on the same connection ({@link WindowedBlockFetcher}'s ChainSync)
+     */
+    BlockFetcher(String host, int port, VersionTable versionTable, Agent<?>... extraAgents) {
         this.host = host;
         this.port = port;
         this.mainPeer = new PeerAddress.Tracker(host, port);
         this.versionTable = versionTable;
-        init();
+        init(extraAgents);
     }
 
-    private void init() {
+    private void init(Agent<?>[] extraAgents) {
         handshakeAgent = new HandshakeAgent(versionTable);
         keepAliveAgent = new KeepAliveAgent();
         blockfetchAgent = new BlockfetchAgent();
-        n2nClient = new TCPNodeClient(host, port, handshakeAgent, keepAliveAgent, blockfetchAgent);
+        Agent<?>[] agents = new Agent<?>[2 + extraAgents.length];
+        agents[0] = keepAliveAgent;
+        agents[1] = blockfetchAgent;
+        System.arraycopy(extraAgents, 0, agents, 2, extraAgents.length);
+        n2nClient = new TCPNodeClient(host, port, handshakeAgent, agents);
 
         handshakeAgent.addListener(new HandshakeAgentListener() {
             @Override
@@ -124,6 +136,25 @@ public class BlockFetcher implements Fetcher<Block> {
 
         if (!n2nClient.isRunning())
             n2nClient.start();
+    }
+
+    /** Starts the connection, with no listener of its own on the BlockFetch agent ({@link WindowedBlockFetcher}). */
+    void startConnection() {
+        if (!n2nClient.isRunning())
+            n2nClient.start();
+    }
+
+    /** Closes the connection and opens a fresh one, then returns (ADR 0018 D4c entry). Never on its event loop. */
+    void restartConnection() {
+        n2nClient.restartSession();
+    }
+
+    BlockfetchAgent blockfetchAgent() {
+        return blockfetchAgent;
+    }
+
+    HandshakeAgent handshakeAgent() {
+        return handshakeAgent;
     }
 
     /**

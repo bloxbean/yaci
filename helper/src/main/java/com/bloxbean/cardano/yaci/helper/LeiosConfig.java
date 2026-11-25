@@ -25,6 +25,9 @@ import lombok.ToString;
 @EqualsAndHashCode
 @Builder(toBuilder = true)
 public class LeiosConfig {
+    /** The system property that gives {@link #oneConnection} its default: {@code -Dyaci.leios.oneConnection=true}. */
+    public static final String ONE_CONNECTION_PROPERTY = "yaci.leios.oneConnection";
+
     /**
      * True (default): deliver a certifying block with its EB's transactions. False: deliver it as received, and open
      * no side connection.
@@ -47,6 +50,37 @@ public class LeiosConfig {
      */
     @Builder.Default
     private int endorserBlockReadAhead = 0;
+
+    /**
+     * Experimental (ADR 0018 D7), off by default: sync on one connection per peer. Its default is the system property
+     * {@value #ONE_CONNECTION_PROPERTY}, so helpers built with the default-config constructors pick it up.
+     * <p>
+     * In this release it changes {@link BlockRangeSync} only: {@code fetch(from, to)} reads the range's headers
+     * over ChainSync and fetches its blocks in bounded BlockFetch windows along the verified path from {@code from} to
+     * {@code to} (ADR 0018 D4), on the one main connection. A range that is not such a path, and the rest of a range
+     * after a verification fault, use the single request of today. Listener callbacks are unchanged; endorser
+     * blocks still come over the side connection. False: everything works as before.
+     */
+    @Builder.Default
+    private boolean oneConnection = Boolean.getBoolean(ONE_CONNECTION_PROPERTY);
+
+    /**
+     * The security parameter k (ADR 0018 D4): blocks within k of a range's last block are delivered only once the
+     * headers up to that block are verified. Over-estimating it is safe. Default 2,160 (mainnet).
+     */
+    @Builder.Default
+    private int securityParameter = 2_160;
+
+    /** The most blocks one BlockFetch window asks for (ADR 0018 D4, {@link #oneConnection}). Default 100. */
+    @Builder.Default
+    private int windowBlocks = 100;
+
+    /**
+     * The most block-body bytes one BlockFetch window asks for (ADR 0018 D4, {@link #oneConnection}); Byron windows,
+     * whose headers give no size, are bounded by {@link #windowBlocks} only. Default 2 MB.
+     */
+    @Builder.Default
+    private long windowBytes = 2L * 1024 * 1024;
 
     /**
      * @return the default settings: inline EB transactions, and halt when they cannot be had

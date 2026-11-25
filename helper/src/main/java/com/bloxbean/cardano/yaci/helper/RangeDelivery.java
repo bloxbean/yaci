@@ -1,0 +1,64 @@
+package com.bloxbean.cardano.yaci.helper;
+
+import com.bloxbean.cardano.yaci.core.exception.BlockParseRuntimeException;
+import com.bloxbean.cardano.yaci.core.protocol.blockfetch.BlockfetchAgentListener;
+import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
+
+/**
+ * Where a range's published blocks and markers go (ADR 0018 D4 callbacks). The range decides what is published and
+ * when; this decides how it reaches the listener.
+ * <p>
+ * Phase 2 delivers {@link #synchronous synchronously}, as today: on the calling thread, into the start's listener
+ * chain ({@code CompleteBlockAssembler} and the application). Phase 3 replaces it with the in-order delivery queue
+ * (D2) without changing the range.
+ */
+interface RangeDelivery {
+    void batchStarted();
+
+    /** A block of the range, in chain order. A listener exception propagates to the caller. */
+    void block(RangeBlock block);
+
+    void parsingError(BlockParseRuntimeException e);
+
+    void batchDone();
+
+    void noBlockFound(Point from, Point to);
+
+    /** A genuine connection loss (not a private replacement). */
+    void disconnected();
+
+    /** Today's delivery: each call goes straight to {@code target}, as {@code BlockfetchAgent} would call it. */
+    static RangeDelivery synchronous(BlockfetchAgentListener target) {
+        return new RangeDelivery() {
+            @Override
+            public void batchStarted() {
+                target.batchStarted();
+            }
+
+            @Override
+            public void block(RangeBlock block) {
+                block.deliverTo(target);
+            }
+
+            @Override
+            public void parsingError(BlockParseRuntimeException e) {
+                target.onParsingError(e);
+            }
+
+            @Override
+            public void batchDone() {
+                target.batchDone();
+            }
+
+            @Override
+            public void noBlockFound(Point from, Point to) {
+                target.noBlockFound(from, to);
+            }
+
+            @Override
+            public void disconnected() {
+                target.onDisconnect();
+            }
+        };
+    }
+}

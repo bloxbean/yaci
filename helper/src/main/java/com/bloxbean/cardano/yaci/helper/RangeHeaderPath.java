@@ -1,0 +1,133 @@
+package com.bloxbean.cardano.yaci.helper;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+/**
+ * The verified header path of a windowed range, from its start block to {@code to} (ADR 0018 D4, I-Range). Plain
+ * data, no I/O: the range feeds it headers in ChainSync order and takes windows from it.
+ * <ul>
+ *   <li>Each header must extend the path (its parent is the path's last block), and must not pass {@code to}: no
+ *       higher block number, no later slot, and at {@code to}'s slot only {@code to} itself or the Byron
+ *       epoch-boundary block that shares it. Anything else means the peer has left {@code to}'s chain.</li>
+ *   <li><b>Final zone</b>, block number at or below {@code F = to.blockNo − k}: such a header can be windowed at once.
+ *   </li>
+ *   <li><b>Mutable zone</b>, above {@code F}: held until the path reaches {@code to}'s hash. At most k + 2 such
+ *       headers; a zone that needs more goes to D4c.</li>
+ *   <li>{@link #headersWanted()} keeps requests from passing {@code to}: never more than the blocks left before it,
+ *       and one more at equal block number, for a Byron epoch-boundary block.</li>
+ * </ul>
+ */
+final class RangeHeaderPath {
+    enum Verdict {
+        /** On the path, before {@code to}. */
+        EXTENDED,
+        /** The header is {@code to}: the whole path is verified. */
+        REACHED_TO,
+        /** The peer left {@code to}'s chain, or the header comes after {@code to}. */
+        OFF_PATH,
+        /** The mutable zone needs more than its capacity. */
+        MUTABLE_ZONE_FULL
+    }
+
+    private final RangeHeader to;
+    private final long finalZoneTop;
+    private final RangeSettings settings;
+    private final ArrayDeque<RangeHeader> buffered = new ArrayDeque<>();
+    private RangeHeader last;
+    private int mutableZoneHeaders;
+    private boolean reachedTo;
+
+    /**
+     * @param start        the block the path starts from: already delivered, or {@code from} when
+     *                     {@code includeStart}
+     * @param includeStart true if {@code start} is not yet delivered (a {@code from} in the mutable zone): it then
+     *                     heads the path and is fetched again in its window
+     * @param to           {@code to}'s header, from the {@code [to, to]} anchor
+     */
+    RangeHeaderPath(RangeHeader start, boolean includeStart, RangeHeader to, RangeSettings settings) {
+        this.to = to;
+        this.settings = settings;
+        this.finalZoneTop = to.blockNo() - settings.securityParameter();
+        this.last = start;
+        if (includeStart) {
+            buffered.add(start);
+            if (isMutable(start))
+                mutableZoneHeaders++;
+        }
+        this.reachedTo = start.is(to.point());
+    }
+
+    /** F: blocks at or below it are final, those above it in the mutable zone. */
+    long finalZoneTop() {
+        return finalZoneTop;
+    }
+
+    boolean reachedTo() {
+        return reachedTo;
+    }
+
+    int bufferedCount() {
+        return buffered.size();
+    }
+
+    Verdict accept(RangeHeader header) {
+        if (reachedTo || !Objects.equals(header.prevHash(), last.hash()) || passesTo(header))
+            return Verdict.OFF_PATH;
+        if (isMutable(header) && ++mutableZoneHeaders > settings.mutableZoneCapacity())
+            return Verdict.MUTABLE_ZONE_FULL;
+        buffered.add(header);
+        last = header;
+        if (header.is(to.point())) {
+            reachedTo = true;
+            return Verdict.REACHED_TO;
+        }
+        return Verdict.EXTENDED;
+    }
+
+    private boolean passesTo(RangeHeader header) {
+        if (header.blockNo() > to.blockNo() || header.slot() > to.slot())
+            return true;
+        //on one chain only a Byron epoch-boundary block shares a slot with another block: its successor
+        return header.slot() == to.slot() && !header.is(to.point()) && !header.epochBoundary();
+    }
+
+    private boolean isMutable(RangeHeader header) {
+        return header.blockNo() > finalZoneTop;
+    }
+
+    /**
+     * How many headers may be outstanding now: the blocks left before {@code to} (one more at equal block number,
+     * for a Byron epoch-boundary block), within the in-flight cap and the buffer's room.
+     */
+    int headersWanted() {
+        if (reachedTo)
+            return 0;
+        long left = Math.max(1, to.blockNo() - last.blockNo());
+        int room = settings.headerBuffer() - buffered.size();
+        return (int) Math.max(0, Math.min(left, Math.min(settings.headersInFlight(), room)));
+    }
+
+    /**
+     * Takes the next window: buffered headers from the front, final-zone ones only until the path reached
+     * {@code to}, at most W blocks and B bytes (always at least one block).
+     *
+     * @return the window's headers in chain order; empty if none may be fetched yet
+     */
+    List<RangeHeader> takeWindow() {
+        List<RangeHeader> window = new ArrayList<>();
+        long bytes = 0;
+        while (!buffered.isEmpty() && window.size() < settings.windowBlocks()) {
+            RangeHeader next = buffered.peek();
+            if (!reachedTo && isMutable(next))
+                break;
+            if (!window.isEmpty() && bytes + next.bodySize() > settings.windowBytes())
+                break;
+            bytes += next.bodySize();
+            window.add(buffered.poll());
+        }
+        return window;
+    }
+}

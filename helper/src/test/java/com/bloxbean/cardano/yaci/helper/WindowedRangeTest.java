@@ -1,0 +1,617 @@
+package com.bloxbean.cardano.yaci.helper;
+
+import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
+
+import static com.bloxbean.cardano.yaci.helper.EndorserBlockResolverTest.waitUntil;
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * {@link BlockRangeSync} with {@link LeiosConfig#isOneConnection()} on, end to end against {@link FakeRangePeer}
+ * (ADR 0018 D4, phase 2): classification, anchoring, the two zones, faults and D4c, Byron, callbacks and I-Suppress.
+ * Every test checks the listener's whole callback sequence.
+ */
+class WindowedRangeTest {
+    private FakeRangePeer peer;
+    private BlockRangeSync sync;
+    private RangeRecorder listener;
+    private long d4cBefore;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        peer = new FakeRangePeer();
+        listener = new RangeRecorder();
+        d4cBefore = WindowedRange.d4cRanges();
+    }
+
+    @AfterEach
+    void tearDown() throws Exception {
+        if (sync != null)
+            sync.stop();
+        peer.close();
+    }
+
+    // ---- chains ----
+
+    /** Babbage blocks numbered {@code first..first+n-1}, slot 100 + 3 × number, each body {@code 1,000} bytes. */
+    static List<RangeTestBlock> chain(int n) {
+        return extend(null, 1, n, 0, 0);
+    }
+
+    /** {@code n} blocks after {@code parent} (null: a first block), as sibling {@code variant}, slots shifted. */
+    static List<RangeTestBlock> extend(RangeTestBlock parent, long first, int n, int variant, long slotShift) {
+        List<RangeTestBlock> blocks = new ArrayList<>();
+        String prev = parent != null ? parent.hash() : "99".repeat(32);
+        for (long number = first; number < first + n; number++) {
+            RangeTestBlock block = RangeTestBlock.babbage(number, 100 + 3 * number + slotShift, prev, 1_000, variant);
+            blocks.add(block);
+            prev = block.hash();
+        }
+        return blocks;
+    }
+
+    private static List<RangeTestBlock> concat(List<RangeTestBlock> a, List<RangeTestBlock> b) {
+        return Stream.concat(a.stream(), b.stream()).toList();
+    }
+
+    private static List<String> blocks(List<RangeTestBlock> blocks) {
+        return blocks.stream().map(b -> (b.byron() ? (isBoundary(b) ? "boundary " : "byron ") : "block ") + b.hash())
+                .toList();
+    }
+
+    private static boolean isBoundary(RangeTestBlock block) {
+        return (block.blockBytes()[1] & 0xFF) == 0x00;
+    }
+
+    /** A batch: batchStarted, the blocks, batchDone. */
+    private static List<String> batch(List<RangeTestBlock> blocks) {
+        List<String> calls = new ArrayList<>();
+        calls.add("batchStarted");
+        calls.addAll(blocks(blocks));
+        calls.add("batchDone");
+        return calls;
+    }
+
+    private void start(int k, int windowBlocks) {
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC, LeiosConfig.builder()
+                .oneConnection(true).securityParameter(k).windowBlocks(windowBlocks).build());
+        sync.start(listener);
+    }
+
+    private void fetch(RangeTestBlock from, RangeTestBlock to) {
+        sync.fetch(from.point(), to.point());
+    }
+
+    private void awaitEnd() throws InterruptedException {
+        waitUntil(listener::ended, 20_000);
+        Thread.sleep(200); //anything wrongly delivered after the end shows up
+    }
+
+    /**
+     * The first request holding {@code target} (a window: the anchors are the range's endpoints) gets the reply
+     * {@code fault} makes from the blocks before {@code target} and the whole path; every other request is served.
+     */
+    private void faultAt(RangeTestBlock target,
+                         java.util.function.BiFunction<List<RangeTestBlock>, List<RangeTestBlock>,
+                                 FakeRangePeer.Reply> fault) {
+        AtomicBoolean done = new AtomicBoolean();
+        peer.rangeHook = (connection, number, path) -> {
+            int i = path.indexOf(target);
+            if (i >= 0 && done.compareAndSet(false, true))
+                return fault.apply(path.subList(0, i), path);
+            return new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
+        };
+    }
+
+    private long d4c() {
+        return WindowedRange.d4cRanges() - d4cBefore;
+    }
+
+    /** The windows requested on a connection, after its anchors: [from, to] points. */
+    private List<List<Point>> ranges(int connection) {
+        return peer.received(3, 0).stream().filter(r -> r.connection() == connection)
+                .map(FakeRangePeer.Received::points).toList();
+    }
+
+    // ---- classification (step 1) ----
+
+    @Test
+    void bothEndpointsOnTheSelectedChainAreFetchedInWindowsOnOneConnection() throws Exception {
+        List<RangeTestBlock> c = chain(30);
+        peer.select(c);
+        start(5, 4);
+
+        fetch(c.get(0), c.get(29));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        assertThat(d4c()).isZero();
+        assertThat(peer.connections.get()).isEqualTo(1);
+        //step 1: to, then from; step 2: [to, to], then [from, from]; then windows of at most W from block 2
+        assertThat(peer.received(2, 4).stream().map(FakeRangePeer.Received::points).toList())
+                .containsExactly(List.of(c.get(29).point()), List.of(c.get(0).point()));
+        List<List<Point>> ranges = ranges(1);
+        assertThat(ranges.subList(0, 2)).containsExactly(List.of(c.get(29).point(), c.get(29).point()),
+                List.of(c.get(0).point(), c.get(0).point()));
+        List<Point> windowed = new ArrayList<>();
+        for (List<Point> window : ranges.subList(2, ranges.size())) {
+            int first = indexOf(c, window.get(0));
+            int last = indexOf(c, window.get(1));
+            assertThat(last - first + 1).isBetween(1, 4);
+            for (int i = first; i <= last; i++)
+                windowed.add(c.get(i).point());
+        }
+        assertThat(windowed).isEqualTo(c.subList(1, 30).stream().map(RangeTestBlock::point).toList());
+    }
+
+    @Test
+    void theMutableZoneIsFetchedOnlyAfterItsHeadersReachTo() throws Exception {
+        List<RangeTestBlock> c = chain(30);
+        peer.select(c);
+        start(5, 4); //F = 25
+
+        fetch(c.get(0), c.get(29));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        //the peer answers in order: the 30th RequestNext (one roll back, then headers 2..30) brings to's header
+        int requestNexts = 0;
+        for (FakeRangePeer.Received message : peer.received) {
+            if (message.protocol() == 2 && message.tag() == 0)
+                requestNexts++;
+            if (message.protocol() == 3 && message.tag() == 0) {
+                int first = indexOf(c, message.points().get(0));
+                if (message.points().get(0).equals(message.points().get(1)) && requestNexts == 0)
+                    continue; //an anchor
+                if (c.get(first).blockNo() > 25)
+                    assertThat(requestNexts).as("window from block %d", c.get(first).blockNo())
+                            .isGreaterThanOrEqualTo(30);
+            }
+        }
+    }
+
+    @Test
+    void aFromInTheMutableZoneIsFetchedAgainInItsWindow() throws Exception {
+        List<RangeTestBlock> c = chain(10);
+        peer.select(c);
+        start(5, 10);
+
+        fetch(c.get(7), c.get(9)); //F = 5: from (8) is in the mutable zone
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c.subList(7, 10)));
+        assertThat(ranges(1)).containsExactly(List.of(c.get(9).point(), c.get(9).point()),
+                List.of(c.get(7).point(), c.get(7).point()), List.of(c.get(7).point(), c.get(9).point()));
+        assertThat(d4c()).isZero();
+    }
+
+    @Test
+    void fetchOfOnePointDeliversItOnce() throws Exception {
+        List<RangeTestBlock> c = chain(10);
+        peer.select(c);
+        start(5, 4);
+
+        fetch(c.get(4), c.get(4));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(List.of(c.get(4))));
+        assertThat(ranges(1)).containsExactly(List.of(c.get(4).point(), c.get(4).point())); //one internal fetch
+        assertThat(peer.received(2, 0)).as("no RequestNext").isEmpty();
+    }
+
+    @Test
+    void aPublicFetchOfAPointAfterAnInternalFetchOfIt() throws Exception {
+        List<RangeTestBlock> c = chain(10);
+        peer.select(c);
+        start(5, 4);
+        AtomicReference<Throwable> failed = new AtomicReference<>();
+        AtomicBoolean again = new AtomicBoolean();
+        listener.onCall = call -> {
+            if (call.equals("batchDone") && again.compareAndSet(false, true)) {
+                try {
+                    fetch(c.get(9), c.get(9)); //from inside batchDone, after the range's internal [to, to]
+                } catch (Throwable e) {
+                    failed.set(e);
+                }
+            }
+        };
+
+        fetch(c.get(0), c.get(9));
+        waitUntil(() -> listener.count("batchDone") == 2, 20_000);
+
+        assertThat(failed.get()).isNull();
+        List<String> expected = new ArrayList<>(batch(c));
+        expected.addAll(batch(List.of(c.get(9))));
+        assertThat(listener.withoutDisconnects()).isEqualTo(expected);
+    }
+
+    @Test
+    void anUnknownToGivesNoBlockFoundAloneOverTodaysPath() throws Exception {
+        List<RangeTestBlock> c = chain(10);
+        peer.select(c);
+        start(5, 4);
+        Point unknown = new Point(c.get(9).point().getSlot() + 3, RangeTestBlock.unknownHash());
+
+        sync.fetch(c.get(0).point(), unknown);
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).containsExactly(
+                "noBlockFound " + c.get(0).point().getSlot() + " " + unknown.getSlot());
+        assertThat(d4c()).isEqualTo(1);
+        assertThat(peer.connections.get()).as("D4c starts on a fresh connection").isEqualTo(2);
+        assertThat(listener.count("disconnect")).as("its replacement is private").isEqualTo(1);
+        assertThat(ranges(2)).containsExactly(List.of(c.get(0).point(), unknown));
+    }
+
+    @Test
+    void aToOnARetainedForkIsServedAsToday() throws Exception {
+        List<RangeTestBlock> a = chain(10);
+        List<RangeTestBlock> fork = extend(a.get(5), 7, 2, 1, 1); //7', 8' after block 6
+        peer.select(a);
+        fork.forEach(peer::hold);
+        start(5, 4);
+
+        fetch(a.get(0), fork.get(1));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(concat(a.subList(0, 6), fork)));
+        assertThat(d4c()).isEqualTo(1);
+    }
+
+    @Test
+    void reversedBoundsGiveTodaysNoBlocks() throws Exception {
+        List<RangeTestBlock> c = chain(10);
+        peer.select(c);
+        start(5, 4);
+
+        fetch(c.get(9), c.get(4));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).containsExactly(
+                "noBlockFound " + c.get(9).point().getSlot() + " " + c.get(4).point().getSlot());
+        assertThat(d4c()).isEqualTo(1);
+    }
+
+    // ---- faults ----
+
+    @Test
+    void aMissingBodyInTheSecondWindowFreezesTheRangeBeforeIt() throws Exception {
+        List<RangeTestBlock> c = chain(40);
+        peer.select(c);
+        peer.missingBodies.add(c.get(8).hash()); //block 9: a peer that checks the range exists answers NoBlocks
+        start(3, 5);
+
+        fetch(c.get(0), c.get(39));
+        awaitEnd();
+
+        //the window holding 9 gets NoBlocks: the range froze at the end of the window before it, whose last block
+        //is the m-th; D4c from there gets NoBlocks too (V7), reported with its own points
+        List<String> calls = listener.withoutDisconnects();
+        int m = calls.size() - 2;
+        assertThat(m).isBetween(1, 8);
+        List<String> expected = new ArrayList<>(List.of("batchStarted"));
+        expected.addAll(blocks(c.subList(0, m)));
+        expected.add("noBlockFound " + c.get(m - 1).point().getSlot() + " " + c.get(39).point().getSlot());
+        assertThat(calls).isEqualTo(expected);
+        assertThat(d4c()).isEqualTo(1);
+        long requestNexts = peer.received.stream().filter(r -> r.connection() == 1 && r.protocol() == 2
+                && r.tag() == 0).count();
+        assertThat(requestNexts).as("later headers were already buffered").isGreaterThan(12);
+    }
+
+    @Test
+    void anEarlyBatchDoneGoesToTodaysPathWithoutADuplicate() throws Exception {
+        List<RangeTestBlock> c = chain(20);
+        peer.select(c);
+        //the window holding 9 ends with BatchDone right before it
+        faultAt(c.get(8), (before, path) -> new FakeRangePeer.Reply(before, FakeRangePeer.Ending.BATCH_DONE));
+        start(3, 5);
+
+        fetch(c.get(0), c.get(19));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        assertThat(d4c()).isEqualTo(1);
+        assertThat(ranges(2)).as("D4c from the last delivered block").containsExactly(
+                List.of(c.get(7).point(), c.get(19).point()));
+    }
+
+    @Test
+    void aWindowWithAWrongPointGoesToTodaysPath() throws Exception {
+        List<RangeTestBlock> c = chain(20);
+        peer.select(c);
+        faultAt(c.get(8), (before, path) -> { //10 comes in 9's place
+            List<RangeTestBlock> wrong = new ArrayList<>(before);
+            wrong.add(c.get(9));
+            return new FakeRangePeer.Reply(wrong, FakeRangePeer.Ending.BATCH_DONE);
+        });
+        start(3, 5);
+
+        fetch(c.get(0), c.get(19));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        assertThat(d4c()).isEqualTo(1);
+        assertThat(ranges(2)).containsExactly(List.of(c.get(7).point(), c.get(19).point()));
+    }
+
+    @Test
+    void aDisconnectInsideTodaysPathContinuesItWithoutADuplicateThenTheNextRangeIsWindowedAgain() throws Exception {
+        List<RangeTestBlock> c = chain(20);
+        peer.select(c);
+        AtomicBoolean wrong = new AtomicBoolean();
+        AtomicBoolean cut = new AtomicBoolean();
+        peer.rangeHook = (connection, number, path) -> {
+            if (path.contains(c.get(8)) && wrong.compareAndSet(false, true)) //a wrong block in place of 9: D4c
+                return new FakeRangePeer.Reply(List.of(c.get(9)), FakeRangePeer.Ending.BATCH_DONE);
+            if (connection == 2 && cut.compareAndSet(false, true)) //D4c's request: 3 blocks, then a close
+                return new FakeRangePeer.Reply(path.subList(0, 3), FakeRangePeer.Ending.CLOSE);
+            return new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
+        };
+        start(3, 5);
+
+        fetch(c.get(0), c.get(19));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        assertThat(d4c()).isEqualTo(1);
+        assertThat(peer.connections.get()).isEqualTo(3);
+        List<List<Point>> continued = ranges(3);
+        assertThat(continued).as("still today's path, from the last delivered block").hasSize(1);
+        assertThat(continued.get(0).get(1)).isEqualTo(c.get(19).point());
+
+        //the next range on the same client: classified and windowed again
+        listener.calls.clear();
+        fetch(c.get(0), c.get(4));
+        awaitEnd();
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c.subList(0, 5)));
+        assertThat(d4c()).isEqualTo(1);
+        assertThat(peer.received(2, 4).stream().filter(r -> r.connection() == 3)).hasSize(2);
+    }
+
+    @Test
+    void aStopFromInsideACallbackEndsTheRange() throws Exception {
+        List<RangeTestBlock> c = chain(30);
+        peer.select(c);
+        listener.onCall = call -> {
+            if (call.equals("block " + c.get(9).hash()))
+                sync.stop();
+        };
+        start(3, 4);
+
+        fetch(c.get(0), c.get(29));
+        waitUntil(() -> listener.calls.contains("block " + c.get(9).hash()), 20_000);
+        Thread.sleep(500);
+
+        List<String> expected = new ArrayList<>(List.of("batchStarted"));
+        expected.addAll(blocks(c.subList(0, 10)));
+        assertThat(listener.withoutDisconnects()).isEqualTo(expected);
+        assertThat(sync.isRunning()).isFalse();
+    }
+
+    @Test
+    void aConnectionLossMidRangeReclassifiesAndContinuesWindowedFromTheResumePosition() throws Exception {
+        List<RangeTestBlock> c = chain(20);
+        peer.select(c);
+        //the window holding 9 delivers the blocks before it, then the peer closes the connection
+        faultAt(c.get(8), (before, path) -> new FakeRangePeer.Reply(before, FakeRangePeer.Ending.CLOSE));
+        start(3, 5);
+
+        fetch(c.get(0), c.get(19));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).as("every block once, one batch").isEqualTo(batch(c));
+        assertThat(listener.count("disconnect")).as("a genuine loss shows, as today").isGreaterThan(1);
+        assertThat(d4c()).isZero();
+        assertThat(peer.connections.get()).isEqualTo(2);
+        //classified again from R = 8; only [to, to] is fetched again, then windows after R
+        assertThat(peer.received(2, 4).stream().filter(r -> r.connection() == 2)
+                .map(FakeRangePeer.Received::points).toList())
+                .containsExactly(List.of(c.get(19).point()), List.of(c.get(7).point()));
+        List<List<Point>> second = ranges(2);
+        assertThat(second.get(0)).containsExactly(c.get(19).point(), c.get(19).point());
+        assertThat(second.get(1).get(0)).isEqualTo(c.get(8).point());
+        assertThat(second).noneMatch(r -> r.get(0).equals(c.get(7).point()));
+    }
+
+    @Test
+    void aConnectionLossAfterTheLastBlockBeforeBatchDoneEndsTheRange() throws Exception {
+        List<RangeTestBlock> c = chain(6);
+        peer.select(c);
+        //k = 10: the whole range is the mutable zone, one window [1..6]; it arrives whole, then the connection
+        //closes before BatchDone
+        peer.rangeHook = (connection, number, path) -> number == 3
+                ? new FakeRangePeer.Reply(path, FakeRangePeer.Ending.CLOSE)
+                : new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
+        start(10, 10);
+
+        fetch(c.get(0), c.get(5));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        waitUntil(() -> peer.connections.get() == 2, 10_000);
+        Thread.sleep(300);
+        assertThat(ranges(2)).as("nothing is fetched again").isEmpty();
+    }
+
+    @Test
+    void aParseErrorInAnInternalFetchSendsTheWholeRangeToTodaysPath() throws Exception {
+        List<RangeTestBlock> c = chain(10);
+        peer.select(c);
+        RangeTestBlock garbage = new RangeTestBlock(c.get(0).point(), 1, null, new byte[]{(byte) 0x82, 0x06, 0x01},
+                null, false);
+        peer.rangeHook = (connection, number, path) -> number == 2
+                ? new FakeRangePeer.Reply(List.of(garbage), FakeRangePeer.Ending.BATCH_DONE)
+                : new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
+        start(3, 4);
+
+        fetch(c.get(0), c.get(9));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c)); //today's request, served whole
+        assertThat(d4c()).isEqualTo(1);
+        assertThat(ranges(2)).containsExactly(List.of(c.get(0).point(), c.get(9).point()));
+    }
+
+    @Test
+    void aListenerExceptionIsReportedInPlaceAndTheRangeGoesOn() throws Exception {
+        List<RangeTestBlock> c = chain(12);
+        peer.select(c);
+        listener.throwOnBlock = c.get(4).hash();
+        start(3, 4);
+
+        fetch(c.get(0), c.get(11));
+        awaitEnd();
+
+        List<String> expected = new ArrayList<>(batch(c));
+        expected.add(expected.indexOf("block " + c.get(4).hash()) + 1, "parsingError");
+        assertThat(listener.withoutDisconnects()).isEqualTo(expected);
+        assertThat(d4c()).isZero();
+    }
+
+    // ---- the mutable zone ----
+
+    @Test
+    void aChainSwitchBetweenTheIntersectionsPublishesNoBlockOfTheNewBranch() throws Exception {
+        aChainSwitchInTheMutableZone(message -> message.tag() == 4 && peer.received(2, 4).size() == 2);
+    }
+
+    @Test
+    void aChainSwitchBeforeTheFirstRequestNextPublishesNoBlockOfTheNewBranch() throws Exception {
+        aChainSwitchInTheMutableZone(message -> message.tag() == 0);
+    }
+
+    /** k = 4, to = 12 (F = 8): when {@code when} first holds for a ChainSync message, the peer switches to a fork at 9. */
+    private void aChainSwitchInTheMutableZone(java.util.function.Predicate<FakeRangePeer.Received> when)
+            throws Exception {
+        List<RangeTestBlock> a = chain(12);
+        List<RangeTestBlock> b = concat(a.subList(0, 9), extend(a.get(8), 10, 4, 1, 50));
+        peer.select(a);
+        AtomicBoolean switched = new AtomicBoolean();
+        peer.onMessage = message -> {
+            if (message.protocol() == 2 && when.test(message) && switched.compareAndSet(false, true))
+                peer.select(b); //a's 10..12 stay held: a retained fork
+        };
+        start(4, 3);
+
+        fetch(a.get(0), a.get(11));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(a));
+        assertThat(d4c()).isEqualTo(1);
+        assertThat(listener.calls).noneMatch(call -> b.subList(9, 13).stream().anyMatch(x -> call.contains(x.hash())));
+    }
+
+    // ---- Byron ----
+
+    /** Epoch 0: regular blocks at difficulty 1..6; epoch 1: its boundary block (difficulty 6), then 7..12. */
+    private static List<RangeTestBlock> byronChain() {
+        List<RangeTestBlock> chain = new ArrayList<>();
+        String prev = "5f20df933584822601f9e3f8c024eb5eb252fe8cefb24d1317dc3d432e940ebb";
+        for (int d = 1; d <= 6; d++) {
+            RangeTestBlock block = RangeTestBlock.byronMain(0, 21_590 + d, d, prev);
+            chain.add(block);
+            prev = block.hash();
+        }
+        RangeTestBlock boundary = RangeTestBlock.byronBoundary(1, 6, prev);
+        chain.add(boundary);
+        prev = boundary.hash();
+        for (int d = 7; d <= 12; d++) {
+            RangeTestBlock block = RangeTestBlock.byronMain(1, d - 7, d, prev);
+            chain.add(block);
+            prev = block.hash();
+        }
+        return chain;
+    }
+
+    @Test
+    void byronWindowsAreBoundedByCountAcrossAnEpochBoundary() throws Exception {
+        List<RangeTestBlock> c = byronChain();
+        peer.select(c);
+        start(4, 3);
+
+        fetch(c.get(0), c.get(12));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        assertThat(d4c()).isZero();
+        for (List<Point> window : ranges(1))
+            assertThat(indexOf(c, window.get(1)) - indexOf(c, window.get(0)) + 1).isBetween(1, 3);
+    }
+
+    @Test
+    void theTwoBlockRangeOfARegularBlockAndItsBoundarySuccessorIsWindowed() throws Exception {
+        List<RangeTestBlock> c = byronChain();
+        peer.select(c);
+        start(2160, 100);
+
+        fetch(c.get(5), c.get(6)); //difficulty 6, then the boundary block at difficulty 6
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c.subList(5, 7)));
+        assertThat(d4c()).isZero();
+        assertThat(peer.received(2, 0)).as("the roll back, then one header at equal height").hasSize(2);
+    }
+
+    @Test
+    void aBoundaryBlockAndTheBlockSharingItsSlotGoToTodaysPath() throws Exception {
+        List<RangeTestBlock> c = byronChain();
+        peer.select(c);
+        start(2160, 100);
+
+        fetch(c.get(6), c.get(7)); //equal slots, different hashes
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c.subList(6, 8)));
+        assertThat(d4c()).isEqualTo(1);
+    }
+
+    // ---- opt-in ----
+
+    @Test
+    void withTheFeatureOffTheRangeIsTodaysSingleRequest() throws Exception {
+        List<RangeTestBlock> c = chain(10);
+        peer.select(c);
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC);
+        sync.start(listener);
+
+        fetch(c.get(0), c.get(9));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        assertThat(peer.received(2, 4)).as("no ChainSync").isEmpty();
+        assertThat(ranges(1)).containsExactly(List.of(c.get(0).point(), c.get(9).point()));
+    }
+
+    @Test
+    void theOptInDefaultsToTheSystemProperty() {
+        String old = System.getProperty(LeiosConfig.ONE_CONNECTION_PROPERTY);
+        try {
+            System.clearProperty(LeiosConfig.ONE_CONNECTION_PROPERTY);
+            assertThat(LeiosConfig.defaultConfig().isOneConnection()).isFalse();
+            System.setProperty(LeiosConfig.ONE_CONNECTION_PROPERTY, "true");
+            assertThat(LeiosConfig.defaultConfig().isOneConnection()).isTrue();
+            assertThat(LeiosConfig.builder().oneConnection(false).build().isOneConnection()).isFalse();
+        } finally {
+            if (old == null)
+                System.clearProperty(LeiosConfig.ONE_CONNECTION_PROPERTY);
+            else
+                System.setProperty(LeiosConfig.ONE_CONNECTION_PROPERTY, old);
+        }
+    }
+
+    private static int indexOf(List<RangeTestBlock> chain, Point point) {
+        for (int i = 0; i < chain.size(); i++)
+            if (chain.get(i).point().equals(point))
+                return i;
+        return -1;
+    }
+}
