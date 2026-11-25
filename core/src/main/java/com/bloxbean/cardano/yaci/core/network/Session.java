@@ -7,7 +7,6 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import lombok.extern.slf4j.Slf4j;
 
-import java.net.BindException;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.List;
@@ -268,7 +267,7 @@ class Session implements Disposable {
             } catch (InterruptedException e) {
                 throw e;
             } catch (Exception e) {
-                if (!config.isLocalBindFallbackToEphemeral() || !hasCause(e, BindException.class)) {
+                if (!ConnectionPolicy.fallsBackToEphemeral(config, e)) {
                     throw e;
                 }
                 log.warn("Local bind {} failed for {}; retrying with OS-assigned source port: {}",
@@ -286,17 +285,6 @@ class Session implements Disposable {
     private String localBindLogSuffix() {
         SocketAddress localAddress = localBindAddress();
         return localAddress != null ? " from " + localAddress : "";
-    }
-
-    private static boolean hasCause(Throwable error, Class<? extends Throwable> type) {
-        Throwable current = error;
-        while (current != null) {
-            if (type.isInstance(current)) {
-                return true;
-            }
-            current = current.getCause();
-        }
-        return false;
     }
 
     private void logAddressResolutionFailure(Exception failure) {

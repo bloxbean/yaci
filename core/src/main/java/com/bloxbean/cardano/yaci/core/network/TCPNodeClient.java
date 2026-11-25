@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class TCPNodeClient extends NodeClient {
     private String host;
     private int port;
-    private ConnectionPolicy policy;
+    private DnsRotatingSocketAddressProvider socketAddressProvider;
 
     /**
      * Constructor with NodeClientConfig for configurable connection behavior.
@@ -45,7 +45,8 @@ public class TCPNodeClient extends NodeClient {
         super(config, handshakeAgent, agents);
         this.host = host;
         this.port = port;
-        this.policy = new ConnectionPolicy(host, port, getConfig());
+        this.socketAddressProvider = new DnsRotatingSocketAddressProvider(host, port,
+                getConfig().getSocketAddressFamily());
     }
 
     /**
@@ -68,7 +69,7 @@ public class TCPNodeClient extends NodeClient {
     @Override
     protected List<SocketAddress> createSocketAddressCandidates() {
         if (getConfig().getSocketAddressResolutionMode() == SocketAddressResolutionMode.DNS_ROTATING)
-            return policy.candidates();
+            return socketAddressProvider.get();
 
         return super.createSocketAddressCandidates();
     }
