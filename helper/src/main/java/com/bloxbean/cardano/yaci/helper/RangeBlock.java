@@ -44,7 +44,7 @@ record RangeBlock(RangeHeader header, byte[] bytes, Block block, ByronMainBlock 
      * The {@code onParsingError} for a listener exception on this block, as {@code BlockfetchAgent} makes it: the
      * block's bytes, and its number read from a post-Byron header (none for Byron).
      */
-    BlockParseRuntimeException parsingError(RuntimeException e) {
+    BlockParseRuntimeException parsingError(Exception e) {
         return new BlockParseRuntimeException(block != null ? header.blockNo() : null, bytes, e);
     }
 }

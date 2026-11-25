@@ -33,6 +33,8 @@ final class RangeRecorder implements BlockChainDataListener {
     /** If set, only the first callback for {@link #throwOnBlock} throws. */
     volatile boolean throwOnce;
     volatile boolean throwOnBatchStarted;
+    /** If set, the block {@link #throwOnBlock} names throws a checked exception, undeclared. */
+    volatile boolean throwChecked;
 
     private void record(String call) {
         calls.add(call);
@@ -44,6 +46,11 @@ final class RangeRecorder implements BlockChainDataListener {
     /** The calls without the {@code disconnect}s that each connection start reports, as today. */
     List<String> withoutDisconnects() {
         return calls.stream().filter(c -> !c.equals("disconnect")).toList();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> void sneakyThrow(Throwable e) throws E {
+        throw (E) e;
     }
 
     long count(String call) {
@@ -62,6 +69,8 @@ final class RangeRecorder implements BlockChainDataListener {
         if (hash.equals(throwOnBlock)) {
             if (throwOnce)
                 throwOnBlock = null;
+            if (throwChecked)
+                sneakyThrow(new java.io.IOException("a checked listener failure"));
             throw new IllegalStateException("listener failure");
         }
     }

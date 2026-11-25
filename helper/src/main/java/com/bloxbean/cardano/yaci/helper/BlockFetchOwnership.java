@@ -26,9 +26,8 @@ import java.util.Deque;
  *   <li>{@link #abandon} drops every operation. Their requests stay counted until answered: what they still deliver
  *       is discarded, and never reaches a later operation. A new connection starts with nothing outstanding.</li>
  * </ul>
- * Connection loss is reported to the {@link Operation}'s owner separately, through {@code onDisconnect}. Every call
- * into an operation, and every change of ownership, holds the owner's lock, so they are serialized with the owner's
- * other events.
+ * One per connection ({@link RangeLink}); everything runs on the start's event loop (ADR 0018 D1), so nothing here
+ * is locked. Connection loss is the owner's to handle: a new connection has a new ownership.
  */
 @Slf4j
 final class BlockFetchOwnership implements BlockfetchAgentListener {
@@ -61,54 +60,38 @@ final class BlockFetchOwnership implements BlockfetchAgentListener {
     }
 
     private final BlockfetchAgent agent;
-    private final Object lock;
-    private final Runnable onDisconnect;
     /** The live operations, oldest first: the peer answers their requests in this order. */
     private final Deque<Owned> operations = new ArrayDeque<>();
     /** Requests of abandoned operations still to be answered: they come before every live one. */
     private int abandoned;
 
-    /**
-     * @param lock         the owner's lock, held for every call into an operation
-     * @param onDisconnect told of every {@code onDisconnect} of the agent: a close, and each connection start
-     */
-    BlockFetchOwnership(BlockfetchAgent agent, Object lock, Runnable onDisconnect) {
+    BlockFetchOwnership(BlockfetchAgent agent) {
         this.agent = agent;
-        this.lock = lock;
-        this.onDisconnect = onDisconnect;
         agent.addListener(this);
     }
 
     void begin(Purpose purpose, Point from, Point to, Operation operation) {
-        synchronized (lock) {
-            Owned last = operations.peekLast();
-            if (last != null && (purpose != Purpose.WINDOW || last.purpose() != Purpose.WINDOW))
-                throw new IllegalStateException("BlockFetch is owned by a " + last.purpose() + " operation");
-            operations.add(new Owned(purpose, from, to, operation));
-            agent.requestRange(from, to);
-        }
+        Owned last = operations.peekLast();
+        if (last != null && (purpose != Purpose.WINDOW || last.purpose() != Purpose.WINDOW))
+            throw new IllegalStateException("BlockFetch is owned by a " + last.purpose() + " operation");
+        operations.add(new Owned(purpose, from, to, operation));
+        agent.requestRange(from, to);
     }
 
     /** Drops every operation: the remaining replies to their requests are discarded. */
     void abandon() {
-        synchronized (lock) {
-            abandoned += operations.size();
-            operations.clear();
-        }
+        abandoned += operations.size();
+        operations.clear();
     }
 
     /** The purpose of the operation being answered, or null if none is live. */
     Purpose purpose() {
-        synchronized (lock) {
-            return abandoned == 0 && !operations.isEmpty() ? operations.peek().purpose() : null;
-        }
+        return abandoned == 0 && !operations.isEmpty() ? operations.peek().purpose() : null;
     }
 
     /** The live operations: requests sent and not yet answered, abandoned ones not counted. */
     int inFlight() {
-        synchronized (lock) {
-            return operations.size();
-        }
+        return operations.size();
     }
 
     /** The operation the current reply belongs to; null while an abandoned request is being answered. */
@@ -118,11 +101,9 @@ final class BlockFetchOwnership implements BlockfetchAgentListener {
 
     @Override
     public void batchStarted() {
-        synchronized (lock) {
-            Operation operation = answering();
-            if (operation != null)
-                operation.batchStarted();
-        }
+        Operation operation = answering();
+        if (operation != null)
+            operation.batchStarted();
     }
 
     @Override
@@ -141,40 +122,32 @@ final class BlockFetchOwnership implements BlockfetchAgentListener {
     }
 
     private void block(RangeBlock block) {
-        synchronized (lock) {
-            Operation operation = answering();
-            if (operation != null)
-                operation.block(block);
-            else if (log.isDebugEnabled())
-                log.debug("Discarded block {} of an abandoned BlockFetch operation", block.header().point());
-        }
+        Operation operation = answering();
+        if (operation != null)
+            operation.block(block);
+        else if (log.isDebugEnabled())
+            log.debug("Discarded block {} of an abandoned BlockFetch operation", block.header().point());
     }
 
     @Override
     public void onParsingError(BlockParseRuntimeException e) {
-        synchronized (lock) {
-            Operation operation = answering();
-            if (operation != null)
-                operation.parsingError(e);
-        }
+        Operation operation = answering();
+        if (operation != null)
+            operation.parsingError(e);
     }
 
     @Override
     public void batchDone() {
-        synchronized (lock) {
-            Operation ended = end();
-            if (ended != null)
-                ended.done();
-        }
+        Operation ended = end();
+        if (ended != null)
+            ended.done();
     }
 
     @Override
     public void noBlockFound(Point from, Point to) {
-        synchronized (lock) {
-            Operation ended = end();
-            if (ended != null)
-                ended.noBlocks();
-        }
+        Operation ended = end();
+        if (ended != null)
+            ended.noBlocks();
     }
 
     /** Ends the oldest request: an abandoned one, else the oldest live operation, which is returned. */
@@ -185,15 +158,5 @@ final class BlockFetchOwnership implements BlockfetchAgentListener {
         }
         Owned ended = operations.poll();
         return ended != null ? ended.operation() : null;
-    }
-
-    /** A close, or a connection start: nothing is outstanding on a new connection. */
-    @Override
-    public void onDisconnect() {
-        synchronized (lock) {
-            operations.clear();
-            abandoned = 0;
-        }
-        onDisconnect.run();
     }
 }

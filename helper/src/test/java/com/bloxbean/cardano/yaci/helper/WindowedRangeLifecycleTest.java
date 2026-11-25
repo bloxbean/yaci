@@ -21,6 +21,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class WindowedRangeLifecycleTest {
     private static final long RECONNECT_MILLIS = 200;
+    private static final long HANDSHAKE_TIMEOUT_MILLIS = 30_000;
 
     private FakeRangePeer peer;
     private RangeRecorder listener;
@@ -44,10 +45,14 @@ class WindowedRangeLifecycleTest {
 
     /** A windowed client with short reconnect and promotion delays (no CompleteBlockAssembler in front). */
     private void startClient(long promotionMillis) {
-        client = new WindowedRangeClient("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
-                RangeSettings.of(3, 4, 2L * 1024 * 1024), new BlockFetchAgentListenerAdapter(listener),
-                RECONNECT_MILLIS, promotionMillis);
+        newClient(promotionMillis, HANDSHAKE_TIMEOUT_MILLIS);
         client.start();
+    }
+
+    private void newClient(long promotionMillis, long handshakeTimeoutMillis) {
+        client = new WindowedRangeClient("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
+                RangeSettings.of(3, 4, 2L * 1024 * 1024), new BlockFetchAgentListenerAdapter(listener), () -> false,
+                new StartConnection.Timings(RECONNECT_MILLIS, promotionMillis, handshakeTimeoutMillis));
     }
 
     /** The window holding block 9 gets block 10 in its place: a verification fault, so D4c. */
@@ -144,7 +149,7 @@ class WindowedRangeLifecycleTest {
         wrongBlockAt9(c, FakeRangePeer.Ending.BATCH_DONE);
         CountDownLatch release = new CountDownLatch(1);
         peer.holdHandshake = release;
-        startClient(StartConnection.PROMOTION_MILLIS);
+        startClient(StartConnection.Timings.DEFAULT.promotionMillis());
 
         client.fetch(c.get(0).point(), c.get(19).point());
         waitUntil(() -> peer.connections.get() == 2, 10_000);
@@ -154,7 +159,7 @@ class WindowedRangeLifecycleTest {
         client.shutdown();
         assertThat(client.isRunning()).isFalse();
         release.countDown();
-        Thread.sleep(1_000);
+        waitUntil(() -> client.lifecycle().isTerminated(), 10_000); //the start's loop is gone with it
 
         assertThat(peer.connections.get()).as("no connection after the stop").isEqualTo(2);
         assertThat(peer.received.stream().filter(r -> r.connection() == 2 && r.protocol() != 0)).isEmpty();
@@ -168,7 +173,7 @@ class WindowedRangeLifecycleTest {
         peer.select(c);
         wrongBlockAt9(c, FakeRangePeer.Ending.BATCH_DONE);
         peer.refuseHandshake.add(2);
-        startClient(StartConnection.PROMOTION_MILLIS);
+        startClient(StartConnection.Timings.DEFAULT.promotionMillis());
 
         client.fetch(c.get(0).point(), c.get(19).point());
         waitUntil(listener::ended, 20_000);
@@ -184,7 +189,7 @@ class WindowedRangeLifecycleTest {
         List<RangeTestBlock> c = WindowedRangeTest.chain(20);
         peer.select(c);
         wrongBlockAt9(c, FakeRangePeer.Ending.CLOSE); //the wrong block, then the peer closes too
-        startClient(StartConnection.PROMOTION_MILLIS);
+        startClient(StartConnection.Timings.DEFAULT.promotionMillis());
 
         client.fetch(c.get(0).point(), c.get(19).point());
         waitUntil(listener::ended, 20_000);
@@ -211,7 +216,7 @@ class WindowedRangeLifecycleTest {
                 }
             }
         };
-        startClient(StartConnection.PROMOTION_MILLIS);
+        startClient(StartConnection.Timings.DEFAULT.promotionMillis());
         client.fetch(c.get(0).point(), c.get(9).point());
         assertThat(inOnBlock.await(10, TimeUnit.SECONDS)).isTrue();
 
@@ -231,5 +236,80 @@ class WindowedRangeLifecycleTest {
         listener.onCall = null;
         release.countDown();
         waitUntil(listener::ended, 20_000);
+    }
+
+    @Test
+    void aSilentHandshakeTimesOutAndTheNextConnectionServes() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(10);
+        peer.select(c);
+        peer.silentHandshake.add(1);
+        newClient(StartConnection.Timings.DEFAULT.promotionMillis(), 300);
+
+        client.start(); //returns once connection 2's handshake was accepted
+        client.fetch(c.get(0).point(), c.get(9).point());
+        waitUntil(listener::ended, 20_000);
+
+        assertThat(peer.connections.get()).isEqualTo(2);
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+    }
+
+    @Test
+    void aStopWhileTheFirstHandshakeIsUnansweredEndsTheStartAndItsLoop() throws Exception {
+        peer.select(WindowedRangeTest.chain(3));
+        peer.silentHandshake.add(1);
+        newClient(StartConnection.Timings.DEFAULT.promotionMillis(), HANDSHAKE_TIMEOUT_MILLIS);
+        CountDownLatch started = new CountDownLatch(1);
+        Thread starter = new Thread(() -> {
+            client.start();
+            started.countDown();
+        });
+        starter.start();
+        waitUntil(() -> peer.received(0, 0).size() == 1, 10_000); //the link is up, its handshake unanswered
+
+        client.shutdown();
+
+        assertThat(started.await(5, TimeUnit.SECONDS)).as("start() returned").isTrue();
+        waitUntil(() -> client.lifecycle().isTerminated(), 10_000);
+        assertThat(peer.connections.get()).isEqualTo(1);
+    }
+
+    @Test
+    void aPromotedDisconnectComesBeforeAnythingTheReplacementDelivers() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(20);
+        peer.select(c);
+        wrongBlockAt9(c, FakeRangePeer.Ending.BATCH_DONE);
+        CountDownLatch handshake = new CountDownLatch(1);
+        peer.holdHandshake = handshake;
+        CountDownLatch inPromoted = new CountDownLatch(1);
+        CountDownLatch leavePromoted = new CountDownLatch(1);
+        startClient(300);
+        listener.onCall = call -> {
+            if (call.equals("disconnect")) { //the promoted one: the first after the start's
+                inPromoted.countDown();
+                handshake.countDown(); //the replacement's handshake completes while this callback runs
+                try {
+                    leavePromoted.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+
+        client.fetch(c.get(0).point(), c.get(19).point());
+        assertThat(inPromoted.await(10, TimeUnit.SECONDS)).isTrue();
+        int before = listener.calls.size();
+        Thread.sleep(500); //the handshake reply has arrived by now; nothing may be delivered while we are inside
+        assertThat(listener.calls).hasSize(before);
+        listener.onCall = null;
+        leavePromoted.countDown();
+        waitUntil(listener::ended, 20_000);
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        int promoted = java.util.stream.IntStream.range(1, listener.calls.size())
+                .filter(i -> listener.calls.get(i).equals("disconnect")).findFirst().orElse(-1);
+        assertThat(promoted).isPositive();
+        assertThat(listener.calls.subList(promoted, listener.calls.size()))
+                .as("the replacement's blocks come after the promoted disconnect")
+                .contains("block " + c.get(8).hash());
     }
 }

@@ -8,33 +8,34 @@ import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Tip;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.n2n.RangeChainSyncListener;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgentListener;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.Reason;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant;
+import lombok.extern.slf4j.Slf4j;
 
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
  * {@link BlockRangeSync}'s client with {@link LeiosConfig#isOneConnection()} on (ADR 0018 D4, phase 2): each
  * {@code fetch(from, to)} is a {@link WindowedRange} on the start's one connection, whose lifecycle
- * {@link StartConnection} owns.
+ * {@link StartConnection} owns on the start's pinned event loop (D1).
  * <ul>
- *   <li>The listener receives only what a range publishes ({@link RangeDelivery#synchronous}): blocks and markers
- *       reach {@code CompleteBlockAssembler} on the connection's event loop, as today; endorser blocks still come
- *       over its side connection. {@code onDisconnect} is reported as today, except for D4c's private replacement.
- *   </li>
- *   <li>This object's monitor serializes the range's events, and listener callbacks run under it, as on today's
- *       event loop. {@link #fetch} and {@link #shutdown} never take it: a fetch is checked on the range's own state
- *       and started on the event loop; a stop retires the start at once and closes it asynchronously (D1).</li>
+ *   <li>The listener receives only what a range publishes ({@link RangeDelivery#synchronous}), on the start's loop:
+ *       blocks and markers reach {@code CompleteBlockAssembler} as today, and endorser blocks still come over its side
+ *       connection. {@code onDisconnect} is reported as today, except for D4c's private replacement.</li>
+ *   <li>Everything here runs on that loop, except {@link #fetch} and {@link #shutdown}, which only read volatile state
+ *       and post to it: neither waits for a callback in progress.</li>
  * </ul>
  */
+@Slf4j
 final class WindowedRangeClient implements RangeClient, StartConnection.Owner, WindowedRange.Connection {
-    private final String host;
-    private final int port;
     private final VersionTable versionTable;
     private final RangeSettings settings;
     private final RangeDelivery delivery;
+    private final BooleanSupplier halted;
     private final StartConnection lifecycle;
     private final PeerAddress.Tracker peer;
     private final AtomicReference<WindowedRange> range = new AtomicReference<>();
@@ -43,22 +44,23 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     private volatile int lastKeepAliveResponseCookie;
     private volatile long lastKeepAliveResponseTime;
 
-    /** @param listener the start's listener chain, as {@code BlockfetchAgent} would call it */
+    /**
+     * @param listener the start's listener chain, as {@code BlockfetchAgent} would call it
+     * @param halted   true once that chain halted the start (a Leios halt): no more requests from then on
+     */
     WindowedRangeClient(String host, int port, long protocolMagic, RangeSettings settings,
-                        BlockfetchAgentListener listener) {
-        this(host, port, protocolMagic, settings, listener, StartConnection.RECONNECT_DELAY_MILLIS,
-                StartConnection.PROMOTION_MILLIS);
+                        BlockfetchAgentListener listener, BooleanSupplier halted) {
+        this(host, port, protocolMagic, settings, listener, halted, StartConnection.Timings.DEFAULT);
     }
 
     WindowedRangeClient(String host, int port, long protocolMagic, RangeSettings settings,
-                        BlockfetchAgentListener listener, long reconnectDelayMillis, long promotionMillis) {
-        this.host = host;
-        this.port = port;
+                        BlockfetchAgentListener listener, BooleanSupplier halted, StartConnection.Timings timings) {
         this.versionTable = N2NVersionTableConstant.v4AndAbove(protocolMagic);
         this.settings = settings;
         this.delivery = RangeDelivery.synchronous(listener);
+        this.halted = halted;
         this.peer = new PeerAddress.Tracker(host, port);
-        this.lifecycle = new StartConnection(this, this, reconnectDelayMillis, promotionMillis);
+        this.lifecycle = new StartConnection(host, port, this, timings);
     }
 
     // ---- RangeClient ----
@@ -71,33 +73,35 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     }
 
     /**
-     * Starts a range. Fails fast, without waiting for a callback in progress, if the start is retired or a range is
-     * still in progress (with the feature on, as {@link BlockRangeSync#fetch} documents).
+     * Starts a range on the start's loop. Fails fast if the start is retired, or a range is still in progress: its
+     * end ({@code batchDone} or {@code noBlockFound}) admits the next range only from inside that callback until it
+     * returns, so the delivering listener's own fetch there always wins.
      */
     @Override
     public void fetch(Point from, Point to) {
         if (lifecycle.isRetired())
             throw new IllegalStateException("fetch() should be called after start()");
         WindowedRange previous = range.get();
-        if (previous != null && !previous.isFinished())
+        if (previous != null && !previous.admitsNext(lifecycle.inLoop()))
             throw new IllegalStateException("A range is in progress: " + previous.state());
-        WindowedRange next = new WindowedRange(from, to, settings, new RangePublisher(delivery, lifecycle::isRetired),
-                this);
+        WindowedRange next = new WindowedRange(from, to, settings,
+                new RangePublisher(delivery, this::stopped, this::markerFailed), this);
         if (!range.compareAndSet(previous, next))
             throw new IllegalStateException("A range is in progress");
-        RangeLink link = lifecycle.current();
-        if (link != null && link.accepted)
-            link.execute(() -> drive(link, next)); //else the next accepted handshake starts it
-    }
-
-    private void drive(RangeLink link, WindowedRange next) {
-        synchronized (this) {
-            if (link == lifecycle.current() && link.accepted && range.get() == next && !lifecycle.isRetired())
-                next.connected(link);
+        if (!lifecycle.execute(() -> drive(next))) {
+            range.compareAndSet(next, previous);
+            throw new IllegalStateException("fetch() should be called after start()");
         }
     }
 
-    /** Retires the start at once; its connection is closed on another thread (D1, I-Stop). Never waits. */
+    /** On the loop: start {@code next} now if a connection is up; else the next accepted handshake starts it. */
+    private void drive(WindowedRange next) {
+        RangeLink link = lifecycle.current();
+        if (range.get() == next && link != null && link.accepted && active() == next)
+            next.connected(link);
+    }
+
+    /** Retires the start at once; its connection closes on the start's loop (D1, I-Stop). Never waits. */
     @Override
     public void shutdown() {
         lifecycle.retire();
@@ -123,8 +127,8 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     @Override
     public void sendKeepAliveMessage(int cookie) {
         RangeLink link = lifecycle.current();
-        if (link != null && link.accepted)
-            link.keepAlive.sendKeepAlive(cookie);
+        if (link != null)
+            link.sendKeepAlive(cookie);
     }
 
     @Override
@@ -142,17 +146,26 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
         return d4cRanges.get();
     }
 
-    // ---- StartConnection.Owner ----
+    StartConnection lifecycle() {
+        return lifecycle;
+    }
+
+    // ---- StartConnection.Owner (on the loop) ----
 
     @Override
     public RangeLink newLink(int generation) {
-        RangeLink link = new RangeLink(generation, host, port, versionTable, this, lifecycle::disconnected);
+        RangeLink link = new RangeLink(generation, versionTable);
         link.handshake.addListener(new HandshakeAgentListener() {
             @Override
             public void handshakeOk() {
                 acceptedVersion = link.handshake.getProtocolVersion();
                 link.keepAlive.sendKeepAlive(1234); //as BlockFetcher does
-                lifecycle.handshakeAccepted(link);
+                lifecycle.handshakeEnded(link, true);
+            }
+
+            @Override
+            public void handshakeError(Reason reason) {
+                lifecycle.handshakeEnded(link, false);
             }
         });
         link.keepAlive.addListener(response -> {
@@ -190,10 +203,27 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
         lifecycle.replacePrivately();
     }
 
-    /** The range to drive, or null: none, or the start was retired (then the range is frozen here). Under the lock. */
+    /** True once the start is retired or halted: nothing more is requested or published. */
+    private boolean stopped() {
+        return lifecycle.isRetired() || halted.getAsBoolean();
+    }
+
+    /**
+     * A marker callback threw (D1): it goes to the connection's channel error handling, as today's
+     * {@code Agent.receiveResponse} lets it, never to a block's {@code onParsingError}.
+     */
+    private void markerFailed(Exception e) {
+        RangeLink link = lifecycle.current();
+        if (link != null && link.channel() != null)
+            link.channel().pipeline().fireExceptionCaught(e);
+        else
+            log.warn("A listener callback failed", e);
+    }
+
+    /** The range to drive, or null: none, or the start is stopped (then the range is frozen here). */
     private WindowedRange active() {
         WindowedRange current = range.get();
-        if (current != null && lifecycle.isRetired()) {
+        if (current != null && stopped()) {
             current.stop();
             return null;
         }
@@ -214,56 +244,44 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
 
         @Override
         public void intersectFound(Point point, Tip tip) {
-            synchronized (WindowedRangeClient.this) {
-                WindowedRange current = target();
-                if (current != null)
-                    current.intersectFound(point);
-            }
+            WindowedRange current = target();
+            if (current != null)
+                current.intersectFound(point);
         }
 
         @Override
         public void intersectNotFound(Tip tip) {
-            synchronized (WindowedRangeClient.this) {
-                WindowedRange current = target();
-                if (current != null)
-                    current.intersectNotFound();
-            }
+            WindowedRange current = target();
+            if (current != null)
+                current.intersectNotFound();
         }
 
         @Override
         public void rollForward(RollForward rollForward) {
-            synchronized (WindowedRangeClient.this) {
-                WindowedRange current = target();
-                if (current != null)
-                    current.rollForward(rollForward);
-            }
+            WindowedRange current = target();
+            if (current != null)
+                current.rollForward(rollForward);
         }
 
         @Override
         public void rollBackward(Point point, Tip tip) {
-            synchronized (WindowedRangeClient.this) {
-                WindowedRange current = target();
-                if (current != null)
-                    current.rollBackward(point);
-            }
+            WindowedRange current = target();
+            if (current != null)
+                current.rollBackward(point);
         }
 
         @Override
         public void awaitReply() {
-            synchronized (WindowedRangeClient.this) {
-                WindowedRange current = target();
-                if (current != null)
-                    current.awaitReply();
-            }
+            WindowedRange current = target();
+            if (current != null)
+                current.awaitReply();
         }
 
         @Override
         public void unreadableReply() {
-            synchronized (WindowedRangeClient.this) {
-                WindowedRange current = target();
-                if (current != null)
-                    current.unreadableReply();
-            }
+            WindowedRange current = target();
+            if (current != null)
+                current.unreadableReply();
         }
     }
 }

@@ -98,7 +98,15 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
 
     private void onReceiveBlocks(MsgBlock message) {
         byte[] body = message.getBytes();
-        blockBytes = body;
+        blockBytes = body; //for this block's callbacks only: not kept after them
+        try {
+            receiveBlock(body);
+        } finally {
+            blockBytes = null;
+        }
+    }
+
+    private void receiveBlock(byte[] body) {
 
         try {
             int eraValue = EraUtil.getEraValue(body);
@@ -205,8 +213,8 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
     }
 
     /**
-     * The bytes of the last block received, as sent ({@code MsgBlock}'s block bytes). Set before the block's listeners
-     * are called, so within a listener's callback for a block (or its parse error) they are that block's bytes.
+     * The bytes of the block being received, as sent ({@code MsgBlock}'s block bytes): set only while that block's
+     * listeners are called (its block or parse error callback), null otherwise.
      */
     public byte[] getBlockBytes() {
         return blockBytes;

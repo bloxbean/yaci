@@ -92,8 +92,9 @@ public class BlockRangeSync {
     public void start(BlockChainDataListener blockChainDataListener) {
         control.startNew(blockChainDataListener, listener -> {
             BlockFetchAgentListenerAdapter blockfetchAgentListener = new BlockFetchAgentListenerAdapter(listener);
-            if (rangeSettings != null)
-                return new WindowedRangeClient(host, port, protocolMagic, rangeSettings, blockfetchAgentListener);
+            if (rangeSettings != null) //a halt stops the range's requests at once (ADR 0018 D4)
+                return new WindowedRangeClient(host, port, protocolMagic, rangeSettings, blockfetchAgentListener,
+                        listener instanceof CompleteBlockAssembler delegate ? delegate::isHalted : () -> false);
 
             BlockFetcher fetcher = new BlockFetcher(host, port, protocolMagic);
             fetcher.addBlockFetchListener(blockfetchAgentListener);
@@ -170,6 +171,14 @@ public class BlockRangeSync {
      */
     public boolean isRunning() {
         return control.isRunning();
+    }
+
+    /**
+     * With {@link LeiosConfig#isOneConnection()} on: the ranges of the current start that went to today's path (ADR
+     * 0018 D4c), a metric; 0 otherwise. Package-private until the owner decides on public API.
+     */
+    long d4cRanges() {
+        return control.client() instanceof WindowedRangeClient windowed ? windowed.d4cRanges() : 0;
     }
 
     private long mainMagic(RangeClient fetcher) {

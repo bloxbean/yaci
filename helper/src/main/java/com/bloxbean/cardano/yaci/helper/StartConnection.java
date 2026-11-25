@@ -1,87 +1,102 @@
 package com.bloxbean.cardano.yaci.helper;
 
+import io.netty.channel.EventLoop;
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.util.concurrent.DefaultThreadFactory;
+import io.netty.util.concurrent.ScheduledFuture;
 import lombok.extern.slf4j.Slf4j;
 
-import java.util.concurrent.CountDownLatch;
+import java.net.InetSocketAddress;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 
 /**
- * The connection lifecycle of one windowed start (ADR 0018 D1, D3, D4c): the one owner of its current link, its
- * reconnects, its private replacement and its retirement. Phase 3's pinned loop takes over this seam.
+ * The connection lifecycle of one windowed start (ADR 0018 D1, D3, D4c), on the start's own pinned event loop: one
+ * single thread, created with the start and shut down when it retires. Every connection of the start registers on it,
+ * and every lifecycle step runs on it: opening a link, the connect and handshake outcomes, a close, the reconnect, the
+ * private replacement and its promotion, retirement. So does every listener callback (C1). Nothing here is locked.
  * <ul>
- *   <li><b>Links.</b> One {@link RangeLink} at a time is current. A link's events are acted on only while it is
- *       current, so a late close of a retired connection never touches the fresh one.</li>
- *   <li><b>Connecting.</b> {@link #start} connects on the caller's thread, retrying until a handshake is accepted,
- *       as today's start. After a close the same loop runs on a thread of its own, never an event loop. A refused or
- *       failed handshake is a failed attempt: it is retried after the delay.</li>
- *   <li><b>Private replacement</b> (D4c entry). {@link #replacePrivately} closes the current link; the close and the
- *       next link's start report no {@code onDisconnect}, until a handshake is accepted. If none is accepted within
- *       the promotion delay, the replacement becomes genuine: one {@code onDisconnect} is delivered, and the loop keeps
- *       trying.</li>
- *   <li><b>Retirement.</b> {@link #retire} takes no lock and never waits: the start is retired when it returns
- *       ({@link #isRunning()} is false), and the link is shut down on another thread. A link opened after that is shut
- *       down again (I-Stop).</li>
+ *   <li><b>Links.</b> One {@link RangeLink} at a time is current; a link's events count only while it is current.</li>
+ *   <li><b>Connecting.</b> The address is resolved off the loop; the connect and the handshake are asynchronous on it.
+ *       A failed connect, a refused handshake, or none within the handshake timeout closes the link, and a new one
+ *       is tried after the delay. After the close of an accepted link a new one is tried at once.</li>
+ *   <li><b>onDisconnect</b> is reported as today: when a connection is made (as {@code Session} reports it) and when
+ *       it closes, except during a private replacement.</li>
+ *   <li><b>Private replacement</b> (D4c entry): the current link is closed; nothing is reported until a handshake
+ *       is accepted. If none is within the promotion delay, one {@code onDisconnect} is reported then, ahead of
+ *       anything the replacement delivers, and the replacement goes on.</li>
+ *   <li><b>Retirement.</b> {@link #retire()} only sets the flag and posts the rest: no lock, no wait. On the loop the
+ *       current link is closed (a connect or handshake in progress is cancelled with it), its close is reported
+ *       (I-Stop), and the loop shuts down.</li>
  * </ul>
- * Every decision is taken under the start's lock; listener callbacks ({@link Owner#disconnected()}) are made after
- * releasing it.
  */
 @Slf4j
 final class StartConnection {
-    static final long RECONNECT_DELAY_MILLIS = 8_000;
-    static final long PROMOTION_MILLIS = 15_000;
-    /** Timing only: a promotion's callback runs on {@link #CALLBACKS}. */
-    private static final ScheduledExecutorService TIMER = Executors.newSingleThreadScheduledExecutor(task -> {
-        Thread thread = new Thread(task, "yaci-range-timer");
-        thread.setDaemon(true);
-        return thread;
-    });
-    private static final ExecutorService CALLBACKS = Executors.newCachedThreadPool(task -> {
-        Thread thread = new Thread(task, "yaci-range-callback");
-        thread.setDaemon(true);
-        return thread;
-    });
+    /** The lifecycle's delays. */
+    record Timings(long reconnectDelayMillis, long promotionMillis, long handshakeTimeoutMillis) {
+        static final Timings DEFAULT = new Timings(8_000, 15_000, 30_000);
+    }
 
-    /** What the start's client does for its lifecycle. */
+    /** What the start's client does for its lifecycle. Every call is on the start's loop. */
     interface Owner {
         /** A new link, its listeners wired; it is not connected yet. */
         RangeLink newLink(int generation);
 
-        /** The current link's handshake was accepted. Under the lock. */
+        /** The current link's handshake was accepted: the range may use it. */
         void linkUp(RangeLink link);
 
-        /** The current link closed. Under the lock. */
+        /** The current link, accepted before, closed. */
         void linkLost(RangeLink link);
 
-        /** A genuine disconnect, for the listener ({@code onDisconnect}). Never under the lock. */
+        /** A genuine disconnect, for the listener ({@code onDisconnect}). */
         void disconnected();
     }
 
-    private final Object lock;
+    /** Resolves addresses: blocking DNS never runs on a start's loop. */
+    private static final ExecutorService RESOLVER = Executors.newCachedThreadPool(task -> {
+        Thread thread = new Thread(task, "yaci-range-resolve");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    private final String host;
+    private final int port;
     private final Owner owner;
-    private final long reconnectDelayMillis;
-    private final long promotionMillis;
-    private final CountDownLatch retirement = new CountDownLatch(1);
-    private volatile RangeLink current;
+    private final Timings timings;
+    private final EventLoopGroup group = new NioEventLoopGroup(1, new DefaultThreadFactory("yaci-range-start"));
+    private final EventLoop loop = group.next();
+    private final CompletableFuture<Void> firstAttemptDone = new CompletableFuture<>();
     private volatile boolean retired;
+    /** The current link; read by other threads (keep-alive, peer address), changed on the loop only. */
+    private volatile RangeLink current;
     private int generation;
-    /** A private replacement is in progress: its disconnects are not reported. Guarded by the lock. */
-    private boolean replacing;
+    /** The private replacement in progress, if any: its promotion acts only on this token. */
+    private Object replacement;
     private ScheduledFuture<?> promotion;
 
-    StartConnection(Object lock, Owner owner, long reconnectDelayMillis, long promotionMillis) {
-        this.lock = lock;
+    StartConnection(String host, int port, Owner owner, Timings timings) {
+        this.host = host;
+        this.port = port;
         this.owner = owner;
-        this.reconnectDelayMillis = reconnectDelayMillis;
-        this.promotionMillis = promotionMillis;
+        this.timings = timings;
     }
 
-    /** Connects the first link, on the caller's thread, as today's start: it returns once a handshake is accepted. */
+    /** Connects the first link and returns once its handshake was accepted, or the start retired (today's start). */
     void start() {
-        connectLoop();
+        if (!execute(this::connectAttempt))
+            return;
+        try {
+            firstAttemptDone.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException e) {
+            throw new IllegalStateException(e.getCause());
+        }
     }
 
     boolean isRunning() {
@@ -92,128 +107,176 @@ final class StartConnection {
         return retired;
     }
 
+    /** True on the start's loop. */
+    boolean inLoop() {
+        return loop.inEventLoop();
+    }
+
+    /** Runs {@code task} on the start's loop; false if the loop has shut down. */
+    boolean execute(Runnable task) {
+        try {
+            loop.execute(task);
+            return true;
+        } catch (RejectedExecutionException e) {
+            return false;
+        }
+    }
+
     /** The current link, or null between links. */
     RangeLink current() {
         return current;
     }
 
-    /** Retires the start at once (D1 stop): no lock, no wait; the link is shut down on another thread. */
+    /** True once the start's loop has terminated (tests). */
+    boolean isTerminated() {
+        return group.isTerminated();
+    }
+
+    /** Retires the start (D1 stop): sets the flag and posts the rest to the loop; never locks, never waits. */
     void retire() {
+        if (retired)
+            return;
         retired = true;
-        retirement.countDown();
-        ScheduledFuture<?> pending = promotion;
-        if (pending != null)
-            pending.cancel(false);
+        firstAttemptDone.complete(null);
+        if (!execute(this::retireOnLoop))
+            shutdownLoop();
+    }
+
+    private void retireOnLoop() {
+        cancelPromotion();
+        replacement = null;
         RangeLink link = current;
-        if (link != null)
-            link.shutdownAsync();
+        if (link != null && link.channel() != null) {
+            //the link's own close listener, added first, reports the close before the loop goes
+            link.channel().closeFuture().addListener(closed -> shutdownLoop());
+            link.close();
+        } else {
+            shutdownLoop();
+        }
+    }
+
+    private void shutdownLoop() {
+        group.shutdownGracefully(0, 1, TimeUnit.SECONDS);
     }
 
     /**
      * D4c entry (ADR 0018 D4c, fixed order): close the current link privately; the reconnect opens the fresh one,
-     * whose accepted handshake is reported through {@link Owner#linkUp}. Without a connected link a reconnect is
-     * already under way, and it serves. Called under the lock.
+     * whose accepted handshake is reported through {@link Owner#linkUp}. Without an accepted link a reconnect is
+     * already under way, and it serves.
      */
     void replacePrivately() {
         RangeLink link = current;
         if (retired || link == null || !link.accepted)
             return;
-        replacing = true;
-        promotion = TIMER.schedule(() -> CALLBACKS.execute(this::promote), promotionMillis, TimeUnit.MILLISECONDS);
+        Object token = new Object();
+        replacement = token;
+        promotion = loop.schedule(() -> promote(token), timings.promotionMillis(), TimeUnit.MILLISECONDS);
         link.close();
     }
 
-    /** A link's handshake was accepted (its event loop). */
-    void handshakeAccepted(RangeLink link) {
-        synchronized (lock) {
-            if (link != current || retired)
-                return;
-            link.accepted = true;
-            replacing = false;
-            if (promotion != null)
-                promotion.cancel(false);
-            owner.linkUp(link);
+    /** A link's handshake ended: accepted, or refused. */
+    void handshakeEnded(RangeLink link, boolean accepted) {
+        if (link != current || retired)
+            return; //a retired start closes its link itself
+        if (!accepted) {
+            log.warn("Connection attempt {}: the handshake was refused", link.generation);
+            link.close(); //closed() retries after the delay
+            return;
         }
+        //the outcome is recorded before any range or application code runs (linkUp)
+        link.handshakeAccepted();
+        cancelPromotion();
+        replacement = null;
+        firstAttemptDone.complete(null);
+        owner.linkUp(link);
     }
 
-    /** A link's BlockFetch agent reported {@code onDisconnect}: its connection's start, or its close. */
-    void disconnected(RangeLink link) {
-        boolean report;
-        boolean closed;
-        synchronized (lock) {
-            if (link != current)
-                return; //a link already replaced: nothing of it reaches the start
-            report = !replacing;
-            closed = link.accepted;
-            if (closed) {
-                link.accepted = false;
-                current = null;
+    private void connectAttempt() {
+        if (retired)
+            return;
+        int attempt = ++generation;
+        CompletableFuture.supplyAsync(() -> new InetSocketAddress(host, port), RESOLVER)
+                .whenComplete((address, error) -> execute(() -> connect(attempt, address, error)));
+    }
+
+    private void connect(int attempt, InetSocketAddress address, Throwable error) {
+        if (retired || attempt != generation)
+            return;
+        if (error != null) {
+            log.warn("Connection attempt {}: no address for {}:{}: {}", attempt, host, port, error.toString());
+            scheduleAttempt(timings.reconnectDelayMillis());
+            return;
+        }
+        RangeLink link = owner.newLink(attempt);
+        current = link;
+        link.connect(loop, address).addListener(connected -> {
+            if (!connected.isSuccess() || link != current || retired) {
+                if (!connected.isSuccess())
+                    log.warn("Connection attempt {} failed: {}", attempt, connected.cause() != null
+                            ? connected.cause().toString() : "cancelled");
+                link.close();
+                return;
+            }
+            loop.schedule(() -> {
+                if (link == current && !link.accepted) {
+                    log.warn("Connection attempt {}: no handshake within {} ms", attempt,
+                            timings.handshakeTimeoutMillis());
+                    link.close();
+                }
+            }, timings.handshakeTimeoutMillis(), TimeUnit.MILLISECONDS);
+            try {
+                report(); //a connection was made: Session reports it so today, before the handshake
+            } finally {
+                link.startHandshake();
+            }
+        });
+        link.channel().closeFuture().addListener(closed -> closed(link));
+    }
+
+    /** A link's channel closed: a failed connect, a refused or silent handshake, a close, or retirement. */
+    private void closed(RangeLink link) {
+        if (link != current)
+            return;
+        current = null;
+        boolean wasAccepted = link.accepted;
+        link.accepted = false;
+        try {
+            if (wasAccepted)
                 owner.linkLost(link);
-            }
-        }
-        if (report)
-            owner.disconnected(); //genuine, as today: also for a retired start's close (I-Stop)
-        if (closed) {
-            link.shutdownAsync();
+            if (link.connected)
+                report(); //genuine, as today; also a retired start's close (I-Stop)
+        } finally { //a listener's exception reaches the channel's listener notifier; the start goes on
             if (!retired)
-                startThread(this::connectLoop, "yaci-range-connect");
+                scheduleAttempt(wasAccepted ? 0 : timings.reconnectDelayMillis());
         }
     }
 
-    /** Opens links until one's handshake is accepted, or the start is retired. */
-    private void connectLoop() {
-        while (true) {
-            RangeLink link;
-            synchronized (lock) {
-                if (retired)
-                    return;
-                link = owner.newLink(++generation);
-                current = link;
-            }
-            boolean up;
-            try {
-                up = link.connect();
-            } catch (RuntimeException e) {
-                log.warn("Connection attempt {} failed: {}", link.generation, e.toString());
-                up = false;
-            }
-            if (retired) {
-                link.shutdownAsync(); //opened after the retirement: it must not survive it
-                return;
-            }
-            if (up)
-                return; //accepted: its events drive the start from here
-            log.warn("Connection attempt {}: no accepted handshake; retrying in {} ms", link.generation,
-                    reconnectDelayMillis);
-            link.shutdownAsync();
-            synchronized (lock) {
-                if (current == link)
-                    current = null;
-            }
-            try {
-                if (retirement.await(reconnectDelayMillis, TimeUnit.MILLISECONDS))
-                    return;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            }
-        }
+    private void scheduleAttempt(long delayMillis) {
+        if (delayMillis <= 0)
+            loop.execute(this::connectAttempt);
+        else
+            loop.schedule(this::connectAttempt, delayMillis, TimeUnit.MILLISECONDS);
+    }
+
+    /** {@code onDisconnect} for the listener, unless a private replacement is in progress. */
+    private void report() {
+        if (replacement == null)
+            owner.disconnected();
     }
 
     /** The private replacement took too long: it is a genuine disconnect from now on (D3). */
-    private void promote() {
-        synchronized (lock) {
-            if (!replacing || retired)
-                return;
-            replacing = false;
-        }
-        log.warn("The private replacement of a range connection did not complete within {} ms", promotionMillis);
+    private void promote(Object token) {
+        if (replacement != token || retired)
+            return;
+        replacement = null;
+        log.warn("The private replacement of a range connection did not complete within {} ms",
+                timings.promotionMillis());
         owner.disconnected();
     }
 
-    private static void startThread(Runnable task, String name) {
-        Thread thread = new Thread(task, name);
-        thread.setDaemon(true);
-        thread.start();
+    private void cancelPromotion() {
+        if (promotion != null)
+            promotion.cancel(false);
+        promotion = null;
     }
 }

@@ -1,104 +1,104 @@
 package com.bloxbean.cardano.yaci.helper;
 
-import com.bloxbean.cardano.yaci.core.network.NodeClientConfig;
-import com.bloxbean.cardano.yaci.core.network.TCPNodeClient;
+import com.bloxbean.cardano.yaci.core.network.handlers.MiniProtoClientInboundHandler;
+import com.bloxbean.cardano.yaci.core.network.handlers.MiniProtoRequestDataEncoder;
+import com.bloxbean.cardano.yaci.core.network.handlers.MiniProtoStreamingByteToMessageDecoder;
+import com.bloxbean.cardano.yaci.core.protocol.Agent;
 import com.bloxbean.cardano.yaci.core.protocol.blockfetch.BlockfetchAgent;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.n2n.RangeChainSyncAgent;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgent;
-import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgentListener;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
 import com.bloxbean.cardano.yaci.core.protocol.keepalive.KeepAliveAgent;
-import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.Reason;
+import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
+import io.netty.channel.EventLoop;
+import io.netty.channel.socket.nio.NioSocketChannel;
 
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
-import java.util.function.Consumer;
+import java.net.SocketAddress;
 
 /**
- * One physical connection of a windowed start (ADR 0018 D3 generations): its own client, its own agents, and the
- * BlockFetch ownership over them. A retired connection's late events therefore name a link that is no longer
- * current, and are ignored; nothing of it reaches a later connection.
+ * One physical connection of a windowed start (ADR 0018 D3 generations): its own channel and agents, and the
+ * BlockFetch ownership over them, registered on the start's pinned event loop (D1). A retired connection's late events
+ * name a link that is no longer current, and are ignored; nothing of it reaches a later connection.
  * <p>
- * The client never reconnects on its own: {@link StartConnection} decides whether and when a new link is opened.
+ * It never reconnects on its own: {@link StartConnection} decides whether and when a new link is opened. Every method
+ * runs on the start's loop, except {@link #sendKeepAlive}.
  */
 final class RangeLink {
-    private static final long HANDSHAKE_OUTCOME_SECONDS = 30;
+    static final int CONNECT_TIMEOUT_MILLIS = 30_000;
+
     final int generation;
     final HandshakeAgent handshake;
     final KeepAliveAgent keepAlive = new KeepAliveAgent();
     final BlockfetchAgent blockfetch = new BlockfetchAgent();
     final RangeChainSyncAgent chainSync = new RangeChainSyncAgent();
-    final BlockFetchOwnership blockFetch;
-    private final TCPNodeClient client;
+    final BlockFetchOwnership blockFetch = new BlockFetchOwnership(blockfetch);
+    private final Agent<?>[] agents = {keepAlive, blockfetch, chainSync};
+    private Channel channel;
+    /** True once the TCP connection is up. */
+    boolean connected;
     /** True from this connection's accepted handshake until it closes. */
     volatile boolean accepted;
-    /** The handshake's outcome: true if accepted, false if refused or failed. */
-    private final CompletableFuture<Boolean> handshakeResult = new CompletableFuture<>();
 
-    /**
-     * @param lock         the start's lock, held for every call into a BlockFetch operation
-     * @param onDisconnect told of the BlockFetch agent's every {@code onDisconnect}: this connection's start, or
-     *                     its close
-     */
-    RangeLink(int generation, String host, int port, VersionTable versionTable, Object lock,
-              Consumer<RangeLink> onDisconnect) {
+    RangeLink(int generation, VersionTable versionTable) {
         this.generation = generation;
         this.handshake = new HandshakeAgent(versionTable);
-        this.blockFetch = new BlockFetchOwnership(blockfetch, lock, () -> onDisconnect.accept(this));
-        NodeClientConfig config = NodeClientConfig.builder()
-                .autoReconnect(false) //StartConnection opens the next link
-                .propagateStartupFailure(true)
-                .build();
-        this.client = new TCPNodeClient(host, port, config, handshake, keepAlive, blockfetch, chainSync);
-        handshake.addListener(new HandshakeAgentListener() { //added first, so it runs after the owner's listener
-            @Override
-            public void handshakeOk() {
-                handshakeResult.complete(true);
-            }
-
-            @Override
-            public void handshakeError(Reason reason) {
-                handshakeResult.complete(false);
-            }
-        });
     }
 
-    /**
-     * Connects and waits for the handshake's outcome, on the calling thread (never an event loop).
-     *
-     * @return true if the handshake was accepted; false if it was refused, or the connection failed
-     */
-    boolean connect() {
-        client.start(); //returns once the handshake is done, possibly before its listeners have run
-        try {
-            return handshakeResult.get(HANDSHAKE_OUTCOME_SECONDS, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
-        } catch (Exception e) {
-            return false;
-        }
+    /** Starts connecting, on {@code loop}; the returned future completes there. */
+    ChannelFuture connect(EventLoop loop, SocketAddress address) {
+        Bootstrap bootstrap = new Bootstrap()
+                .group(loop)
+                .channel(NioSocketChannel.class)
+                .option(ChannelOption.SO_KEEPALIVE, true)
+                .option(ChannelOption.TCP_NODELAY, true)
+                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, CONNECT_TIMEOUT_MILLIS)
+                .handler(new ChannelInitializer<>() {
+                    @Override
+                    protected void initChannel(Channel ch) {
+                        ch.pipeline().addLast(new MiniProtoRequestDataEncoder(),
+                                new MiniProtoStreamingByteToMessageDecoder(agents),
+                                new MiniProtoClientInboundHandler(handshake, agents));
+                    }
+                });
+        ChannelFuture future = bootstrap.connect(address);
+        channel = future.channel();
+        return future;
     }
 
-    /** Closes the connection without waiting; its close is reported like any other. */
+    /** The TCP connection is up: attach the agents to it and propose versions, as {@code Session} does. */
+    void startHandshake() {
+        connected = true;
+        handshake.setChannel(channel);
+        for (Agent<?> agent : agents)
+            agent.setChannel(channel);
+        if (handshake.hasAgency())
+            handshake.sendNextMessage();
+    }
+
+    /** The handshake was accepted: the agents learn the version, as {@code NodeClient} tells them. */
+    void handshakeAccepted() {
+        for (Agent<?> agent : agents)
+            agent.setProtocolVersion(channel, handshake.getProtocolVersion());
+        accepted = true;
+    }
+
+    Channel channel() {
+        return channel;
+    }
+
+    /** Closes the connection, or cancels it while it is being made; its close is reported like any other. */
     void close() {
-        Channel channel = blockfetch.getChannel();
         if (channel != null)
             channel.close();
     }
 
-    /** Releases the client and its event loop on another thread: never waits (I-Stop). */
-    void shutdownAsync() {
-        ClientRetirement.retireAsync(client, client::shutdown, client::isRunning, () -> false);
-    }
-
-    /** Runs {@code task} on this connection's event loop, if it has one. */
-    boolean execute(Runnable task) {
-        Channel channel = blockfetch.getChannel();
-        if (channel == null || !channel.isActive())
-            return false;
-        channel.eventLoop().execute(task);
-        return true;
+    /** Any thread: a keep-alive on this connection, if it is up. */
+    void sendKeepAlive(int cookie) {
+        if (accepted)
+            keepAlive.sendKeepAlive(cookie);
     }
 }

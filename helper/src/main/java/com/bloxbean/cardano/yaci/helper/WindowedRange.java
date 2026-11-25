@@ -10,8 +10,8 @@ import java.util.Objects;
 
 /**
  * One {@code fetch(from, to)} on a range connection (ADR 0018 D4): windows along a verified path, today's single
- * request (D4c) otherwise. A state machine driven by its connection's replies; {@link WindowedRangeClient} serializes
- * every call into it, and {@link StartConnection} owns the connections it is given ({@link RangeLink}).
+ * request (D4c) otherwise. A state machine driven by its connection's replies, all on the start's pinned event loop
+ * (ADR 0018 D1); {@link StartConnection} owns the connections it is given ({@link RangeLink}).
  * <ol>
  *   <li><b>Classify</b> ({@code CLASSIFY_TO}, {@code CLASSIFY_FROM}): {@code FindIntersect([to])}, then
  *       {@code FindIntersect([start])}. Windowed only if both are on the peer's selected chain and
@@ -55,6 +55,8 @@ final class WindowedRange {
         /** Waiting for the fresh connection of D4c. */
         D4C_ENTRY,
         D4C,
+        /** Its last callback ({@code batchDone} or {@code noBlockFound}) is running: only it may fetch the next. */
+        FINISHING,
         DONE,
         STOPPED
     }
@@ -110,7 +112,16 @@ final class WindowedRange {
     /** True once the range ended: delivered, answered {@code NoBlocks}, or stopped. */
     boolean isFinished() {
         State now = state;
-        return now == State.DONE || now == State.STOPPED;
+        return now == State.FINISHING || now == State.DONE || now == State.STOPPED;
+    }
+
+    /**
+     * Whether a next range may start: once this one ended, and while its last callback runs only from inside it
+     * (on the start's loop), so the delivering listener's own fetch wins over any other caller.
+     */
+    boolean admitsNext(boolean onLoop) {
+        State now = state;
+        return now == State.DONE || now == State.STOPPED || (now == State.FINISHING && onLoop);
     }
 
     // ---- connection events ----
@@ -155,13 +166,18 @@ final class WindowedRange {
         state = State.STOPPED;
     }
 
-    /** True if a reply of generation {@code gen} still counts; a retired start stops the range here. */
+    /** True if a reply of generation {@code gen} still counts; a stopped start stops the range here. */
     private boolean live(int gen) {
+        return live() && gen == generation;
+    }
+
+    /** False once the start is retired or halted, also by the callback just made: then nothing more goes out. */
+    private boolean live() {
         if (publisher.isRetired()) {
             stop();
             return false;
         }
-        return gen == generation;
+        return true;
     }
 
     // ---- step 1: classify ----
@@ -221,7 +237,8 @@ final class WindowedRange {
                 toHeader = block.header();
                 if (same(from, to)) {
                     publisher.publish(block); //fetch(P, P): the path is the block itself
-                    finish();
+                    if (live())
+                        finish();
                 } else if (resuming) {
                     stream(publisher.lastDelivered(), false); //R is not fetched or resolved again
                 } else {
@@ -241,7 +258,8 @@ final class WindowedRange {
                     d4c("from is above to");
                 } else if (fromHeader.blockNo() <= toHeader.blockNo() - settings.securityParameter()) {
                     publisher.publish(block); //step 3: in the final zone, published at once
-                    stream(fromHeader, false);
+                    if (live())
+                        stream(fromHeader, false);
                 } else {
                     heldFrom = block; //the mutable zone: published once its headers reach `to`
                     stream(fromHeader, true);
@@ -345,7 +363,7 @@ final class WindowedRange {
                     + " headers");
             case REACHED_TO -> {
                 publishHeldFrom(); //the mutable zone is verified: from first, then its windows
-                if (state == State.STREAM)
+                if (live() && state == State.STREAM)
                     pumpWindows();
             }
             case EXTENDED -> {
@@ -508,8 +526,12 @@ final class WindowedRange {
             public void noBlocks() {
                 if (!live(gen))
                     return;
-                state = State.DONE;
-                publisher.noBlockFound(d4cFrom, to);
+                state = State.FINISHING;
+                try {
+                    publisher.noBlockFound(d4cFrom, to);
+                } finally {
+                    state = State.DONE;
+                }
             }
         });
     }
@@ -517,11 +539,15 @@ final class WindowedRange {
     // ---- common ----
 
     private void finish() {
-        state = State.DONE;
+        state = State.FINISHING;
         if (log.isDebugEnabled())
             log.debug("Range {} .. {} done: {} windows, {} blocks of {} bytes, {} header bytes", from, to, windows,
                     blocksReceived, blockBytesReceived, headerBytesReceived);
-        publisher.batchDone(); //last: the listener may fetch the next range from inside it
+        try {
+            publisher.batchDone(); //last: the listener may fetch the next range from inside it
+        } finally {
+            state = State.DONE;
+        }
     }
 
     /** Abandons everything in flight: later replies of this generation are ignored. */

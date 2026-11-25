@@ -36,7 +36,6 @@ class BlockFetchOwnershipTest {
     private BlockfetchAgent agent;
     private EmbeddedChannel channel;
     private BlockFetchOwnership ownership;
-    private int disconnects;
 
     @BeforeEach
     void setUp() {
@@ -46,7 +45,7 @@ class BlockFetchOwnershipTest {
                 new MiniProtoClientInboundHandler(new HandshakeAgent(N2NVersionTableConstant.v4AndAbove(42)),
                         new Agent[]{agent}));
         agent.setChannel(channel);
-        ownership = new BlockFetchOwnership(agent, this, () -> disconnects++);
+        ownership = new BlockFetchOwnership(agent);
     }
 
     /** Records what an operation is told. */
@@ -115,8 +114,7 @@ class BlockFetchOwnershipTest {
         assertThat(ownership.inFlight()).isEqualTo(2);
         assertThat(requestsWritten()).as("both requests went out at once").isEqualTo(2);
 
-        BlockFetchOwnership other = new BlockFetchOwnership(new BlockfetchAgent(), this, () -> {
-        });
+        BlockFetchOwnership other = new BlockFetchOwnership(new BlockfetchAgent());
         other.begin(BlockFetchOwnership.Purpose.ANCHOR, P, P, new Recorded());
         assertThatThrownBy(() -> other.begin(BlockFetchOwnership.Purpose.WINDOW, P, P, new Recorded()))
                 .isInstanceOf(IllegalStateException.class);
@@ -202,30 +200,16 @@ class BlockFetchOwnershipTest {
     }
 
     @Test
-    void aNewConnectionStartsWithNothingOutstanding() {
-        Recorded window = new Recorded();
-        ownership.begin(BlockFetchOwnership.Purpose.WINDOW, P, P, window);
-        ownership.abandon();
-        agent.disconnected(); //a connection start or close: the abandoned request will never be answered
-        Recorded next = new Recorded();
-        ownership.begin(BlockFetchOwnership.Purpose.ANCHOR, P, P, next);
-        reply(0x81, 0x02);
-        replyBytes(new MsgBlock(BLOCK.blockBytes()).serialize());
-        reply(0x81, 0x05);
-        assertThat(next.calls).containsExactly("started", "block 7", "done");
-        assertThat(window.calls).isEmpty();
-    }
-
-    @Test
-    void aParseErrorGoesToTheOwnerAndDisconnectsToTheConnectionsOwner() {
+    void aParseErrorGoesToTheOwnerAndTheBlockBytesAreNotKeptAfterTheCallback() {
         Recorded window = new Recorded();
         ownership.begin(BlockFetchOwnership.Purpose.WINDOW, P, P, window);
         reply(0x81, 0x02);
         replyBytes(new MsgBlock(new byte[]{(byte) 0x82, 0x06, 0x01}).serialize());
         assertThat(window.calls).containsExactly("started", "parsingError");
 
-        agent.disconnected();
-        assertThat(disconnects).isEqualTo(1);
+        replyBytes(new MsgBlock(BLOCK.blockBytes()).serialize());
+        assertThat(window.calls).containsExactly("started", "parsingError", "block 7");
+        assertThat(agent.getBlockBytes()).as("held only during the block's callbacks").isNull();
     }
 
     private void reply(int... bytes) {

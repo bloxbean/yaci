@@ -114,7 +114,7 @@ class WindowedRangeTest {
 
     /** The ranges of this start that went to D4c. */
     private long d4c() {
-        return client(sync).d4cRanges();
+        return sync.d4cRanges();
     }
 
     static WindowedRangeClient client(BlockRangeSync sync) {
@@ -767,13 +767,14 @@ class WindowedRangeTest {
         sync.start(listener);
 
         fetch(c.get(0), c.get(11));
-        waitUntil(() -> listener.calls.contains("parsingError"), 20_000);
+        waitUntil(() -> listener.calls.contains("parsingError") && listener.count("disconnect") == 2, 20_000);
         Thread.sleep(300);
 
-        List<String> expected = new ArrayList<>(List.of("batchStarted"));
+        //today's stop closes synchronously, inside onBlock; with the feature on the close is asynchronous (D1)
+        List<String> expected = new ArrayList<>(List.of("disconnect", "batchStarted"));
         expected.addAll(blocks(c.subList(0, 5)));
-        expected.add("parsingError");
-        assertThat(listener.withoutDisconnects()).isEqualTo(expected);
+        expected.addAll(oneConnection ? List.of("parsingError", "disconnect") : List.of("disconnect", "parsingError"));
+        assertThat(listener.calls).isEqualTo(expected);
         assertThat(listener.parsingErrors).hasSize(1);
         assertThat(listener.parsingErrors.get(0).getBlockCbor()).isEqualTo(failing.blockBytes());
         assertThat(listener.parsingErrors.get(0).getBlockNumber()).isEqualTo(5L);
@@ -990,6 +991,163 @@ class WindowedRangeTest {
         assertThat(listener.withoutDisconnects()).noneMatch(call -> call.startsWith("block")
                 || call.equals("batchDone"));
         assertThat(sync.isRunning()).isFalse();
+    }
+
+    // ---- review round 2 ----
+
+    @Test
+    void aCheckedExceptionFromTheListenerIsTheBlocksParsingErrorAndTheRangeGoesOn() throws Exception {
+        List<RangeTestBlock> c = chain(12);
+        peer.select(c);
+        listener.throwOnBlock = c.get(4).hash();
+        listener.throwChecked = true;
+        start(3, 4);
+
+        fetch(c.get(0), c.get(11));
+        awaitEnd();
+
+        List<String> expected = new ArrayList<>(batch(c));
+        expected.add(expected.indexOf("block " + c.get(4).hash()) + 1, "parsingError");
+        assertThat(listener.withoutDisconnects()).isEqualTo(expected);
+        assertThat(listener.parsingErrors.get(0).getCause()).isInstanceOf(java.io.IOException.class);
+        assertThat(d4c()).isZero();
+    }
+
+    @Test
+    void aStopInsideTheOnBlockOfAFinalZoneFromWritesNothingMore() throws Exception {
+        List<RangeTestBlock> c = chain(20);
+        peer.select(c);
+        stopOnBlock(c.get(0));
+        start(3, 4); //from (1) is in the final zone: published by its anchor, before the headers are asked for
+
+        fetch(c.get(0), c.get(19));
+        waitUntil(() -> listener.calls.contains("block " + c.get(0).hash()), 20_000);
+        Thread.sleep(500);
+
+        assertThat(peer.received(2, 0)).as("no RequestNext after the stop").isEmpty();
+        assertThat(ranges(1)).as("the two anchors only").hasSize(2);
+    }
+
+    @Test
+    void aStopInsideTheOnBlockOfAHeldFromWritesNoWindow() throws Exception {
+        List<RangeTestBlock> c = chain(10);
+        peer.select(c);
+        stopOnBlock(c.get(0));
+        start(2160, 100); //from is in the mutable zone: published when the headers reach to
+
+        fetch(c.get(0), c.get(9));
+        waitUntil(() -> listener.calls.contains("block " + c.get(0).hash()), 20_000);
+        Thread.sleep(500);
+
+        assertThat(ranges(1)).as("the two anchors only: no window after the stop").hasSize(2);
+        assertThat(listener.withoutDisconnects()).containsExactly("batchStarted", "block " + c.get(0).hash());
+    }
+
+    private void stopOnBlock(RangeTestBlock block) {
+        listener.onCall = call -> {
+            if (call.equals("block " + block.hash()))
+                sync.stop();
+        };
+    }
+
+    @Test
+    void whileBatchDoneRunsOnlyTheDeliveringListenerMayFetchTheNextRange() throws Exception {
+        List<RangeTestBlock> c = chain(10);
+        peer.select(c);
+        AtomicReference<Throwable> other = new AtomicReference<>();
+        AtomicReference<Throwable> own = new AtomicReference<>();
+        AtomicBoolean once = new AtomicBoolean();
+        listener.onCall = call -> {
+            if (call.equals("batchDone") && once.compareAndSet(false, true)) {
+                Thread caller = new Thread(() -> { //another thread, while batchDone runs: refused, at once
+                    try {
+                        fetch(c.get(9), c.get(9));
+                    } catch (Throwable e) {
+                        other.set(e);
+                    }
+                });
+                caller.start();
+                try {
+                    caller.join(5_000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                try {
+                    fetch(c.get(9), c.get(9)); //the delivering listener's own fetch: admitted
+                } catch (Throwable e) {
+                    own.set(e);
+                }
+            }
+        };
+        start(3, 4);
+
+        fetch(c.get(0), c.get(9));
+        waitUntil(() -> listener.count("batchDone") == 2, 20_000);
+
+        assertThat(other.get()).isInstanceOf(IllegalStateException.class);
+        assertThat(own.get()).isNull();
+        List<String> expected = new ArrayList<>(batch(c));
+        expected.addAll(batch(List.of(c.get(9))));
+        assertThat(listener.withoutDisconnects()).isEqualTo(expected);
+    }
+
+    @Test
+    void aSlowThrowingBatchDoneAtReconnectKeepsTheNewConnection() throws Exception {
+        List<RangeTestBlock> c = chain(6);
+        peer.select(c);
+        //the last window arrives whole, then the connection closes before BatchDone: batchDone comes from the
+        //reconnect's handshake, and it is slow and throws
+        peer.rangeHook = (connection, number, path) -> number == 3
+                ? new FakeRangePeer.Reply(path, FakeRangePeer.Ending.CLOSE)
+                : new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
+        AtomicBoolean once = new AtomicBoolean();
+        listener.onCall = call -> {
+            if (call.equals("batchDone") && once.compareAndSet(false, true)) {
+                try {
+                    Thread.sleep(1_500);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new IllegalStateException("batchDone failed");
+            }
+        };
+        start(10, 10);
+
+        fetch(c.get(0), c.get(5));
+        AtomicBoolean fetched = new AtomicBoolean();
+        waitUntil(() -> { //admitted once that batchDone has returned (thrown)
+            if (!fetched.get()) {
+                try {
+                    fetch(c.get(2), c.get(2));
+                    fetched.set(true);
+                } catch (IllegalStateException inProgress) {
+                    //not yet
+                }
+            }
+            return fetched.get();
+        }, 20_000);
+        waitUntil(() -> listener.count("batchDone") == 2, 20_000);
+
+        assertThat(peer.connections.get()).as("the reconnect's connection stays up").isEqualTo(2);
+        assertThat(sync.isRunning()).isTrue();
+    }
+
+    @Test
+    void aThrowingOnDisconnectNeitherStopsTheReconnectNorTheRange() throws Exception {
+        List<RangeTestBlock> c = chain(20);
+        peer.select(c);
+        faultAt(c.get(8), (before, path) -> new FakeRangePeer.Reply(before, FakeRangePeer.Ending.CLOSE));
+        start(3, 5);
+        listener.onCall = call -> {
+            if (call.equals("disconnect"))
+                throw new IllegalStateException("onDisconnect failed");
+        };
+
+        fetch(c.get(0), c.get(19));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        assertThat(peer.connections.get()).isEqualTo(2);
     }
 
     private static int indexOf(List<RangeTestBlock> chain, Point point) {

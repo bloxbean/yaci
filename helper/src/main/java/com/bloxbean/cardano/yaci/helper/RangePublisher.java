@@ -5,15 +5,17 @@ import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * What one {@code fetch(from, to)} has published (ADR 0018 D4 callbacks, D2 exactly once), in front of
  * {@link RangeDelivery}:
  * <ul>
  *   <li>{@code batchStarted} once per range, immediately before its first published block, or at D4c's wire
- *       {@code StartBatch} if nothing was published before (V1: never repeated). A marker's exception is logged, as
- *       today's channel pipeline logs it; it never becomes a block's {@code onParsingError} (D1).</li>
- *   <li>A listener exception on a block becomes that block's {@code onParsingError}, in its place, with the block's
+ *       {@code StartBatch} if nothing was published before (V1: never repeated). A marker's exception goes to the
+ *       connection's channel error handling, as today; it never becomes a block's {@code onParsingError} (D1).</li>
+ *   <li>A listener exception on a block, checked or not, becomes that block's {@code onParsingError}, in its place,
+ *       with the block's
  *       bytes, as {@code BlockfetchAgent} reports it today. It is delivered even if the start was retired from
  *       inside the failing callback (I-Stop keeps that one callback), and exactly once.</li>
  *   <li>The resume position: the last block whose delivery returned. A block whose listener threw does not move
@@ -27,14 +29,19 @@ import java.util.function.BooleanSupplier;
 final class RangePublisher {
     private final RangeDelivery delivery;
     private final BooleanSupplier retired;
+    private final Consumer<Exception> markerFailure;
     private boolean batchStarted;
     private RangeHeader lastDelivered;
     private String seamHash;
 
-    /** @param retired true once the start is retired (read on every call, from the start's lifecycle) */
-    RangePublisher(RangeDelivery delivery, BooleanSupplier retired) {
+    /**
+     * @param retired       true once the start is retired or halted (read on every call)
+     * @param markerFailure where a marker's exception goes: the connection's channel error handling
+     */
+    RangePublisher(RangeDelivery delivery, BooleanSupplier retired, Consumer<Exception> markerFailure) {
         this.delivery = delivery;
         this.retired = retired;
+        this.markerFailure = markerFailure;
     }
 
     boolean isRetired() {
@@ -57,8 +64,8 @@ final class RangePublisher {
         batchStarted = true;
         try {
             delivery.batchStarted();
-        } catch (RuntimeException e) {
-            log.warn("The listener's batchStarted failed", e);
+        } catch (Exception e) {
+            markerFailure.accept(e);
         }
     }
 
@@ -75,12 +82,12 @@ final class RangePublisher {
             return; //stopped from inside batchStarted
         try {
             delivery.block(block);
-        } catch (RuntimeException e) {
+        } catch (Exception e) { //checked too: a listener may throw one undeclared
             log.error("Error in delivering block {}", block.header().point(), e);
             try {
                 delivery.parsingError(block.parsingError(e)); //even if retired by that callback
-            } catch (RuntimeException again) {
-                log.warn("The listener's onParsingError failed", again);
+            } catch (Exception again) {
+                markerFailure.accept(again);
             }
             return;
         }

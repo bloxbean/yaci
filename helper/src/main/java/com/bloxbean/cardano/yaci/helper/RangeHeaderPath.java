@@ -39,6 +39,10 @@ final class RangeHeaderPath {
     private RangeHeader last;
     private int mutableZoneHeaders;
     private boolean reachedTo;
+    /** The buffered headers that may be windowed now, from the front, with their known body bytes and Byron count. */
+    private int ready;
+    private long readyBytes;
+    private int readyByron;
 
     /**
      * @param start     the block the path starts from: already delivered, or {@code from} when {@code heldStart}
@@ -84,8 +88,14 @@ final class RangeHeaderPath {
         last = header;
         if (isTo) {
             reachedTo = true;
+            ready = 0;
+            readyBytes = 0;
+            readyByron = 0;
+            buffered.forEach(this::addReady); //the whole path is verified: every buffered header may go
             return Verdict.REACHED_TO;
         }
+        if (ready == buffered.size() - 1 && !isMutable(header))
+            addReady(header); //final zone, with nothing waiting before it
         return Verdict.EXTENDED;
     }
 
@@ -122,26 +132,41 @@ final class RangeHeaderPath {
      * @return the window's headers in chain order; empty if none may be fetched yet
      */
     List<RangeHeader> takeWindow(long byronBlockBytes, boolean fullOnly) {
-        int count = 0;
+        if (ready == 0 || (fullOnly && !readyIsFull(byronBlockBytes)))
+            return List.of();
+        List<RangeHeader> window = new ArrayList<>();
         long bytes = 0;
-        boolean full = false;
-        for (RangeHeader next : buffered) {
-            long size = next.bodySize() > 0 ? next.bodySize() : byronBlockBytes;
-            if ((!reachedTo && isMutable(next)) || (count > 0 && bytes + size > settings.windowBytes())) {
-                full = true;
+        while (ready > 0 && window.size() < settings.windowBlocks()) {
+            long size = size(buffered.peek(), byronBlockBytes);
+            if (!window.isEmpty() && bytes + size > settings.windowBytes())
                 break;
-            }
             bytes += size;
-            if (++count == settings.windowBlocks()) {
-                full = true;
-                break;
-            }
+            RangeHeader taken = buffered.poll();
+            window.add(taken);
+            ready--;
+            if (taken.bodySize() > 0)
+                readyBytes -= taken.bodySize();
+            else
+                readyByron--;
         }
-        List<RangeHeader> window = new ArrayList<>(count);
-        if (fullOnly && !full && !reachedTo)
-            return window;
-        for (int i = 0; i < count; i++)
-            window.add(buffered.poll());
         return window;
+    }
+
+    /** A full window is ready: W blocks or B bytes, or it ends where no later header can join it. */
+    private boolean readyIsFull(long byronBlockBytes) {
+        return reachedTo || ready < buffered.size() || ready >= settings.windowBlocks()
+                || readyBytes + readyByron * byronBlockBytes >= settings.windowBytes();
+    }
+
+    private void addReady(RangeHeader header) {
+        ready++;
+        if (header.bodySize() > 0)
+            readyBytes += header.bodySize();
+        else
+            readyByron++;
+    }
+
+    private static long size(RangeHeader header, long byronBlockBytes) {
+        return header.bodySize() > 0 ? header.bodySize() : byronBlockBytes;
     }
 }

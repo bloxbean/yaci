@@ -219,4 +219,16 @@ class RangeHeaderPathTest {
         assertThat(defaults.headersInFlight()).isEqualTo(2_000);
         assertThat(defaults.headerBuffer()).isEqualTo(4_000);
     }
+
+    @Test
+    void aWindowOfExactlyBBytesIsFullAtOnce() {
+        List<RangeHeader> c = chain(10, 1_000);
+        RangeHeaderPath path = new RangeHeaderPath(c.get(0), false, c.get(9), RangeSettings.of(1, 100, 2_000));
+        path.accept(c.get(1));
+        assertThat(path.takeWindow(1, true)).as("1,000 of 2,000 bytes: not full").isEmpty();
+        path.accept(c.get(2));
+        assertThat(numbers(path.takeWindow(1, true))).as("exactly B").containsExactly(2L, 3L);
+        path.accept(c.get(3));
+        assertThat(numbers(path.takeWindow(1, false))).as("any window when none is in flight").containsExactly(4L);
+    }
 }
