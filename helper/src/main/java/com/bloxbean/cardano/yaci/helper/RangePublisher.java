@@ -18,8 +18,8 @@ import java.util.function.Consumer;
  *       with the block's
  *       bytes, as {@code BlockfetchAgent} reports it today. It is delivered even if the start was retired from
  *       inside the failing callback (I-Stop keeps that one callback), and exactly once.</li>
- *   <li>The resume position: the last block whose delivery returned. A block whose listener threw does not move
- *       it, as {@code BlockfetchAgent}'s cursor today.</li>
+ *   <li>The resume position: the last block queued for delivery ({@link DeliveryQueue}). Queued blocks are
+ *       delivered across a reconnect, so the range goes on after it: no block is fetched or delivered twice.</li>
  *   <li>The seam: a request that starts at a block already delivered repeats it; that one block is dropped by its
  *       exact hash before it reaches {@code CompleteBlockAssembler}.</li>
  *   <li>Nothing else is published once the start is retired.</li>
@@ -31,7 +31,7 @@ final class RangePublisher {
     private final BooleanSupplier retired;
     private final Consumer<Exception> markerFailure;
     private boolean batchStarted;
-    private RangeHeader lastDelivered;
+    private RangeHeader lastQueued;
     private String seamHash;
 
     /**
@@ -48,14 +48,14 @@ final class RangePublisher {
         return retired.getAsBoolean();
     }
 
-    /** The resume position: the last block delivered, or null if none. */
-    RangeHeader lastDelivered() {
-        return lastDelivered;
+    /** The resume position: the last block queued for delivery, or null if none. */
+    RangeHeader lastQueued() {
+        return lastQueued;
     }
 
-    /** The next request starts at {@link #lastDelivered()}: its first block, if that one, is dropped. */
+    /** The next request starts at {@link #lastQueued()}: its first block, if that one, is dropped. */
     void armSeam() {
-        seamHash = lastDelivered != null ? lastDelivered.hash() : null;
+        seamHash = lastQueued != null ? lastQueued.hash() : null;
     }
 
     void exposeBatchStarted() {
@@ -91,7 +91,7 @@ final class RangePublisher {
             }
             return;
         }
-        lastDelivered = block.header();
+        lastQueued = block.header();
     }
 
     /** A block that failed to parse, on today's path (D4c): reported in its place, as today. */
@@ -100,13 +100,14 @@ final class RangePublisher {
             delivery.parsingError(e);
     }
 
-    void batchDone() {
+    /** The range's last callback; {@code range} is the range it ends (the start's next fetch is admitted by it). */
+    void batchDone(Object range) {
         if (!retired.getAsBoolean())
-            delivery.batchDone();
+            DeliveryQueue.ending(range, delivery::batchDone);
     }
 
-    void noBlockFound(Point from, Point to) {
+    void noBlockFound(Object range, Point from, Point to) {
         if (!retired.getAsBoolean())
-            delivery.noBlockFound(from, to);
+            DeliveryQueue.ending(range, () -> delivery.noBlockFound(from, to));
     }
 }

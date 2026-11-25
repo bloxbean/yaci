@@ -12,9 +12,14 @@ package com.bloxbean.cardano.yaci.helper;
  * @param headerBuffer        the most headers held, in flight and buffered: headersInFlight + W, and at least k + 2
  * @param mutableZoneCapacity the most headers the mutable zone may hold before verification: k + 2 (k blocks and
  *                            up to two Byron epoch-boundary blocks); a zone that needs more goes to D4c
+ * <p>
+ * {@link #of(LeiosConfig)} also checks the delivery budget against them (D5): it must hold the mutable zone's
+ * headers ({@link #MAX_HEADER_BYTES} each) and one window, or a range could never make progress.
  */
 record RangeSettings(int securityParameter, int windowBlocks, long windowBytes, int windowsInFlight,
                      int headersInFlight, int headerBuffer, int mutableZoneCapacity) {
+    /** The largest header the budget check counts: mainnet's {@code maxBlockHeaderSize}. */
+    static final long MAX_HEADER_BYTES = 1_100;
 
     RangeSettings {
         if (securityParameter < 1)
@@ -32,8 +37,23 @@ record RangeSettings(int securityParameter, int windowBlocks, long windowBytes, 
     }
 
     static RangeSettings of(LeiosConfig config) {
-        return of(config.getSecurityParameter(), config.getWindowBlocks(), config.getWindowBytes(),
+        RangeSettings settings = of(config.getSecurityParameter(), config.getWindowBlocks(), config.getWindowBytes(),
                 config.getWindowsInFlight(), config.getHeadersInFlight());
+        settings.checkBudget(config.getDeliveryBudgetBytes());
+        return settings;
+    }
+
+    /** @throws IllegalArgumentException if {@code budget} cannot hold the mutable zone's headers and one window */
+    void checkBudget(long budget) {
+        long needed;
+        try {
+            needed = Math.addExact(Math.multiplyExact(MAX_HEADER_BYTES, mutableZoneCapacity), windowBytes);
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException("securityParameter and windowBytes are too large", e);
+        }
+        if (budget <= 0 || budget < needed)
+            throw new IllegalArgumentException("deliveryBudgetBytes " + budget + " must be at least " + needed
+                    + " (k + 2 headers of " + MAX_HEADER_BYTES + " bytes, and one window of windowBytes)");
     }
 
     /** With the default windows and headers in flight. */
@@ -43,8 +63,14 @@ record RangeSettings(int securityParameter, int windowBlocks, long windowBytes, 
     }
 
     static RangeSettings of(int k, int windowBlocks, long windowBytes, int windowsInFlight, int headersInFlight) {
-        int mutable = k + 2;
-        int buffer = Math.max(mutable, headersInFlight + windowBlocks);
+        int mutable;
+        int buffer;
+        try {
+            mutable = Math.addExact(k, 2);
+            buffer = Math.max(mutable, Math.addExact(headersInFlight, windowBlocks));
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException("securityParameter, headersInFlight or windowBlocks are too large", e);
+        }
         return new RangeSettings(k, windowBlocks, windowBytes, windowsInFlight, headersInFlight, buffer, mutable);
     }
 }

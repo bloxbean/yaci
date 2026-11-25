@@ -117,7 +117,7 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
                 new RangePublisher(delivery, this::stopped, this::markerFailed), this);
         while (true) {
             Slot now = slot.get();
-            boolean own = now.phase() == Phase.FINISHING && queue.inTerminalCallback();
+            boolean own = now.phase() == Phase.FINISHING && queue.inTerminalCallbackOf(now.range());
             if (now.phase() == Phase.IDLE || own) {
                 if (slot.compareAndSet(now, new Slot(Phase.ACTIVE, next, null))) {
                     if (now.held() != null)
@@ -144,17 +144,19 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
 
     /** On the loop: start {@code next} now if a connection is up; else the next accepted handshake starts it. */
     private void drive(WindowedRange next) {
+        if (active() == next)
+            queue.direct(false); //a range delivers through the queue; only D4c delivers directly
         RangeLink link = lifecycle.current();
         if (link != null && link.accepted && active() == next)
             next.connected(link);
     }
 
-    /** The delivery thread, after a range's last callback returned: the range is over, or a held fetch starts. */
-    private void terminalDelivered() {
+    /** After {@code ended}'s last callback returned: the range is over, or a held fetch starts. */
+    private void terminalDelivered(Object ended) {
         while (true) {
             Slot now = slot.get();
-            if (now.phase() != Phase.FINISHING)
-                return; //the callback fetched the next range itself
+            if (now.phase() != Phase.FINISHING || now.range() != ended)
+                return; //the callback fetched the next range itself, or this is an earlier range's
             Slot after = now.held() != null ? new Slot(Phase.ACTIVE, now.held(), null) : Slot.IDLE;
             if (slot.compareAndSet(now, after)) {
                 if (now.held() != null && !lifecycle.execute(() -> drive(now.held())))
@@ -271,8 +273,23 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     }
 
     @Override
-    public boolean hasRoom() {
-        return queue.hasRoom();
+    public boolean reserve(long bytes) {
+        return queue.reserve(bytes);
+    }
+
+    @Override
+    public void release(long bytes) {
+        queue.release(bytes);
+    }
+
+    @Override
+    public void whenDrainedForD4c(WindowedRange waiting, int generation) {
+        queue.whenDrained(() -> lifecycle.execute(() -> {
+            if (active() == waiting) {
+                queue.direct(true); //D4c delivers as today's path: synchronously, on this loop
+                waiting.drainedForD4c(generation);
+            }
+        }));
     }
 
     @Override
@@ -298,7 +315,7 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
      * A marker callback threw (D1): it goes to the connection's channel error handling, as today's
      * {@code Agent.receiveResponse} lets it, never to a block's {@code onParsingError}.
      */
-    private void markerFailed(Exception e) {
+    private void markerFailed(Throwable e) {
         RangeLink link = lifecycle.current();
         if (link != null && link.isRegistered())
             link.fireExceptionCaught(e);

@@ -63,10 +63,10 @@ public class LeiosConfig {
      * blocks still come over the side connection, and {@link #endorserBlockReadAhead} is ignored. {@code fetch}
      * throws while a range is in progress.
      * <p>
-     * It also changes {@link BlockSync} and every other start, until BlockSync moves to one connection (ADR 0018 D10):
-     * each start's callbacks go through its in-order delivery queue (D2), delivered on a delivery thread, never on a
-     * connection's event loop; starts that share a listener take turns there (the gate, D1); and once a start is
-     * stopped, no new callback begins (I-Stop). False: everything works as before.
+     * A windowed start's callbacks go through its in-order delivery queue (ADR 0018 D2), on a delivery thread, never
+     * on the connection's event loop; windowed starts that share a listener take turns there (the gate, D1); once a
+     * start is stopped no callback is admitted (I-Stop). {@link BlockSync} is not changed yet (until D10). False:
+     * everything works as before.
      */
     @Builder.Default
     private boolean oneConnection = Boolean.getBoolean(ONE_CONNECTION_PROPERTY);
@@ -122,9 +122,9 @@ public class LeiosConfig {
     private int headersInFlight = 2_000;
 
     /**
-     * The block bytes a start's delivery queue holds before it pushes back (ADR 0018 D2, D5 in its simple form,
-     * {@link #oneConnection}): no further BlockFetch window is requested at this many, and today's path is held at
-     * twice as many. Default 32 MB.
+     * The credit of a windowed start's delivery queue (ADR 0018 D2, D5 in its simple form, {@link #oneConnection}):
+     * the wire bytes queued and reserved for windows in flight. A window is requested only within it (an empty queue
+     * always admits one); nothing waits for it. It must hold k + 2 headers and one window. Default 32 MB.
      */
     @Builder.Default
     private long deliveryBudgetBytes = 32L * 1024 * 1024;

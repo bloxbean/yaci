@@ -28,7 +28,7 @@ import java.util.Objects;
  *       is verified point by point ({@link RangeWindow}) and published as it arrives. {@code batchDone} after
  *       {@code to}.</li>
  * </ol>
- * <b>Faults.</b> The range freezes at its last delivered block ({@link RangePublisher#lastDelivered()}); work beyond
+ * <b>Faults.</b> The range freezes at its last queued block ({@link RangePublisher#lastQueued()}); work beyond
  * it is abandoned, and late replies are ignored by generation.
  * <ul>
  *   <li>A connection loss ({@link #connectionLost()}): after the reconnect, classification runs again from that
@@ -38,9 +38,10 @@ import java.util.Objects;
  *       header stream, a full mutable zone): the rest of the range goes to D4c.</li>
  * </ul>
  * <b>D4c</b> ({@code D4C_ENTRY}, {@code D4C}): the owner retires the connection and opens a fresh one (a private
- * replacement), then {@link #connected(RangeLink)} sends today's {@code RequestRange} from the last delivered block,
- * or from {@code from}, with the seam duplicate dropped. Its outcome is today's: blocks, then {@code batchDone}, or
- * {@code noBlockFound} with the request's own points. A later reconnect continues D4c.
+ * replacement). Once the delivery queue has drained, {@link #connected(RangeLink)} sends today's
+ * {@code RequestRange} from the last queued block, or from {@code from}, with the seam duplicate dropped, and its
+ * callbacks are delivered as today's: synchronously, on the connection's thread. Its outcome is today's: blocks, then
+ * {@code batchDone}, or {@code noBlockFound} with the request's own points. A later reconnect continues D4c.
  */
 @Slf4j
 final class WindowedRange {
@@ -67,11 +68,20 @@ final class WindowedRange {
         /** The range is about to queue its last callback ({@code batchDone} or {@code noBlockFound}). */
         void finishing(WindowedRange range);
 
-        /** True while the start's delivery queue has room for another window (D5, C6). */
-        boolean hasRoom();
+        /** Reserves credit for a window's bytes before it is requested (D5); false: none now. Never waits. */
+        boolean reserve(long bytes);
 
-        /** Calls {@link #roomAgain()} on the loop once the delivery queue has room again. */
+        /** Returns credit: the reserved bytes arrived, or were abandoned. */
+        void release(long bytes);
+
+        /** Calls {@link #roomAgain()} on the loop once credit may be had again. */
         void whenRoom(WindowedRange range);
+
+        /**
+         * D4c entry: calls {@link #drainedForD4c(int)} on the loop once the delivery queue delivered everything, with
+         * delivery switched to direct (synchronous, as today's path).
+         */
+        void whenDrainedForD4c(WindowedRange range, int generation);
     }
 
     private final Point from;
@@ -96,6 +106,10 @@ final class WindowedRange {
     /** Windows requested and not yet fully received. */
     private int windowsInFlight;
     private boolean awaitingFirstReply;
+    /** A window taken from the path that waits for credit. */
+    private List<RangeHeader> heldWindow;
+    /** Credit reserved for windows in flight and not yet returned. */
+    private long reserved;
     private long windows;
     /** Byron blocks received by this range, and their bytes: their average sizes Byron windows. */
     private long byronBlocks;
@@ -187,7 +201,7 @@ final class WindowedRange {
     // ---- step 1: classify ----
 
     private void classify() {
-        RangeHeader resume = publisher.lastDelivered();
+        RangeHeader resume = publisher.lastQueued();
         if (resume != null && resume.is(to)) {
             finish(); //delivered up to `to` before a connection loss: only batchDone was missing
             return;
@@ -244,7 +258,7 @@ final class WindowedRange {
                     if (live())
                         finish();
                 } else if (resuming) {
-                    stream(publisher.lastDelivered(), false); //R is not fetched or resolved again
+                    stream(publisher.lastQueued(), false); //R is not fetched or resolved again
                 } else {
                     state = State.ANCHOR_FROM;
                     anchorFrom();
@@ -400,19 +414,37 @@ final class WindowedRange {
      */
     private void pumpWindows() {
         while (windowsInFlight < settings.windowsInFlight()) {
-            if (!connection.hasRoom()) {
+            List<RangeHeader> headers = heldWindow != null ? heldWindow
+                    : path.takeWindow(byronBlockBytes(), windowsInFlight > 0);
+            heldWindow = null;
+            if (headers.isEmpty())
+                return;
+            long[] sizes = new long[headers.size()];
+            long bytes = 0;
+            for (int i = 0; i < sizes.length; i++) {
+                RangeHeader header = headers.get(i);
+                sizes[i] = header.bodySize() > 0 ? header.bodySize() : byronBlockBytes();
+                bytes += sizes[i];
+            }
+            if (!connection.reserve(bytes)) { //credit first (D5): the request waits, no thread does
+                heldWindow = headers;
                 connection.whenRoom(this);
                 return;
             }
-            List<RangeHeader> headers = path.takeWindow(byronBlockBytes(), windowsInFlight > 0);
-            if (headers.isEmpty())
-                return;
+            reserved += bytes;
             RangeWindow window = new RangeWindow(headers);
             windowsInFlight++;
             windows++;
             link.blockFetch.begin(BlockFetchOwnership.Purpose.WINDOW, window.first().point(),
-                    window.last().point(), new WindowOperation(generation, window));
+                    window.last().point(), new WindowOperation(generation, window, sizes));
         }
+    }
+
+    /** Returns reserved credit to the queue. */
+    private void release(long bytes) {
+        long returned = Math.min(bytes, reserved);
+        reserved -= returned;
+        connection.release(returned);
     }
 
     /**
@@ -435,10 +467,14 @@ final class WindowedRange {
     private final class WindowOperation implements BlockFetchOwnership.Operation {
         private final int gen;
         private final RangeWindow window;
+        /** The credit reserved per block, returned as each arrives (its entry is charged its own bytes). */
+        private final long[] sizes;
+        private int arrived;
 
-        WindowOperation(int gen, RangeWindow window) {
+        WindowOperation(int gen, RangeWindow window, long[] sizes) {
             this.gen = gen;
             this.window = window;
+            this.sizes = sizes;
         }
 
         @Override
@@ -450,7 +486,8 @@ final class WindowedRange {
                 return;
             }
             received(block);
-            publisher.publish(block);
+            publisher.publish(block); //its entry is charged its own bytes, then the reservation goes
+            release(sizes[arrived++]);
         }
 
         @Override
@@ -489,15 +526,27 @@ final class WindowedRange {
         if (state == State.D4C_ENTRY || state == State.D4C || isFinished())
             return;
         log.warn("Range {} .. {}: today's path (D4c) from {}: {}", from, to,
-                publisher.lastDelivered() != null ? publisher.lastDelivered().point() : from, reason);
+                publisher.lastQueued() != null ? publisher.lastQueued().point() : from, reason);
         freeze();
         state = State.D4C_ENTRY;
         connection.replaceForD4c();
     }
 
+    /** D4c starts on the fresh connection once the delivery queue drained (ADR 0018 D4c entry). */
     private void beginD4c() {
+        connection.whenDrainedForD4c(this, ++generation);
+    }
+
+    /** The queue drained and delivery is direct: D4c's request goes out now, unless the range moved on. */
+    void drainedForD4c(int gen) {
+        if (gen != generation || state != State.D4C_ENTRY || !live())
+            return;
+        startD4c();
+    }
+
+    private void startD4c() {
         generation++;
-        RangeHeader resume = publisher.lastDelivered();
+        RangeHeader resume = publisher.lastQueued();
         if (resume != null && resume.is(to)) {
             finish();
             return;
@@ -537,7 +586,7 @@ final class WindowedRange {
                     return;
                 state = State.DONE;
                 connection.finishing(WindowedRange.this);
-                publisher.noBlockFound(d4cFrom, to);
+                publisher.noBlockFound(WindowedRange.this, d4cFrom, to);
             }
         });
     }
@@ -550,7 +599,7 @@ final class WindowedRange {
             log.debug("Range {} .. {} done: {} windows, {} blocks of {} bytes, {} header bytes", from, to, windows,
                     blocksReceived, blockBytesReceived, headerBytesReceived);
         connection.finishing(this);
-        publisher.batchDone(); //queued: the listener may fetch the next range from inside it
+        publisher.batchDone(this); //queued: the listener may fetch the next range from inside it
     }
 
     /** Abandons everything in flight: later replies of this generation are ignored. */
@@ -558,6 +607,8 @@ final class WindowedRange {
         generation++;
         if (link != null)
             link.blockFetch.abandon();
+        heldWindow = null;
+        release(reserved); //what the abandoned windows reserved
         windowsInFlight = 0;
         path = null;
         heldFrom = null;

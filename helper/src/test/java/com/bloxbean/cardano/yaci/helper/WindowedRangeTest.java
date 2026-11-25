@@ -1220,38 +1220,33 @@ class WindowedRangeTest {
     }
 
     @Test
-    void aBlockSyncStartedFromBatchDoneDeliversNothingBeforeBatchDoneReturns() throws Exception {
+    void blockSyncWithTheFeatureOnIsTodaysPathCallbackForCallbackAndThreadForThread() throws Exception {
         List<RangeTestBlock> c = chain(10);
         peer.select(c);
-        BlockSync[] tip = new BlockSync[1];
-        AtomicBoolean once = new AtomicBoolean();
-        listener.onCall = call -> {
-            if (call.equals("batchDone") && once.compareAndSet(false, true)) {
-                sync.stop(); //yaci-store's handoff: stop the range, start the tip sync on the same listener
-                tip[0] = new BlockSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC, c.get(5).point(),
-                        LeiosConfig.builder().oneConnection(true).build());
-                tip[0].startSync(c.get(5).point(), listener);
-                try {
-                    Thread.sleep(500);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-                listener.calls.add("exit batchDone");
-            }
-        };
-        start(3, 4);
-        try {
-            fetch(c.get(0), c.get(9));
-            waitUntil(() -> listener.calls.contains("intersactFound"), 20_000);
+        List<String> off = tipSync(c, false);
+        List<String> on = tipSync(c, true);
 
-            int exit = listener.calls.indexOf("exit batchDone");
-            int intersection = listener.calls.indexOf("intersactFound");
-            assertThat(exit).isPositive();
-            assertThat(intersection).as("BlockSync's intersection waits for batchDone").isGreaterThan(exit);
+        assertThat(on).isEqualTo(off);
+        assertThat(on).anyMatch(call -> call.startsWith("intersactFound on the connection's loop"))
+                .anyMatch(call -> call.startsWith("onRollback on the connection's loop"));
+    }
+
+    /** BlockSync from block 6 to the tip; each callback with the kind of thread it ran on. */
+    private List<String> tipSync(List<RangeTestBlock> c, boolean oneConnection) throws Exception {
+        List<String> calls = new java.util.concurrent.CopyOnWriteArrayList<>();
+        RangeRecorder recorder = new RangeRecorder();
+        recorder.onCall = call -> calls.add(call + " on " + (Thread.currentThread().getName().startsWith("nio")
+                ? "the connection's loop" : Thread.currentThread().getName().replaceAll("-\\d+$", "")));
+        BlockSync tip = new BlockSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC, c.get(5).point(),
+                LeiosConfig.builder().oneConnection(oneConnection).build());
+        try {
+            tip.startSync(c.get(5).point(), recorder);
+            waitUntil(() -> recorder.calls.stream().filter(call -> call.startsWith("block")).count() == 4, 20_000);
+            Thread.sleep(300);
         } finally {
-            if (tip[0] != null)
-                tip[0].stop();
+            tip.stop();
         }
+        return List.copyOf(calls);
     }
 
     private static int indexOf(List<RangeTestBlock> chain, Point point) {

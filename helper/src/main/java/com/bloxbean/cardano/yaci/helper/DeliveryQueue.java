@@ -4,6 +4,7 @@ import com.bloxbean.cardano.yaci.core.exception.BlockParseRuntimeException;
 import com.bloxbean.cardano.yaci.core.model.Block;
 import com.bloxbean.cardano.yaci.core.model.BlockHeader;
 import com.bloxbean.cardano.yaci.core.model.Era;
+import com.bloxbean.cardano.yaci.core.model.TransactionBody;
 import com.bloxbean.cardano.yaci.core.model.byron.ByronBlockHead;
 import com.bloxbean.cardano.yaci.core.model.byron.ByronEbBlock;
 import com.bloxbean.cardano.yaci.core.model.byron.ByronEbHead;
@@ -24,57 +25,74 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
- * The in-order delivery queue of one start (ADR 0018 D2), at the application listener's end, with
- * {@link LeiosConfig#isOneConnection()} on, in both helpers ({@link SyncControl} puts it there). Protocol threads only
- * enqueue; the queue's one drain calls the listener.
+ * The in-order delivery queue of one windowed range start (ADR 0018 D2), at the application listener's end
+ * ({@link SyncControl} puts it there for {@link BlockRangeSync} with {@link LeiosConfig#isOneConnection()} on).
+ * Protocol threads only enqueue, and never wait here; the queue's one drain calls the listener.
  * <ul>
  *   <li><b>Queue.</b> Every callback is an entry, in the order received: blocks, and every other callback as a
- *       marker. One drain at a time delivers from the front, on a delivery thread, never on a protocol loop, so a
- *       slow listener never stops keep-alive, handshakes, timers or closes. With nothing waiting an entry is
- *       delivered at once (the fast path).</li>
- *   <li><b>The gate</b> (D1, "across starts that share a listener"; C1, V5). Starts that share an application
- *       listener (by identity) share a gate: a drain enters the listener only while no other start's callback runs
- *       there. Otherwise it leaves its entries queued and runs again when that callback returns. Nothing waits on
- *       it. A start's start-up notifications on the starting thread pass at once, as today
- *       ({@link #startingOnThisThread}).</li>
- *   <li><b>Admission</b> (I-Stop) is decided at dispatch: once the start is retired, ordinary entries are discarded.
- *       A close's {@code onDisconnect} still passes; a block admitted before keeps its {@code onParsingError}, which
- *       belongs to the same entry.</li>
- *   <li><b>Listener exceptions.</b> A block's becomes its {@code onParsingError}, in its place, with the block's
- *       original bytes, kept with the entry; a marker's goes to the start's error handling, never to a block.</li>
- *   <li><b>Backpressure</b> (C6, D5 in its simple form). Queued block bytes are counted. Below the budget the queue
- *       {@link #hasRoom() has room}; a producer that does not ask (today's path, D4c, BlockSync) is held on its own
- *       thread above twice the budget, as today's synchronous delivery holds it.</li>
+ *       marker. One drain at a time delivers from the front, on a delivery thread, never on a protocol loop. With
+ *       nothing waiting an entry is delivered at once (the fast path).</li>
+ *   <li><b>The gate</b> (D1, "across starts that share a listener"; C1, V5). Windowed starts that share an
+ *       application listener (by identity) take turns: a drain enters only while no other start's callback runs
+ *       there; otherwise it is rescheduled when that callback returns. A drain that has a waiter behind it hands
+ *       over after one entry. Nothing waits on the gate.</li>
+ *   <li><b>Admission</b> (I-Stop) at dispatch: no callback is admitted after {@code stop()} returns; the
+ *       retirement prunes the backlog at once. Two exceptions pass: a close's {@code onDisconnect}, and an admitted
+ *       block's {@code onParsingError} (part of the same entry). A halt closes delivery at a position instead: what
+ *       was queued up to and including its report is still delivered ({@link #closeAtCurrentPosition}).</li>
+ *   <li><b>Listener throwables.</b> A block's exception becomes its {@code onParsingError}, in its place, with the
+ *       block's original bytes; a marker's goes to the start's error handling; an {@code Error} is logged. The
+ *       drain goes on.</li>
+ *   <li><b>Credit</b> (D5, in its simple form). Each entry is charged the wire bytes it retains. A producer that can
+ *       ask reserves credit before it requests ({@link #reserve}): an empty queue always admits one request. Nothing
+ *       ever waits for credit.</li>
+ *   <li><b>Direct delivery</b> (D4c): once {@link #whenDrained drained}, D4c delivers through here synchronously, on
+ *       the calling thread, as today's path does ({@link #direct}).</li>
  * </ul>
+ * <b>Hidden parameters.</b> A producer passes some facts about the callback it is making now on its thread, because
+ * the listener interface has no room for them: {@link #startingOnThisThread} (a start-up notification on the
+ * starting thread: delivered at once, as today), {@link #withBlockBytes} (a block's original bytes),
+ * {@link #notAClose} (an {@code onDisconnect} that is not a close), {@link #ending} (the range a {@code batchDone}
+ * or {@code noBlockFound} ends), and {@code BlockfetchAgent.blockBytesOnThisThread()} (a block's bytes inside its
+ * BlockFetch callback).
+ * <p>
  * In this phase entries wait only for the gate: a certifying block is still completed before it is queued
  * ({@code CompleteBlockAssembler}), so the commit rule and the front deadline of D2 come with LeiosFetch on the main
  * connection.
  */
 @Slf4j
 final class DeliveryQueue implements BlockChainDataListener {
-    /** Runs drains: one at a time per queue, never on a protocol loop. Threads go when idle. */
-    private static final ExecutorService DRAINS = Executors.newCachedThreadPool(task -> {
+    /** Runs drains: at most one per queue at a time, at most 64 at once. Threads go when idle. */
+    private static final ThreadPoolExecutor DRAINS = new ThreadPoolExecutor(64, 64, 60, TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(), task -> {
         Thread thread = new Thread(task, "yaci-delivery");
         thread.setDaemon(true);
         return thread;
     });
-    /** True on a thread inside a start's {@code start()}: its notifications are the start's start-up ones. */
+
+    static {
+        DRAINS.allowCoreThreadTimeOut(true);
+    }
+
     private static final ThreadLocal<Boolean> STARTING = ThreadLocal.withInitial(() -> false);
-    /** The original bytes of the block a producer is delivering now, when it is not inside its BlockFetch callback. */
     private static final ThreadLocal<byte[]> BLOCK_BYTES = new ThreadLocal<>();
-    /** Set by a producer whose {@code onDisconnect} now is not a close: it does not pass retirement. */
     private static final ThreadLocal<Boolean> NOT_A_CLOSE = ThreadLocal.withInitial(() -> false);
+    private static final ThreadLocal<Object> ENDING = new ThreadLocal<>();
 
     private enum Kind {BLOCK, TERMINAL, MARKER}
 
-    /** One callback, waiting in order; {@code passesRetirement} for a close's {@code onDisconnect}. */
-    private record Entry(Kind kind, long bytes, boolean passesRetirement, Runnable callback) {
+    /**
+     * One callback, in order. {@code passesRetirement}: a close's {@code onDisconnect}; {@code ends}: the range a
+     * terminal callback ends.
+     */
+    private record Entry(long seq, Kind kind, long bytes, boolean passesRetirement, Object ends, Runnable callback) {
     }
 
     private final BlockChainDataListener listener;
@@ -82,18 +100,25 @@ final class DeliveryQueue implements BlockChainDataListener {
     private final long budget;
     private final Gate gate;
     private final ArrayDeque<Entry> entries = new ArrayDeque<>();
-    private long queuedBytes;
+    private long nextSeq;
+    /** After a halt: the last entry still delivered. */
+    private long deliverUpTo = -1;
+    /** Queued entries' bytes plus reserved credit. */
+    private long charged;
     private boolean scheduled;
     private Runnable onRoom;
-    private volatile Thread drainingThread;
-    private volatile Kind running;
-    private volatile Runnable afterTerminal = () -> {
+    private Runnable onDrained;
+    private volatile boolean direct;
+    /** The thread inside a callback of this queue, and the range its terminal callback ends, while it runs. */
+    private volatile Thread callbackThread;
+    private volatile Object runningTerminal;
+    private volatile Consumer<Object> afterTerminal = ended -> {
     };
-    private volatile Consumer<Exception> markerFailure = e -> log.warn("A listener callback failed", e);
+    private volatile Consumer<Throwable> markerFailure = e -> log.warn("A listener callback failed", e);
 
     /**
-     * @param retired true once the start is retired
-     * @param budget  queued block bytes below which the queue has room
+     * @param retired true once the start is retired (user stop, replacement or halt)
+     * @param budget  the credit: queued and reserved bytes up to which requests are admitted
      */
     DeliveryQueue(BlockChainDataListener listener, BooleanSupplier retired, long budget) {
         this.listener = listener;
@@ -102,7 +127,7 @@ final class DeliveryQueue implements BlockChainDataListener {
         this.gate = Gate.of(listener);
     }
 
-    // ---- what producers and the start's client use ----
+    // ---- hidden parameters ----
 
     /** Runs a start's {@code start()}: what it delivers on this thread meanwhile is delivered at once, ungated. */
     static void startingOnThisThread(Runnable start) {
@@ -135,67 +160,118 @@ final class DeliveryQueue implements BlockChainDataListener {
         }
     }
 
-    /** Called on the delivery thread after each {@code batchDone} or {@code noBlockFound} returned. */
-    void afterTerminal(Runnable hook) {
+    /** Runs {@code delivery}, whose {@code batchDone} or {@code noBlockFound} ends {@code range}. */
+    static void ending(Object range, Runnable delivery) {
+        ENDING.set(range);
+        try {
+            delivery.run();
+        } finally {
+            ENDING.remove();
+        }
+    }
+
+    // ---- what the start's client uses ----
+
+    /** Called after each terminal callback returned (or was skipped), with the range it ended. */
+    void afterTerminal(Consumer<Object> hook) {
         this.afterTerminal = hook;
     }
 
     /** Where a marker callback's exception goes (the start's channel error handling). */
-    void markerFailure(Consumer<Exception> sink) {
+    void markerFailure(Consumer<Throwable> sink) {
         this.markerFailure = sink;
     }
 
-    /** True if the caller is inside this start's {@code batchDone} or {@code noBlockFound}. */
-    boolean inTerminalCallback() {
-        return Thread.currentThread() == drainingThread && running == Kind.TERMINAL;
+    /** True if the caller is inside the {@code batchDone} or {@code noBlockFound} that ends {@code range}. */
+    boolean inTerminalCallbackOf(Object range) {
+        return range != null && Thread.currentThread() == callbackThread && runningTerminal == range;
     }
 
-    /** True while the queued block bytes are below the budget. */
-    synchronized boolean hasRoom() {
-        return queuedBytes < budget;
+    /**
+     * Reserves {@code bytes} of credit before a request goes out: granted when the queue is empty, or the credit
+     * stays within the budget. Never waits.
+     */
+    synchronized boolean reserve(long bytes) {
+        if (charged > 0 && (bytes > budget || charged > budget - bytes))
+            return false;
+        charged = Math.addExact(charged, bytes);
+        return true;
     }
 
-    /** Runs {@code task} once there is room: now, or on the delivery thread when the queue drained below budget. */
+    /** Returns reserved credit: its request was answered, or abandoned. */
+    void release(long bytes) {
+        Runnable room;
+        synchronized (this) {
+            charged = Math.max(0, charged - bytes);
+            room = takeRoomTask();
+        }
+        runQuietly(room);
+    }
+
+    /** Runs {@code task} once credit may be had again (on the delivery thread, or now). */
     void whenRoom(Runnable task) {
         synchronized (this) {
-            if (queuedBytes >= budget) {
+            if (charged >= budget) {
                 onRoom = task;
                 return;
             }
         }
-        task.run();
+        runQuietly(task);
+    }
+
+    /** Runs {@code task} once every queued entry was delivered and no callback runs (now, or on the drain). */
+    void whenDrained(Runnable task) {
+        synchronized (this) {
+            if (!entries.isEmpty() || scheduled) {
+                onDrained = task;
+                return;
+            }
+        }
+        runQuietly(task);
+    }
+
+    /** D4c: deliver at once on the calling thread, as today's path does; off: queue again. */
+    void direct(boolean on) {
+        this.direct = on;
+    }
+
+    /** A halt: what was queued up to now is still delivered after the retirement; nothing later. */
+    synchronized void closeAtCurrentPosition() {
+        deliverUpTo = nextSeq - 1;
+    }
+
+    /** The start was retired: drop at once every entry it may no longer deliver. */
+    void prune() {
+        Runnable room;
+        synchronized (this) {
+            entries.removeIf(entry -> {
+                if (admitted(entry))
+                    return false;
+                charged = Math.max(0, charged - entry.bytes());
+                return true;
+            });
+            room = takeRoomTask();
+        }
+        runQuietly(room);
     }
 
     // ---- the queue ----
 
-    private void enqueue(Kind kind, long bytes, boolean passesRetirement, Runnable callback) {
-        if (STARTING.get()) { //a start-up notification on the starting thread: at once, ungated, as today
-            if (passesRetirement || !retired.getAsBoolean())
-                callback.run();
-            return;
-        }
-        synchronized (this) {
-            entries.add(new Entry(kind, bytes, passesRetirement, callback));
-            queuedBytes += bytes;
-        }
-        schedule();
-        holdProducerWhileFull();
+    private boolean admitted(Entry entry) {
+        return entry.passesRetirement() || entry.seq() <= deliverUpTo || !retired.getAsBoolean();
     }
 
-    /** Holds a producer that did not ask for room while the queue holds twice its budget (today's backpressure). */
-    private void holdProducerWhileFull() {
-        if (Thread.currentThread() == drainingThread)
+    private void enqueue(Kind kind, long bytes, boolean passesRetirement, Runnable callback) {
+        Object ends = kind == Kind.TERMINAL ? ENDING.get() : null;
+        if (STARTING.get() || direct) { //a start-up notification, or D4c: at once, on this thread, as today
+            deliver(new Entry(Long.MAX_VALUE, kind, bytes, passesRetirement, ends, callback));
             return;
-        synchronized (this) {
-            while (queuedBytes >= 2 * budget && !retired.getAsBoolean()) {
-                try {
-                    wait(100);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
-            }
         }
+        synchronized (this) {
+            entries.add(new Entry(nextSeq++, kind, bytes, passesRetirement, ends, callback));
+            charged = Math.addExact(charged, bytes);
+        }
+        schedule();
     }
 
     private void schedule() {
@@ -207,72 +283,123 @@ final class DeliveryQueue implements BlockChainDataListener {
         DRAINS.execute(this::drain);
     }
 
+    /** Gives up the drain: called by the gate, under its lock, when this queue waits or hands over. */
+    private void relinquish() {
+        synchronized (this) {
+            scheduled = false;
+        }
+    }
+
+    private synchronized boolean hasEntries() {
+        return !entries.isEmpty();
+    }
+
     /** The one drain: from the front, while the gate lets this start in. */
     private void drain() {
-        drainingThread = Thread.currentThread();
+        boolean owned = true; //false once the gate took the drain over: this queue waits there to be rescheduled
         try {
-            while (true) {
-                Entry entry;
-                synchronized (this) {
-                    entry = entries.peek();
-                    if (entry == null) {
-                        scheduled = false;
-                        return;
-                    }
+            while (owned) {
+                if (!hasEntries())
+                    break;
+                if (!gate.enterOrWait(this)) {
+                    owned = false;
+                    break;
                 }
-                if (!gate.tryEnter(this)) {
-                    synchronized (this) {
-                        scheduled = false;
-                    }
-                    if (gate.isFreeFor(this)) //it was released meanwhile
-                        schedule();
-                    return; //the gate schedules this drain again when the running callback returns
-                }
+                Entry entry = null;
                 try {
-                    removeFront(entry);
-                    if (entry.passesRetirement() || !retired.getAsBoolean()) { //admission, at dispatch (I-Stop)
-                        running = entry.kind();
-                        entry.callback().run();
-                        if (entry.kind() == Kind.TERMINAL)
-                            afterTerminal.run();
-                    }
+                    entry = takeFront();
+                    if (entry != null)
+                        deliver(entry);
                 } finally {
-                    running = null;
-                    gate.exit(this);
+                    if (gate.exit(this))
+                        owned = false; //another start waited: it has the next turn, this queue waits behind it
                 }
+                if (entry == null)
+                    break; //pruned meanwhile
             }
         } finally {
-            drainingThread = null;
+            if (owned)
+                endDrain();
         }
     }
 
-    private void removeFront(Entry entry) {
-        Runnable room = null;
+    /** The drain stops: it can be scheduled again, and does so at once if entries arrived meanwhile. */
+    private void endDrain() {
+        Runnable drained = null;
+        boolean more;
         synchronized (this) {
-            entries.poll();
-            queuedBytes -= entry.bytes();
-            if (queuedBytes < budget && onRoom != null) {
-                room = onRoom;
-                onRoom = null;
+            scheduled = false;
+            more = !entries.isEmpty();
+            if (!more && onDrained != null) {
+                drained = onDrained;
+                onDrained = null;
             }
-            notifyAll(); //a held producer
         }
-        if (room != null)
-            room.run();
+        if (more)
+            schedule();
+        else
+            gate.idle(); //woken with nothing to deliver: those still waiting must not wait for this queue
+        runQuietly(drained);
     }
 
-    private void marker(Runnable callback) {
-        enqueue(Kind.MARKER, 0, false, () -> {
-            try {
-                callback.run();
-            } catch (Exception e) {
-                markerFailure.accept(e);
-            }
-        });
+    /** Takes the front entry, if any, and returns its bytes' credit. */
+    private Entry takeFront() {
+        Entry entry;
+        Runnable room;
+        synchronized (this) {
+            entry = entries.poll();
+            if (entry == null)
+                return null;
+            charged = Math.max(0, charged - entry.bytes());
+            room = takeRoomTask();
+        }
+        runQuietly(room);
+        return entry;
     }
 
-    private void terminal(Runnable callback) {
-        enqueue(Kind.TERMINAL, 0, false, () -> {
+    /** Delivers one admitted entry; nothing it throws stops the drain. */
+    private void deliver(Entry entry) {
+        boolean admitted;
+        synchronized (this) {
+            admitted = admitted(entry);
+        }
+        Thread outerThread = callbackThread;
+        Object outerTerminal = runningTerminal;
+        callbackThread = Thread.currentThread();
+        runningTerminal = entry.ends();
+        try {
+            if (admitted)
+                entry.callback().run();
+        } catch (Throwable t) { //an Error from the listener: logged; the queue goes on
+            log.error("A listener callback threw", t);
+        } finally {
+            callbackThread = outerThread;
+            runningTerminal = outerTerminal;
+            if (entry.kind() == Kind.TERMINAL)
+                runQuietly(() -> afterTerminal.accept(entry.ends()));
+        }
+    }
+
+    private Runnable takeRoomTask() {
+        if (onRoom == null || charged >= budget)
+            return null;
+        Runnable room = onRoom;
+        onRoom = null;
+        return room;
+    }
+
+    private static void runQuietly(Runnable task) {
+        if (task == null)
+            return;
+        try {
+            task.run();
+        } catch (Throwable t) {
+            log.error("A delivery queue task failed", t);
+        }
+    }
+
+    private void marker(Kind kind, long bytes, Runnable callback) {
+        enqueue(kind, bytes, false, () -> {
             try {
                 callback.run();
             } catch (Exception e) {
@@ -282,14 +409,15 @@ final class DeliveryQueue implements BlockChainDataListener {
     }
 
     /** A block entry: its listener exception becomes its onParsingError, with its original bytes, in its place. */
-    private void block(Long blockNumber, String cbor, Runnable callback) {
+    private void block(Long blockNumber, String cbor, long extraBytes, Runnable callback) {
         byte[] bytes = BLOCK_BYTES.get();
         if (bytes == null)
             bytes = BlockfetchAgent.blockBytesOnThisThread();
         if (bytes == null && cbor != null)
             bytes = HexUtil.decodeHexString(cbor);
         byte[] original = bytes;
-        enqueue(Kind.BLOCK, original != null ? original.length : 0, false, () -> {
+        long retained = (original != null ? original.length : 0) + extraBytes;
+        enqueue(Kind.BLOCK, retained, false, () -> {
             try {
                 callback.run();
             } catch (Exception e) {
@@ -303,22 +431,36 @@ final class DeliveryQueue implements BlockChainDataListener {
         });
     }
 
+    /** The endorser block transactions a completed certifying block carries beyond its own bytes. */
+    private static long endorserBlockBytes(Block block) {
+        if (block.getLeiosEndorserBlock() == null || block.getTransactionBodies() == null)
+            return 0;
+        long bytes = 0;
+        List<TransactionBody> bodies = block.getTransactionBodies();
+        int count = Math.min(block.getLeiosEndorserBlock().getTxCount(), bodies.size());
+        for (int i = 0; i < count; i++) {
+            String cbor = bodies.get(i).getCbor();
+            bytes += cbor != null ? cbor.length() / 2 : 0;
+        }
+        return bytes;
+    }
+
     // ---- BlockChainDataListener: every callback is an entry ----
 
     @Override
     public void onBlock(Era era, Block block, List<Transaction> transactions) {
-        block(block.getHeader().getHeaderBody().getBlockNumber(), block.getCbor(),
+        block(block.getHeader().getHeaderBody().getBlockNumber(), block.getCbor(), endorserBlockBytes(block),
                 () -> listener.onBlock(era, block, transactions));
     }
 
     @Override
     public void onByronBlock(ByronMainBlock byronBlock) {
-        block(null, byronBlock.getCbor(), () -> listener.onByronBlock(byronBlock));
+        block(null, byronBlock.getCbor(), 0, () -> listener.onByronBlock(byronBlock));
     }
 
     @Override
     public void onByronEbBlock(ByronEbBlock byronEbBlock) {
-        block(null, byronEbBlock.getCbor(), () -> listener.onByronEbBlock(byronEbBlock));
+        block(null, byronEbBlock.getCbor(), 0, () -> listener.onByronEbBlock(byronEbBlock));
     }
 
     @Override
@@ -335,57 +477,60 @@ final class DeliveryQueue implements BlockChainDataListener {
 
     @Override
     public void onParsingError(BlockParseRuntimeException e) {
-        marker(() -> listener.onParsingError(e));
+        marker(Kind.MARKER, e.getBlockCbor() != null ? e.getBlockCbor().length : 0, () -> listener.onParsingError(e));
     }
 
     @Override
     public void onEndorserBlockUnavailable(EndorserBlockUnavailableEvent event) {
-        marker(() -> listener.onEndorserBlockUnavailable(event));
+        marker(Kind.MARKER, 0, () -> listener.onEndorserBlockUnavailable(event));
     }
 
     @Override
     public void onRollback(Point point) {
-        marker(() -> listener.onRollback(point));
+        marker(Kind.MARKER, 0, () -> listener.onRollback(point));
     }
 
     @Override
     public void batchStarted() {
-        marker(listener::batchStarted);
+        marker(Kind.MARKER, 0, listener::batchStarted);
     }
 
     @Override
     public void batchDone() {
-        terminal(listener::batchDone);
+        marker(Kind.TERMINAL, 0, listener::batchDone);
     }
 
     @Override
     public void noBlockFound(Point from, Point to) {
-        terminal(() -> listener.noBlockFound(from, to));
+        marker(Kind.TERMINAL, 0, () -> listener.noBlockFound(from, to));
     }
 
     @Override
     public void intersactFound(Tip tip, Point point) {
-        marker(() -> listener.intersactFound(tip, point));
+        marker(Kind.MARKER, 0, () -> listener.intersactFound(tip, point));
     }
 
     @Override
     public void intersactNotFound(Tip tip) {
-        marker(() -> listener.intersactNotFound(tip));
+        marker(Kind.MARKER, 0, () -> listener.intersactNotFound(tip));
     }
 
     @Override
     public void rollforward(Tip tip, BlockHeader blockHeader, byte[] originalHeaderBytes) {
-        marker(() -> listener.rollforward(tip, blockHeader, originalHeaderBytes));
+        marker(Kind.MARKER, originalHeaderBytes != null ? originalHeaderBytes.length : 0,
+                () -> listener.rollforward(tip, blockHeader, originalHeaderBytes));
     }
 
     @Override
     public void rollforwardByronEra(Tip tip, ByronBlockHead byronBlockHead, byte[] originalHeaderBytes) {
-        marker(() -> listener.rollforwardByronEra(tip, byronBlockHead, originalHeaderBytes));
+        marker(Kind.MARKER, originalHeaderBytes != null ? originalHeaderBytes.length : 0,
+                () -> listener.rollforwardByronEra(tip, byronBlockHead, originalHeaderBytes));
     }
 
     @Override
     public void rollforwardByronEra(Tip tip, ByronEbHead byronEbHead, byte[] originalHeaderBytes) {
-        marker(() -> listener.rollforwardByronEra(tip, byronEbHead, originalHeaderBytes));
+        marker(Kind.MARKER, originalHeaderBytes != null ? originalHeaderBytes.length : 0,
+                () -> listener.rollforwardByronEra(tip, byronEbHead, originalHeaderBytes));
     }
 
     /**
@@ -407,25 +552,52 @@ final class DeliveryQueue implements BlockChainDataListener {
             }
         }
 
-        synchronized boolean tryEnter(DeliveryQueue queue) {
+        /**
+         * Lets {@code queue} in, or registers it as waiting and ends its drain, in one step under this lock: the
+         * wake-up of {@link #exit} can then never fall between the two.
+         */
+        synchronized boolean enterOrWait(DeliveryQueue queue) {
             if (holder == null || holder == queue) {
                 holder = queue;
                 return true;
             }
             if (!waiting.contains(queue))
                 waiting.add(queue);
+            queue.relinquish();
             return false;
         }
 
-        synchronized boolean isFreeFor(DeliveryQueue queue) {
-            return holder == null || holder == queue;
-        }
-
-        void exit(DeliveryQueue queue) {
+        /**
+         * {@code queue}'s callback returned: every waiting start is rescheduled. If there was one, {@code queue}
+         * hands over: with entries left it waits behind them and its drain ends (one entry per turn while others
+         * wait).
+         *
+         * @return true if {@code queue} handed over
+         */
+        boolean exit(DeliveryQueue queue) {
             List<DeliveryQueue> wake;
+            boolean handOver;
             synchronized (this) {
                 if (holder == queue)
                     holder = null;
+                wake = new ArrayList<>(waiting);
+                waiting.clear();
+                handOver = !wake.isEmpty() && queue.hasEntries();
+                if (handOver) {
+                    waiting.add(queue);
+                    queue.relinquish();
+                }
+            }
+            wake.forEach(DeliveryQueue::schedule);
+            return handOver;
+        }
+
+        /** A drain ended without holding the gate: if nobody holds it, the waiting starts are rescheduled. */
+        void idle() {
+            List<DeliveryQueue> wake;
+            synchronized (this) {
+                if (holder != null || waiting.isEmpty())
+                    return;
                 wake = new ArrayList<>(waiting);
                 waiting.clear();
             }

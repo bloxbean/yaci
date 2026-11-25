@@ -76,11 +76,11 @@ public class BlockRangeSync {
         this.port = port;
         this.protocolMagic = protocolMagic;
         this.nodeClientConfig = nodeClientConfig != null ? nodeClientConfig : NodeClientConfig.defaultConfig();
-        this.rangeSettings = leiosConfig != null && leiosConfig.isOneConnection()
-                ? RangeSettings.of(leiosConfig) : null;
+        LeiosConfig config = leiosConfig != null ? leiosConfig : LeiosConfig.defaultConfig(); //one decision, here
+        this.rangeSettings = config.isOneConnection() ? RangeSettings.of(config) : null;
 
         EbAnnouncementCache cache = new EbAnnouncementCache();
-        this.control = new SyncControl<>(leiosConfig, cache,
+        this.control = new SyncControl<>(config, cache,
                 owner -> {
                     Supplier<PeerAddress> peer = () -> {
                         RangeClient fetcher = owner.get();
@@ -89,16 +89,15 @@ public class BlockRangeSync {
                     return new EndorserBlockResolver(peer, () -> mainMagic(owner.get()), cache,
                             new ParentBlockLookup(peer, N2NVersionTableConstant.v4AndAbove(protocolMagic)));
                 },
-                budgetMillis, pauseMillis, SyncControl::runOnNewThread, readAhead(leiosConfig));
+                budgetMillis, pauseMillis, SyncControl::runOnNewThread, readAhead(config), rangeSettings != null);
     }
 
     /**
-     * ADR 0017 D4 read-ahead, on today's path only: with {@link LeiosConfig#isOneConnection()} the windowed range needs
-     * each block delivered before the next (its resume position), so delivery stays synchronous (ADR 0018 phase 2).
+     * ADR 0017 D4 read-ahead, on today's path only. With {@link LeiosConfig#isOneConnection()} the start's delivery
+     * queue orders delivery (ADR 0018 D2), and the range's resume position is the last block queued: the assembler
+     * must hand each block on before the range asks for more, so its read-ahead pool is not used.
      */
     private static int readAhead(LeiosConfig config) {
-        if (config == null)
-            return 0;
         if (config.isOneConnection() && config.getEndorserBlockReadAhead() > 0) {
             log.warn("LeiosConfig.endorserBlockReadAhead is ignored with oneConnection on");
             return 0;

@@ -39,15 +39,18 @@ final class SyncControl<C extends Fetcher<Block>> {
         final CompleteBlockAssembler delegate;
         final CompleteBlockAssembler.EndorserBlockSource source;
         final AtomicBoolean retired;
+        /** The start's delivery queue (a windowed range start, ADR 0018 D2), or null. */
+        final DeliveryQueue queue;
         /** True while the client's own {@code start()} has not returned: retirement keeps checking until then. */
         volatile boolean starting;
 
         Start(C client, CompleteBlockAssembler delegate, CompleteBlockAssembler.EndorserBlockSource source,
-              AtomicBoolean retired) {
+              AtomicBoolean retired, DeliveryQueue queue) {
             this.client = client;
             this.delegate = delegate;
             this.source = source;
             this.retired = retired;
+            this.queue = queue;
         }
     }
 
@@ -63,6 +66,7 @@ final class SyncControl<C extends Fetcher<Block>> {
     private final long pauseMillis;
     private final Consumer<Runnable> haltRunner;
     private final int readAhead;
+    private final boolean deliveryQueue;
     private volatile Start<C> current;
 
     /**
@@ -73,6 +77,18 @@ final class SyncControl<C extends Fetcher<Block>> {
     SyncControl(LeiosConfig config, EbAnnouncementCache cache,
                 Function<Supplier<C>, CompleteBlockAssembler.EndorserBlockSource> sourceFactory,
                 long budgetMillis, long pauseMillis, Consumer<Runnable> haltRunner, int readAhead) {
+        this(config, cache, sourceFactory, budgetMillis, pauseMillis, haltRunner, readAhead, false);
+    }
+
+    /**
+     * @param deliveryQueue true for a windowed range start ({@link BlockRangeSync} with
+     *                      {@link LeiosConfig#isOneConnection()}): each start gets a {@link DeliveryQueue}
+     */
+    SyncControl(LeiosConfig config, EbAnnouncementCache cache,
+                Function<Supplier<C>, CompleteBlockAssembler.EndorserBlockSource> sourceFactory,
+                long budgetMillis, long pauseMillis, Consumer<Runnable> haltRunner, int readAhead,
+                boolean deliveryQueue) {
+        this.deliveryQueue = deliveryQueue;
         this.readAhead = Math.clamp(readAhead, 0, CompleteBlockAssembler.MAX_READ_AHEAD);
         this.config = config != null ? config : LeiosConfig.defaultConfig();
         this.cache = cache;
@@ -103,7 +119,7 @@ final class SyncControl<C extends Fetcher<Block>> {
             AtomicReference<C> owner = new AtomicReference<>();
             AtomicBoolean retired = new AtomicBoolean();
             DeliveryQueue queue = null;
-            if (config.isOneConnection() && listener != null) { //ADR 0018 D2: the start's queue, its gate, admission
+            if (deliveryQueue && listener != null) { //ADR 0018 D2: the start's queue, its gate, admission
                 queue = new DeliveryQueue(listener, retired::get, config.getDeliveryBudgetBytes());
                 listener = queue;
             }
@@ -115,7 +131,7 @@ final class SyncControl<C extends Fetcher<Block>> {
             }
             C client = clientFactory.create(delegate != null ? delegate : listener, queue);
             owner.set(client);
-            Start<C> created = new Start<>(client, delegate, source, retired);
+            Start<C> created = new Start<>(client, delegate, source, retired, queue);
             current = created;
             return new Swap<>(old, created);
         }
@@ -240,6 +256,8 @@ final class SyncControl<C extends Fetcher<Block>> {
         if (start == null)
             return;
         start.retired.set(true);
+        if (start.queue != null)
+            start.queue.prune(); //nothing more is admitted: the backlog goes now (I-Stop)
         if (start.delegate != null)
             start.delegate.cancelCall(); //a certifying block's call in progress; does not block
     }
@@ -249,6 +267,9 @@ final class SyncControl<C extends Fetcher<Block>> {
      * forwarding. The halting task retires the halted start, unless a newer start replaced it.
      */
     private void halted(CompleteBlockAssembler delegate) {
+        Start<C> reporting = current;
+        if (reporting != null && reporting.delegate == delegate && reporting.queue != null)
+            reporting.queue.closeAtCurrentPosition(); //up to its SYNC_HALTED report, everything is still delivered
         haltRunner.accept(() -> {
             Start<C> halted;
             synchronized (lock) {
@@ -256,6 +277,8 @@ final class SyncControl<C extends Fetcher<Block>> {
                 if (halted == null || halted.delegate != delegate || halted.retired.get())
                     return;
                 halted.retired.set(true);
+                if (halted.queue != null)
+                    halted.queue.prune(); //what followed the SYNC_HALTED report goes now
             }
             retire(halted);
         });
