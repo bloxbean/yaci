@@ -38,6 +38,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * LeiosFetch throughput of {@link PipelinedLeiosFetchAgent} on one connection (ADR 0018 phase 1 exit criterion).
@@ -55,36 +56,55 @@ import java.util.concurrent.atomic.AtomicLong;
  * {@code ./gradlew :helper:leiosFetchBench -PbenchArgs="127.0.0.1 3101 164 9200 200 150 5120 /tmp/targets.txt"}
  */
 public class LeiosFetchBench {
+    private static final String FROM_BLOCK = "# fromBlock ";
+
     record Target(long blockNo, LeiosPoint point, EbAnnouncement announcement) {
     }
 
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) {
+        int status = 1;
+        try {
+            bench(args);
+            status = 0;
+        } catch (Throwable e) {
+            e.printStackTrace();
+        } finally {
+            System.exit(status); //Netty and pool threads must not keep Gradle waiting, on success or failure
+        }
+    }
+
+    private static void bench(String[] args) throws Exception {
         String host = args[0];
         int port = Integer.parseInt(args[1]);
         long magic = Long.parseLong(args[2]);
         long fromBlock = Long.parseLong(args[3]);
         int count = Integer.parseInt(args[4]);
+        if (count < 1)
+            throw new IllegalArgumentException("count must be at least 1");
         int maxInFlight = args.length > 5 ? Integer.parseInt(args[5]) : PipelinedLeiosFetchAgent.DEFAULT_MAX_IN_FLIGHT;
         long capBytes = args.length > 6 ? Long.parseLong(args[6]) * 1024
                 : PipelinedLeiosFetchAgent.DEFAULT_MAX_IN_FLIGHT_BYTES;
         Path targetsFile = args.length > 7 ? Path.of(args[7]) : null;
 
-        List<Target> targets = targetsFile != null && Files.exists(targetsFile) ? load(targetsFile, count)
+        List<Target> targets = targetsFile != null && Files.exists(targetsFile) ? load(targetsFile, fromBlock, count)
                 : collect(host, port, magic, fromBlock, count);
         if (targetsFile != null && !Files.exists(targetsFile))
-            save(targetsFile, targets);
+            save(targetsFile, fromBlock, targets);
         System.out.printf("%s:%d: %d certified EBs from block %d%n", host, port, targets.size(), fromBlock);
         run(host, port, magic, targets, maxInFlight, capBytes);
-        System.exit(0);
     }
 
-    /** Headers from origin: for each certifying block, its parent's announcement and slot. */
+    /**
+     * Headers from origin: for each certifying block, its parent's announcement and slot. A rollback after the first
+     * header fails the collection: the pairing of blocks with their parents' announcements would no longer hold.
+     */
     static List<Target> collect(String host, int port, long magic, long fromBlock, int count) throws Exception {
         HandshakeAgent handshake = new HandshakeAgent(N2NVersionTableConstant.v11AndAbove(magic));
         ChainsyncAgent chainSync = new ChainsyncAgent(new Point[]{Point.ORIGIN});
         TCPNodeClient client = new TCPNodeClient(host, port, handshake, new KeepAliveAgent(), chainSync);
         List<Target> out = Collections.synchronizedList(new ArrayList<>());
         CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<String> failure = new AtomicReference<>();
         HeaderBody[] parent = new HeaderBody[1];
         chainSync.addListener(new ChainSyncAgentListener() {
             @Override
@@ -121,7 +141,12 @@ public class LeiosFetchBench {
 
             @Override
             public void rollbackward(Tip tip, Point toPoint) {
-                chainSync.sendNextMessage();
+                if (parent[0] == null) { //the first reply after the intersection: nothing collected yet
+                    chainSync.sendNextMessage();
+                    return;
+                }
+                failure.set("A rollback to " + toPoint + " during collection; run it again");
+                done.countDown();
             }
         });
         handshake.addListener(new HandshakeAgentListener() {
@@ -130,10 +155,12 @@ public class LeiosFetchBench {
                 chainSync.sendNextMessage();
             }
         });
-        client.start();
         try {
+            client.start();
             if (!done.await(600, TimeUnit.SECONDS))
                 throw new IllegalStateException("Found only " + out.size() + " certified EBs");
+            if (failure.get() != null)
+                throw new IllegalStateException(failure.get());
         } finally {
             client.shutdown();
         }
@@ -146,16 +173,28 @@ public class LeiosFetchBench {
         PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent(maxInFlight, capBytes);
         KeepAliveAgent keepAlive = new KeepAliveAgent();
         TCPNodeClient client = new TCPNodeClient(host, port, handshake, keepAlive, agent);
-        client.start(); //returns once the handshake is done
+        ScheduledExecutorService ticker = Executors.newSingleThreadScheduledExecutor();
+        ExecutorService cpu = Executors.newFixedThreadPool(4);
+        try {
+            client.start(); //returns once the handshake is done
+            measure(agent, keepAlive, targets, maxInFlight, capBytes, ticker, cpu);
+        } finally {
+            ticker.shutdownNow();
+            cpu.shutdownNow();
+            client.shutdown();
+        }
+    }
+
+    private static void measure(PipelinedLeiosFetchAgent agent, KeepAliveAgent keepAlive, List<Target> targets,
+                                int maxInFlight, long capBytes, ScheduledExecutorService ticker, ExecutorService cpu)
+            throws Exception {
         long readyBy = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (!agent.isReady() && System.nanoTime() < readyBy)
             Thread.sleep(10);
         if (!agent.isReady())
             throw new IllegalStateException("The peer's handshake does not allow LeiosFetch");
 
-        ScheduledExecutorService ticker = Executors.newSingleThreadScheduledExecutor();
         ticker.scheduleAtFixedRate(() -> keepAlive.sendKeepAlive(7), 20, 20, TimeUnit.SECONDS);
-        ExecutorService cpu = Executors.newFixedThreadPool(4);
 
         AtomicLong bytes = new AtomicLong();
         AtomicLong txs = new AtomicLong();
@@ -201,9 +240,6 @@ public class LeiosFetchBench {
                 maxInFlight, capBytes / 1024, digest.size(), txs.get(), bytes.get() / 1e6, seconds,
                 digest.size() / seconds, bytes.get() / 1e6 / seconds, sorted.get(sorted.size() / 2),
                 sorted.get((int) (sorted.size() * 0.9)), agent.getMaxDepthReached(), sum);
-        ticker.shutdownNow();
-        cpu.shutdownNow();
-        client.shutdown();
     }
 
     /** One EB: the EB, checked; then all its batches at once, each checked. Completes with the EB's digest. */
@@ -256,15 +292,21 @@ public class LeiosFetchBench {
         return hash;
     }
 
-    private static void save(Path file, List<Target> targets) throws Exception {
-        List<String> lines = targets.stream().map(t -> t.blockNo() + " " + t.point().getSlot() + " "
-                + t.announcement().getHash() + " " + t.announcement().getSize()).toList();
+    /** The first line records the block the targets were collected from; then one target per line. */
+    private static void save(Path file, long fromBlock, List<Target> targets) throws Exception {
+        List<String> lines = new ArrayList<>();
+        lines.add(FROM_BLOCK + fromBlock);
+        targets.forEach(t -> lines.add(t.blockNo() + " " + t.point().getSlot() + " "
+                + t.announcement().getHash() + " " + t.announcement().getSize()));
         Files.write(file, lines);
     }
 
-    private static List<Target> load(Path file, int count) throws Exception {
+    private static List<Target> load(Path file, long fromBlock, int count) throws Exception {
+        List<String> lines = Files.readAllLines(file);
+        if (lines.isEmpty() || !lines.get(0).equals(FROM_BLOCK + fromBlock))
+            throw new IllegalStateException(file + " was not collected from block " + fromBlock);
         List<Target> targets = new ArrayList<>();
-        for (String line : Files.readAllLines(file)) {
+        for (String line : lines.subList(1, lines.size())) {
             String[] f = line.trim().split(" ");
             EbAnnouncement announcement = new EbAnnouncement(f[2], Long.parseLong(f[3]));
             targets.add(new Target(Long.parseLong(f[0]),
