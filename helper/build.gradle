@@ -3,8 +3,8 @@ dependencies {
     api libs.project.reactor.core
 
     implementation libs.cardano.client.core
+    implementation libs.netty // the windowed range closes and posts to its connection's channel (ADR 0018 D4)
     testImplementation libs.project.reactor.test
-    testImplementation libs.netty // BlockFetchOwnershipTest: Yaci's client pipeline on an embedded channel
 
 }
 

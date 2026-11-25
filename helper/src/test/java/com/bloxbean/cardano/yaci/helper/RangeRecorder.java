@@ -19,13 +19,20 @@ import java.util.function.Consumer;
 
 /**
  * Records every callback a range listener receives, as one line each: {@code batchStarted}, {@code block <hash>},
- * {@code byron <hash>}, {@code boundary <hash>}, {@code batchDone}, {@code noBlockFound <from> <to>} (slots),
+ * {@code byron <hash>}, {@code boundary <hash>}, {@code batchDone}, {@code noBlockFound <from> <to>} (points),
  * {@code disconnect}, {@code parsingError}, and any ChainSync callback (which a range must never send).
  */
 final class RangeRecorder implements BlockChainDataListener {
     final List<String> calls = new CopyOnWriteArrayList<>();
+    final List<BlockParseRuntimeException> parsingErrors = new CopyOnWriteArrayList<>();
+    final List<Block> blocks = new CopyOnWriteArrayList<>();
+    final List<com.bloxbean.cardano.yaci.helper.model.leios.EndorserBlockUnavailableEvent> unavailable =
+            new CopyOnWriteArrayList<>();
     volatile Consumer<String> onCall;
     volatile String throwOnBlock;
+    /** If set, only the first callback for {@link #throwOnBlock} throws. */
+    volatile boolean throwOnce;
+    volatile boolean throwOnBatchStarted;
 
     private void record(String call) {
         calls.add(call);
@@ -50,9 +57,13 @@ final class RangeRecorder implements BlockChainDataListener {
     @Override
     public void onBlock(Era era, Block block, List<Transaction> transactions) {
         String hash = block.getHeader().getHeaderBody().getBlockHash();
+        blocks.add(block);
         record("block " + hash);
-        if (hash.equals(throwOnBlock))
+        if (hash.equals(throwOnBlock)) {
+            if (throwOnce)
+                throwOnBlock = null;
             throw new IllegalStateException("listener failure");
+        }
     }
 
     @Override
@@ -68,6 +79,15 @@ final class RangeRecorder implements BlockChainDataListener {
     @Override
     public void batchStarted() {
         record("batchStarted");
+        if (throwOnBatchStarted)
+            throw new IllegalStateException("listener failure in batchStarted");
+    }
+
+    @Override
+    public void onEndorserBlockUnavailable(
+            com.bloxbean.cardano.yaci.helper.model.leios.EndorserBlockUnavailableEvent event) {
+        unavailable.add(event);
+        record("unavailable " + event.getOutcome());
     }
 
     @Override
@@ -77,7 +97,7 @@ final class RangeRecorder implements BlockChainDataListener {
 
     @Override
     public void noBlockFound(Point from, Point to) {
-        record("noBlockFound " + from.getSlot() + " " + to.getSlot());
+        record("noBlockFound " + from + " " + to);
     }
 
     @Override
@@ -87,6 +107,7 @@ final class RangeRecorder implements BlockChainDataListener {
 
     @Override
     public void onParsingError(BlockParseRuntimeException e) {
+        parsingErrors.add(e);
         record("parsingError");
     }
 

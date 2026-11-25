@@ -94,6 +94,15 @@ final class FakeRangePeer implements AutoCloseable {
     volatile Consumer<Received> onMessage;
     volatile java.util.function.Predicate<Received> holdRange;
     final AtomicInteger pipelined = new AtomicInteger();
+    /** Connections whose handshake is refused (by connection number, from 1). */
+    final Set<Integer> refuseHandshake = ConcurrentHashMap.newKeySet();
+    /** If set, the handshakes of connections after the first wait for it. */
+    volatile java.util.concurrent.CountDownLatch holdHandshake;
+    /** If set, a ChainSync request it accepts is answered with bytes no decoder reads. */
+    volatile java.util.function.Predicate<Received> unreadableChainSync;
+    /** LeiosFetch replies, sent as they are: {@code [2, eb]} and {@code [4, txs]}; null: no reply. */
+    volatile byte[] leiosBlockReply;
+    volatile byte[] leiosTxsReply;
 
     FakeRangePeer() throws IOException {
         Thread acceptor = new Thread(this::acceptLoop, "fake-range-peer");
@@ -185,8 +194,29 @@ final class FakeRangePeer implements AutoCloseable {
 
     private boolean answer(Received message, Reader reader, OutputStream out) throws Exception {
         switch (message.protocol()) {
-            case 0 -> send(out, 0, new AcceptVersion(14, new N2NVersionData(MAGIC, false, 0, false)).serialize());
-            case 2 -> chainSync(message, reader, out);
+            case 0 -> {
+                var hold = holdHandshake;
+                if (hold != null && message.connection() > 1)
+                    hold.await();
+                if (refuseHandshake.contains(message.connection()))
+                    send(out, 0, new com.bloxbean.cardano.yaci.core.protocol.handshake.messages.Refuse(
+                            new com.bloxbean.cardano.yaci.core.protocol.handshake.messages.ReasonVersionMismatch(
+                                    List.of(14L))).serialize());
+                else
+                    send(out, 0, new AcceptVersion(15, new N2NVersionData(MAGIC, false, 0, false)).serialize());
+            }
+            case 2 -> {
+                var unreadable = unreadableChainSync;
+                if (unreadable != null && unreadable.test(message))
+                    send(out, 2, new byte[]{(byte) 0x81, 0x09}); //tag 9: no ChainSync message
+                else
+                    chainSync(message, reader, out);
+            }
+            case 19 -> {
+                byte[] reply = message.tag() == 1 ? leiosBlockReply : message.tag() == 3 ? leiosTxsReply : null;
+                if (reply != null)
+                    send(out, 19, reply);
+            }
             case 3 -> {
                 if (message.tag() != 0)
                     return true;

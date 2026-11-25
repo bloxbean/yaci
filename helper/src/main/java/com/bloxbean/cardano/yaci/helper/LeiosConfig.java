@@ -58,8 +58,10 @@ public class LeiosConfig {
      * In this release it changes {@link BlockRangeSync} only: {@code fetch(from, to)} reads the range's headers
      * over ChainSync and fetches its blocks in bounded BlockFetch windows along the verified path from {@code from} to
      * {@code to} (ADR 0018 D4), on the one main connection. A range that is not such a path, and the rest of a range
-     * after a verification fault, use the single request of today. Listener callbacks are unchanged; endorser
-     * blocks still come over the side connection. False: everything works as before.
+     * after a verification fault, use the single request of today. A block that fails to parse is such a fault: the
+     * rest of that range uses today's request, which reports it in place. Listener callbacks are unchanged; endorser
+     * blocks still come over the side connection, and {@link #endorserBlockReadAhead} is ignored. {@code fetch}
+     * throws while a range is in progress. False: everything works as before.
      */
     @Builder.Default
     private boolean oneConnection = Boolean.getBoolean(ONE_CONNECTION_PROPERTY);

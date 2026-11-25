@@ -1,0 +1,235 @@
+package com.bloxbean.cardano.yaci.helper;
+
+import com.bloxbean.cardano.yaci.helper.listener.BlockFetchAgentListenerAdapter;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static com.bloxbean.cardano.yaci.helper.EndorserBlockResolverTest.waitUntil;
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * The connection lifecycle of a windowed start ({@link StartConnection}, ADR 0018 D1, D3, D4c): retirement that never
+ * waits, the private replacement of D4c entry, its promotion, a refused replacement, and a stop in the gap.
+ */
+class WindowedRangeLifecycleTest {
+    private static final long RECONNECT_MILLIS = 200;
+
+    private FakeRangePeer peer;
+    private RangeRecorder listener;
+    private WindowedRangeClient client;
+    private BlockRangeSync sync;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        peer = new FakeRangePeer();
+        listener = new RangeRecorder();
+    }
+
+    @AfterEach
+    void tearDown() throws Exception {
+        if (client != null)
+            client.shutdown();
+        if (sync != null)
+            sync.stop();
+        peer.close();
+    }
+
+    /** A windowed client with short reconnect and promotion delays (no CompleteBlockAssembler in front). */
+    private void startClient(long promotionMillis) {
+        client = new WindowedRangeClient("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
+                RangeSettings.of(3, 4, 2L * 1024 * 1024), new BlockFetchAgentListenerAdapter(listener),
+                RECONNECT_MILLIS, promotionMillis);
+        client.start();
+    }
+
+    /** The window holding block 9 gets block 10 in its place: a verification fault, so D4c. */
+    private void wrongBlockAt9(List<RangeTestBlock> c, FakeRangePeer.Ending ending) {
+        AtomicBoolean done = new AtomicBoolean();
+        peer.rangeHook = (connection, number, path) -> {
+            int i = path.indexOf(c.get(8));
+            if (i >= 0 && done.compareAndSet(false, true)) {
+                List<RangeTestBlock> wrong = new ArrayList<>(path.subList(0, i));
+                wrong.add(c.get(9));
+                return new FakeRangePeer.Reply(wrong, ending);
+            }
+            return new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
+        };
+    }
+
+    private static List<String> batch(List<RangeTestBlock> blocks) {
+        List<String> calls = new ArrayList<>(List.of("batchStarted"));
+        blocks.forEach(b -> calls.add("block " + b.hash()));
+        calls.add("batchDone");
+        return calls;
+    }
+
+    @Test
+    void anExternalStopHoldingTheServiceMonitorWhileBatchDoneWaitsForItDoesNotDeadlock() throws Exception {
+        //yaci-store's shape: batchDone and an external stop both take the service's monitor (Codex 1)
+        List<RangeTestBlock> c = WindowedRangeTest.chain(10);
+        peer.select(c);
+        Object service = new Object();
+        CountDownLatch inBatchDone = new CountDownLatch(1);
+        CountDownLatch batchDoneReturned = new CountDownLatch(1);
+        listener.onCall = call -> {
+            if (call.equals("batchDone")) {
+                inBatchDone.countDown();
+                synchronized (service) { //shutdownRangeSync: blocks while the external stop holds the monitor
+                    sync.stop();
+                }
+                batchDoneReturned.countDown();
+            }
+        };
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
+                LeiosConfig.builder().oneConnection(true).securityParameter(3).windowBlocks(4).build());
+        CountDownLatch serviceHeld = new CountDownLatch(1);
+        CountDownLatch externalStopped = new CountDownLatch(1);
+        Thread external = new Thread(() -> {
+            synchronized (service) {
+                serviceHeld.countDown();
+                try {
+                    inBatchDone.await(20, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                sync.stop(); //the event loop is inside batchDone, holding the agent's and the client's monitors
+                externalStopped.countDown();
+            }
+        }, "external-stop");
+        sync.start(listener);
+        external.start();
+        serviceHeld.await();
+
+        sync.fetch(c.get(0).point(), c.get(9).point());
+
+        assertThat(externalStopped.await(10, TimeUnit.SECONDS)).as("the external stop returned").isTrue();
+        assertThat(batchDoneReturned.await(10, TimeUnit.SECONDS)).as("batchDone returned").isTrue();
+        assertThat(sync.isRunning()).isFalse();
+    }
+
+    @Test
+    void aPrivateReplacementThatTakesTooLongIsPromotedToOneDisconnectAndTheRangeStillCompletes() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(20);
+        peer.select(c);
+        wrongBlockAt9(c, FakeRangePeer.Ending.BATCH_DONE);
+        CountDownLatch release = new CountDownLatch(1);
+        peer.holdHandshake = release; //the fresh connection's handshake waits
+        startClient(500);
+        assertThat(listener.count("disconnect")).as("the first connection's start, as today").isEqualTo(1);
+
+        client.fetch(c.get(0).point(), c.get(19).point());
+        waitUntil(() -> listener.count("disconnect") == 2, 10_000); //promoted
+        assertThat(client.isRunning()).as("running through the replacement").isTrue();
+        release.countDown();
+        waitUntil(listener::ended, 20_000);
+        Thread.sleep(200);
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        assertThat(listener.count("disconnect")).isEqualTo(2);
+        assertThat(client.d4cRanges()).isEqualTo(1);
+    }
+
+    @Test
+    void aStopDuringTheReplacementGapLeavesNoConnection() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(20);
+        peer.select(c);
+        wrongBlockAt9(c, FakeRangePeer.Ending.BATCH_DONE);
+        CountDownLatch release = new CountDownLatch(1);
+        peer.holdHandshake = release;
+        startClient(StartConnection.PROMOTION_MILLIS);
+
+        client.fetch(c.get(0).point(), c.get(19).point());
+        waitUntil(() -> peer.connections.get() == 2, 10_000);
+        assertThat(client.isRunning()).as("a private replacement keeps the start running (C11)").isTrue();
+        List<String> before = List.copyOf(listener.calls);
+
+        client.shutdown();
+        assertThat(client.isRunning()).isFalse();
+        release.countDown();
+        Thread.sleep(1_000);
+
+        assertThat(peer.connections.get()).as("no connection after the stop").isEqualTo(2);
+        assertThat(peer.received.stream().filter(r -> r.connection() == 2 && r.protocol() != 0)).isEmpty();
+        assertThat(listener.calls.subList(before.size(), listener.calls.size()))
+                .allMatch(call -> call.equals("disconnect"));
+    }
+
+    @Test
+    void aRefusedReplacementHandshakeIsRetriedAndStaysPrivate() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(20);
+        peer.select(c);
+        wrongBlockAt9(c, FakeRangePeer.Ending.BATCH_DONE);
+        peer.refuseHandshake.add(2);
+        startClient(StartConnection.PROMOTION_MILLIS);
+
+        client.fetch(c.get(0).point(), c.get(19).point());
+        waitUntil(listener::ended, 20_000);
+        Thread.sleep(200);
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        assertThat(peer.connections.get()).isEqualTo(3);
+        assertThat(listener.count("disconnect")).as("only the first connection's start").isEqualTo(1);
+    }
+
+    @Test
+    void d4cEntryRacingAPeerCloseOpensOneFreshConnection() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(20);
+        peer.select(c);
+        wrongBlockAt9(c, FakeRangePeer.Ending.CLOSE); //the wrong block, then the peer closes too
+        startClient(StartConnection.PROMOTION_MILLIS);
+
+        client.fetch(c.get(0).point(), c.get(19).point());
+        waitUntil(listener::ended, 20_000);
+        Thread.sleep(500);
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        assertThat(peer.connections.get()).isEqualTo(2);
+        assertThat(listener.count("disconnect")).as("the close was D4c's: private").isEqualTo(1);
+    }
+
+    @Test
+    void aFetchWhileARangeIsInProgressFailsFastWithoutWaitingForTheCallback() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(10);
+        peer.select(c);
+        CountDownLatch inOnBlock = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        listener.onCall = call -> {
+            if (call.startsWith("block")) {
+                inOnBlock.countDown();
+                try {
+                    release.await(10, TimeUnit.SECONDS); //a listener blocked in a callback
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        startClient(StartConnection.PROMOTION_MILLIS);
+        client.fetch(c.get(0).point(), c.get(9).point());
+        assertThat(inOnBlock.await(10, TimeUnit.SECONDS)).isTrue();
+
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread caller = new Thread(() -> {
+            try {
+                client.fetch(c.get(0).point(), c.get(9).point());
+            } catch (Throwable e) {
+                failure.set(e);
+            }
+        });
+        caller.start();
+        caller.join(2_000);
+
+        assertThat(caller.isAlive()).as("fetch() did not wait for the callback").isFalse();
+        assertThat(failure.get()).isInstanceOf(IllegalStateException.class);
+        listener.onCall = null;
+        release.countDown();
+        waitUntil(listener::ended, 20_000);
+    }
+}

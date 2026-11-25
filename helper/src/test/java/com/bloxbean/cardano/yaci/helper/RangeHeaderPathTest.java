@@ -57,13 +57,17 @@ class RangeHeaderPathTest {
     }
 
     @Test
-    void aFromInTheMutableZoneHeadsItsFirstWindow() {
+    void aHeldFromCountsInTheMutableZoneButIsNeverWindowed() {
         List<RangeHeader> c = chain(10, 100);
         RangeHeaderPath path = new RangeHeaderPath(c.get(7), true, c.get(9), RangeSettings.of(5, 10, 1_000_000));
-        assertThat(path.takeWindow(1, false)).isEmpty(); //8 is above F = 5: it waits
+        assertThat(path.takeWindow(1, false)).isEmpty(); //8 is above F = 5, and its body is held by the range
         path.accept(c.get(8));
-        path.accept(c.get(9));
-        assertThat(numbers(path.takeWindow(1, false))).containsExactly(8L, 9L, 10L);
+        assertThat(path.accept(c.get(9))).isEqualTo(REACHED_TO);
+        assertThat(numbers(path.takeWindow(1, false))).containsExactly(9L, 10L);
+
+        //k = 1: capacity 3, the held from (9) takes one place; 9's successor (10) is to: it fits
+        RangeHeaderPath tight = new RangeHeaderPath(c.get(8), true, c.get(9), RangeSettings.of(1, 10, 1_000_000));
+        assertThat(tight.accept(c.get(9))).isEqualTo(REACHED_TO);
     }
 
     @Test
@@ -146,19 +150,20 @@ class RangeHeaderPathTest {
     }
 
     @Test
-    void aMutableZoneThatNeedsMoreThanKPlusTwoHeadersIsFull() {
-        //k = 2: capacity 4; a run of epoch-boundary-like headers that do not raise the block number
+    void aMutableZoneIsFullAsSoonAsItsLastPlaceIsTakenByAHeaderThatIsNotTo() {
+        //k = 2: capacity 4 (to included); a run of epoch-boundary headers at the height of to's parent
         RangeHeader start = new RangeHeader(new Point(1, "01".repeat(32)), 9, "00", 0, false);
         RangeHeader to = new RangeHeader(new Point(100, "ff".repeat(32)), 10, "x", 0, false);
         RangeHeaderPath path = new RangeHeaderPath(start, false, to, RangeSettings.of(2, 10, 1));
         String prev = start.hash();
-        RangeHeaderPath.Verdict verdict = null;
-        for (int i = 0; i < 5; i++) {
+        List<RangeHeaderPath.Verdict> verdicts = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
             String hash = String.format("%064x", 1000 + i);
-            verdict = path.accept(new RangeHeader(new Point(2 + i, hash), 9, prev, 0, true));
+            verdicts.add(path.accept(new RangeHeader(new Point(2 + i, hash), 9, prev, 0, true)));
             prev = hash;
         }
-        assertThat(verdict).isEqualTo(MUTABLE_ZONE_FULL);
+        //three fit; the fourth would take the place to needs, so the zone is full then, not one header later
+        assertThat(verdicts).containsExactly(EXTENDED, EXTENDED, EXTENDED, MUTABLE_ZONE_FULL);
     }
 
     @Test

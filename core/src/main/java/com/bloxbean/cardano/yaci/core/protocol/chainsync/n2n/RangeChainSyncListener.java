@@ -25,4 +25,8 @@ public interface RangeChainSyncListener extends AgentListener {
     /** {@code MsgAwaitReply}: the peer has no next header yet. The request stays outstanding. */
     default void awaitReply() {
     }
+
+    /** A reply that could not be decoded: the agent no longer knows what is outstanding. */
+    default void unreadableReply() {
+    }
 }

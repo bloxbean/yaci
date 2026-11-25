@@ -28,7 +28,7 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
     private final long startTime;
     private long counter;
     private long errorBlks;
-    private volatile int blockSize;
+    private volatile byte[] blockBytes;
 
     public BlockfetchAgent() {
         this(true);
@@ -98,7 +98,7 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
 
     private void onReceiveBlocks(MsgBlock message) {
         byte[] body = message.getBytes();
-        blockSize = body.length;
+        blockBytes = body;
 
         try {
             int eraValue = EraUtil.getEraValue(body);
@@ -205,10 +205,10 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
     }
 
     /**
-     * The size in bytes of the last block received, as sent ({@code MsgBlock}'s block bytes). Set before the block's
-     * listeners are called, so within a listener's callback for a block (or its parse error) it is that block's size.
+     * The bytes of the last block received, as sent ({@code MsgBlock}'s block bytes). Set before the block's listeners
+     * are called, so within a listener's callback for a block (or its parse error) they are that block's bytes.
      */
-    public int getBlockSize() {
-        return blockSize;
+    public byte[] getBlockBytes() {
+        return blockBytes;
     }
 }

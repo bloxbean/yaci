@@ -3,25 +3,25 @@ package com.bloxbean.cardano.yaci.helper;
 import com.bloxbean.cardano.yaci.core.exception.BlockParseRuntimeException;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.RollForward;
-import com.bloxbean.cardano.yaci.core.protocol.chainsync.n2n.RangeChainSyncAgent;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.List;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.Objects;
 
 /**
  * One {@code fetch(from, to)} on a range connection (ADR 0018 D4): windows along a verified path, today's single
- * request (D4c) otherwise. A state machine driven by its connection's replies; {@link WindowedBlockFetcher} serializes
- * every call into it.
+ * request (D4c) otherwise. A state machine driven by its connection's replies; {@link WindowedRangeClient} serializes
+ * every call into it, and {@link StartConnection} owns the connections it is given ({@link RangeLink}).
  * <ol>
  *   <li><b>Classify</b> ({@code CLASSIFY_TO}, {@code CLASSIFY_FROM}): {@code FindIntersect([to])}, then
  *       {@code FindIntersect([start])}. Windowed only if both are on the peer's selected chain and
  *       {@code start.slot < to.slot}, or they are the same point. Anything else goes to D4c.</li>
  *   <li><b>Anchor</b> ({@code ANCHOR_TO}, {@code ANCHOR_FROM}): internal {@code [to, to]} gives {@code to.blockNo},
  *       so the final zone {@code F = to.blockNo − k}; internal {@code [from, from]} gives {@code from}'s number.
- *       {@code NoBlocks}, a wrong block or a parse error sends the whole range to D4c.</li>
- *   <li><b>Publish {@code from}</b> at once if it is in the final zone; otherwise it heads the mutable zone and is
- *       fetched again in its window once the zone is verified.</li>
+ *       Each body is held until its fetch ended with exactly that block; {@code NoBlocks}, a wrong or extra block or a
+ *       parse error sends the whole range to D4c at once, with nothing published.</li>
+ *   <li><b>Publish {@code from}</b> at once if it is in the final zone; otherwise its body is held, heading the
+ *       mutable zone, and published when the zone's headers reach {@code to}.</li>
  *   <li><b>Stream</b> ({@code STREAM}): one {@code RequestNext}, answered by the roll back to the start, then
  *       pipelined headers into {@link RangeHeaderPath}, and BlockFetch windows from it, up to
  *       {@link RangeSettings#windowsInFlight()} requested at a time (pipelined: the peer answers them in order). Each
@@ -34,12 +34,12 @@ import java.util.concurrent.atomic.AtomicLong;
  *   <li>A connection loss ({@link #connectionLost()}): after the reconnect, classification runs again from that
  *       block, and the range continues windowed if it still classifies. Only {@code [to, to]} is fetched again.</li>
  *   <li>A verification fault (a wrong or missing block, an early {@code BatchDone}, {@code NoBlocks} for a window,
- *       a roll back other than the first reply, a parked or diverging header stream, a full mutable zone): the
- *       rest of the range goes to D4c.</li>
+ *       a block that fails to parse, a roll back other than the first reply, a parked, diverging or unreadable
+ *       header stream, a full mutable zone): the rest of the range goes to D4c.</li>
  * </ul>
  * <b>D4c</b> ({@code D4C_ENTRY}, {@code D4C}): the owner retires the connection and opens a fresh one (a private
- * replacement), then {@link #connected()} sends today's {@code RequestRange} from the last delivered block, or from
- * {@code from}, with the seam duplicate dropped. Its outcome is today's: blocks, then {@code batchDone}, or
+ * replacement), then {@link #connected(RangeLink)} sends today's {@code RequestRange} from the last delivered block,
+ * or from {@code from}, with the seam duplicate dropped. Its outcome is today's: blocks, then {@code batchDone}, or
  * {@code noBlockFound} with the request's own points. A later reconnect continues D4c.
  */
 @Slf4j
@@ -61,21 +61,20 @@ final class WindowedRange {
 
     /** What the range needs from its connection's owner. */
     interface Connection {
-        /** D4c entry: retire the connection and open a fresh one; {@link #connected()} follows on it. */
+        /** D4c entry: retire the connection privately; {@link #connected(RangeLink)} follows on the fresh one. */
         void replaceForD4c();
     }
-
-    private static final AtomicLong D4C_RANGES = new AtomicLong();
 
     private final Point from;
     private final Point to;
     private final RangeSettings settings;
-    private final RangeChainSyncAgent chainSync;
-    private final BlockFetchOwnership blockFetch;
     private final RangePublisher publisher;
     private final Connection connection;
 
-    private State state = State.AWAIT_CONNECTION;
+    /** Read without the lock by {@code fetch()}: whether a range is still in progress. */
+    private volatile State state = State.AWAIT_CONNECTION;
+    /** The connection the range is driving; its agents carry every request. */
+    private RangeLink link;
     /** Advanced on every freeze: operations and replies of an earlier generation are ignored. */
     private int generation;
     /** The block the path starts from: {@code from}, or the resume position R on a windowed resume. */
@@ -83,6 +82,8 @@ final class WindowedRange {
     private boolean resuming;
     private RangeHeader toHeader;
     private RangeHeaderPath path;
+    /** {@code from}'s body, held while the mutable zone it heads is verified. */
+    private RangeBlock heldFrom;
     /** Windows requested and not yet fully received. */
     private int windowsInFlight;
     private boolean awaitingFirstReply;
@@ -92,23 +93,14 @@ final class WindowedRange {
     private long byronBytes;
     private long blocksReceived;
     private long blockBytesReceived;
-    private final long headerBytesAtStart;
+    private long headerBytesReceived;
 
-    WindowedRange(Point from, Point to, RangeSettings settings, RangeChainSyncAgent chainSync,
-                  BlockFetchOwnership blockFetch, RangePublisher publisher, Connection connection) {
+    WindowedRange(Point from, Point to, RangeSettings settings, RangePublisher publisher, Connection connection) {
         this.from = from;
         this.to = to;
         this.settings = settings;
-        this.chainSync = chainSync;
-        this.blockFetch = blockFetch;
         this.publisher = publisher;
         this.connection = connection;
-        this.headerBytesAtStart = chainSync.getReceivedBytes();
-    }
-
-    /** The number of ranges, in this process, that went to D4c (a metric: a sync that falls back often shows). */
-    static long d4cRanges() {
-        return D4C_RANGES.get();
     }
 
     State state() {
@@ -117,16 +109,23 @@ final class WindowedRange {
 
     /** True once the range ended: delivered, answered {@code NoBlocks}, or stopped. */
     boolean isFinished() {
-        return state == State.DONE || state == State.STOPPED;
+        State now = state;
+        return now == State.DONE || now == State.STOPPED;
     }
 
     // ---- connection events ----
 
-    /** The connection is up (the first one, a reconnect, or D4c's fresh one). */
-    void connected() {
+    /** A connection is up (the first one, a reconnect, or D4c's fresh one). */
+    void connected(RangeLink link) {
         switch (state) {
-            case AWAIT_CONNECTION -> classify();
-            case D4C_ENTRY, D4C -> beginD4c();
+            case AWAIT_CONNECTION -> {
+                this.link = link;
+                classify();
+            }
+            case D4C_ENTRY -> {
+                this.link = link;
+                beginD4c();
+            }
             default -> {
             }
         }
@@ -148,18 +147,21 @@ final class WindowedRange {
         }
     }
 
-    /** Stops the range: nothing more is requested or published. Called holding the owner's monitor. */
+    /** The start was retired: nothing more is requested or published. Under the owner's lock. */
     void stop() {
-        publisher.stop();
         if (isFinished())
             return;
         freeze();
         state = State.STOPPED;
     }
 
-    /** Stops publishing at once, from any thread; {@link #stop()} follows at the range's next event. */
-    void stopPublishing() {
-        publisher.stop();
+    /** True if a reply of generation {@code gen} still counts; a retired start stops the range here. */
+    private boolean live(int gen) {
+        if (publisher.isRetired()) {
+            stop();
+            return false;
+        }
+        return gen == generation;
     }
 
     // ---- step 1: classify ----
@@ -174,7 +176,7 @@ final class WindowedRange {
         resuming = resume != null;
         start = resuming ? resume.point() : from;
         state = State.CLASSIFY_TO;
-        chainSync.findIntersect(to);
+        link.chainSync.findIntersect(to);
     }
 
     void intersectFound(Point point) {
@@ -184,7 +186,7 @@ final class WindowedRange {
                 return;
             }
             state = State.CLASSIFY_FROM;
-            chainSync.findIntersect(start);
+            link.chainSync.findIntersect(start);
         } else if (state == State.CLASSIFY_FROM) {
             if (!same(point, start)) {
                 d4c("from is not on the peer's selected chain");
@@ -204,20 +206,21 @@ final class WindowedRange {
             d4c("from is not on the peer's selected chain");
     }
 
+    /** A ChainSync reply that could not be decoded: what is outstanding is unknown. */
+    void unreadableReply() {
+        if (state == State.CLASSIFY_TO || state == State.CLASSIFY_FROM || state == State.STREAM)
+            d4c("an unreadable ChainSync reply");
+    }
+
     // ---- step 2: anchor ----
 
     private void anchorTo() {
-        blockFetch.begin(BlockFetchOwnership.Purpose.ANCHOR, to, to, new Anchor(generation, to) {
+        link.blockFetch.begin(BlockFetchOwnership.Purpose.ANCHOR, to, to, new Anchor(generation, to) {
             @Override
             void anchored(RangeBlock block) {
                 toHeader = block.header();
-                if (same(from, to))
-                    publisher.publish(block); //fetch(P, P): the path is the block itself
-            }
-
-            @Override
-            void complete() {
                 if (same(from, to)) {
+                    publisher.publish(block); //fetch(P, P): the path is the block itself
                     finish();
                 } else if (resuming) {
                     stream(publisher.lastDelivered(), false); //R is not fetched or resolved again
@@ -230,35 +233,31 @@ final class WindowedRange {
     }
 
     private void anchorFrom() {
-        blockFetch.begin(BlockFetchOwnership.Purpose.ANCHOR, from, from, new Anchor(generation, from) {
-            private RangeHeader fromHeader;
-            private boolean published;
-
+        link.blockFetch.begin(BlockFetchOwnership.Purpose.ANCHOR, from, from, new Anchor(generation, from) {
             @Override
             void anchored(RangeBlock block) {
-                fromHeader = block.header();
-                if (fromHeader.blockNo() <= toHeader.blockNo() - settings.securityParameter()) {
-                    published = true; //even if the listener throws: its onParsingError follows, as today
-                    publisher.publish(block); //step 3: in the final zone, published at once
-                }
-            }
-
-            @Override
-            void complete() {
-                if (fromHeader.blockNo() > toHeader.blockNo())
+                RangeHeader fromHeader = block.header();
+                if (fromHeader.blockNo() > toHeader.blockNo()) {
                     d4c("from is above to");
-                else
-                    stream(fromHeader, !published); //in the mutable zone, from heads the zone's first window
+                } else if (fromHeader.blockNo() <= toHeader.blockNo() - settings.securityParameter()) {
+                    publisher.publish(block); //step 3: in the final zone, published at once
+                    stream(fromHeader, false);
+                } else {
+                    heldFrom = block; //the mutable zone: published once its headers reach `to`
+                    stream(fromHeader, true);
+                }
             }
         });
     }
 
-    /** One internal single-block fetch: the block must be exactly {@code expected}. */
+    /**
+     * One internal single-block fetch: its body is held until the fetch ended with exactly {@code expected}, then
+     * {@link #anchored} gets it. Any fault sends the whole range to D4c at once (I-Suppress: nothing published).
+     */
     private abstract class Anchor implements BlockFetchOwnership.Operation {
         private final int gen;
         private final Point expected;
-        private boolean received;
-        private boolean wrong;
+        private RangeBlock candidate;
 
         Anchor(int gen, Point expected) {
             this.gen = gen;
@@ -267,55 +266,48 @@ final class WindowedRange {
 
         abstract void anchored(RangeBlock block);
 
-        abstract void complete();
-
         @Override
         public void block(RangeBlock block) {
-            if (gen != generation)
+            if (!live(gen))
                 return;
-            if (received || !block.header().is(expected)) {
-                wrong = true;
+            if (candidate != null || !block.header().is(expected)) {
+                d4c("the internal fetch of " + expected + " got another block");
                 return;
             }
-            received = true;
+            candidate = block;
             received(block);
-            anchored(block);
         }
 
         @Override
         public void parsingError(BlockParseRuntimeException e) {
-            if (gen != generation)
-                return;
-            if (publisher.takeListenerFailure())
-                publisher.parsingError(e); //the listener threw on `from`: as today
-            else
-                wrong = true; //the whole range goes to D4c, where today's onParsingError happens
+            if (live(gen))
+                d4c("the internal fetch of " + expected + " failed to parse"); //D4c reports it in place
         }
 
         @Override
         public void done() {
-            if (gen != generation)
+            if (!live(gen))
                 return;
-            if (wrong || !received)
-                d4c("the internal fetch of " + expected + " failed");
+            if (candidate == null)
+                d4c("the internal fetch of " + expected + " ended without it");
             else
-                complete();
+                anchored(candidate);
         }
 
         @Override
         public void noBlocks() {
-            if (gen == generation)
+            if (live(gen))
                 d4c("the peer has no block " + expected);
         }
     }
 
     // ---- stream: headers and windows ----
 
-    private void stream(RangeHeader startHeader, boolean includeStart) {
-        path = new RangeHeaderPath(startHeader, includeStart, toHeader, settings);
+    private void stream(RangeHeader startHeader, boolean held) {
+        path = new RangeHeaderPath(startHeader, held, toHeader, settings);
         state = State.STREAM;
         awaitingFirstReply = true;
-        chainSync.requestNext(1); //answered by the roll back to the start; then pipelined
+        link.chainSync.requestNext(1); //answered by the roll back to the start; then pipelined
     }
 
     void rollBackward(Point point) {
@@ -345,24 +337,37 @@ final class WindowedRange {
             d4c("an unreadable header: " + e);
             return;
         }
-        RangeHeaderPath.Verdict verdict = path.accept(header);
-        switch (verdict) {
+        if (forward.getOriginalHeaderBytes() != null)
+            headerBytesReceived += forward.getOriginalHeaderBytes().length;
+        switch (path.accept(header)) {
             case OFF_PATH -> d4c("the header stream left to's chain at " + header.point());
             case MUTABLE_ZONE_FULL -> d4c("the mutable zone needs more than " + settings.mutableZoneCapacity()
                     + " headers");
-            default -> {
+            case REACHED_TO -> {
+                publishHeldFrom(); //the mutable zone is verified: from first, then its windows
+                if (state == State.STREAM)
+                    pumpWindows();
+            }
+            case EXTENDED -> {
                 requestHeaders();
                 pumpWindows();
             }
         }
     }
 
+    private void publishHeldFrom() {
+        RangeBlock held = heldFrom;
+        heldFrom = null;
+        if (held != null)
+            publisher.publish(held);
+    }
+
     private void requestHeaders() {
         if (awaitingFirstReply)
             return;
-        int more = path.headersWanted() - chainSync.getOutstanding();
+        int more = path.headersWanted() - link.chainSync.getOutstanding();
         if (more > 0)
-            chainSync.requestNext(more);
+            link.chainSync.requestNext(more);
     }
 
     /**
@@ -378,8 +383,8 @@ final class WindowedRange {
             RangeWindow window = new RangeWindow(headers);
             windowsInFlight++;
             windows++;
-            blockFetch.begin(BlockFetchOwnership.Purpose.WINDOW, window.first().point(), window.last().point(),
-                    new WindowOperation(generation, window));
+            link.blockFetch.begin(BlockFetchOwnership.Purpose.WINDOW, window.first().point(),
+                    window.last().point(), new WindowOperation(generation, window));
         }
     }
 
@@ -411,7 +416,7 @@ final class WindowedRange {
 
         @Override
         public void block(RangeBlock block) {
-            if (gen != generation)
+            if (!live(gen))
                 return;
             if (!window.accept(block.header())) {
                 d4c("window block " + block.header().point() + " is not the expected one");
@@ -423,17 +428,13 @@ final class WindowedRange {
 
         @Override
         public void parsingError(BlockParseRuntimeException e) {
-            if (gen != generation)
-                return;
-            if (publisher.takeListenerFailure())
-                publisher.parsingError(e); //the listener threw: as today, and the window goes on
-            else
+            if (live(gen))
                 d4c("a window block failed to parse"); //D4c reports it in place, as today
         }
 
         @Override
         public void done() {
-            if (gen != generation)
+            if (!live(gen))
                 return;
             if (!window.isComplete()) {
                 d4c("a window ended early");
@@ -450,7 +451,7 @@ final class WindowedRange {
 
         @Override
         public void noBlocks() {
-            if (gen == generation)
+            if (live(gen))
                 d4c("NoBlocks for a window");
         }
     }
@@ -460,7 +461,6 @@ final class WindowedRange {
     private void d4c(String reason) {
         if (state == State.D4C_ENTRY || state == State.D4C || isFinished())
             return;
-        D4C_RANGES.incrementAndGet();
         log.warn("Range {} .. {}: today's path (D4c) from {}: {}", from, to,
                 publisher.lastDelivered() != null ? publisher.lastDelivered().point() : from, reason);
         freeze();
@@ -479,36 +479,34 @@ final class WindowedRange {
         Point d4cFrom = resume != null ? resume.point() : from;
         publisher.armSeam();
         int gen = generation;
-        blockFetch.begin(BlockFetchOwnership.Purpose.D4C, d4cFrom, to, new BlockFetchOwnership.Operation() {
+        link.blockFetch.begin(BlockFetchOwnership.Purpose.D4C, d4cFrom, to, new BlockFetchOwnership.Operation() {
             @Override
             public void batchStarted() {
-                if (gen == generation)
+                if (live(gen))
                     publisher.exposeBatchStarted();
             }
 
             @Override
             public void block(RangeBlock block) {
-                if (gen == generation)
+                if (live(gen))
                     publisher.publish(block);
             }
 
             @Override
             public void parsingError(BlockParseRuntimeException e) {
-                if (gen != generation)
-                    return;
-                publisher.takeListenerFailure();
-                publisher.parsingError(e);
+                if (live(gen))
+                    publisher.parsingError(e); //today's path: reported in place, and the request goes on
             }
 
             @Override
             public void done() {
-                if (gen == generation)
+                if (live(gen))
                     finish();
             }
 
             @Override
             public void noBlocks() {
-                if (gen != generation)
+                if (!live(gen))
                     return;
                 state = State.DONE;
                 publisher.noBlockFound(d4cFrom, to);
@@ -522,20 +520,22 @@ final class WindowedRange {
         state = State.DONE;
         if (log.isDebugEnabled())
             log.debug("Range {} .. {} done: {} windows, {} blocks of {} bytes, {} header bytes", from, to, windows,
-                    blocksReceived, blockBytesReceived, chainSync.getReceivedBytes() - headerBytesAtStart);
+                    blocksReceived, blockBytesReceived, headerBytesReceived);
         publisher.batchDone(); //last: the listener may fetch the next range from inside it
     }
 
     /** Abandons everything in flight: later replies of this generation are ignored. */
     private void freeze() {
         generation++;
-        blockFetch.abandon();
+        if (link != null)
+            link.blockFetch.abandon();
         windowsInFlight = 0;
         path = null;
+        heldFrom = null;
         awaitingFirstReply = false;
     }
 
     private static boolean same(Point a, Point b) {
-        return a.getSlot() == b.getSlot() && java.util.Objects.equals(a.getHash(), b.getHash());
+        return a.getSlot() == b.getSlot() && Objects.equals(a.getHash(), b.getHash());
     }
 }

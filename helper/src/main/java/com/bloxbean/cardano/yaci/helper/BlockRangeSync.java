@@ -19,11 +19,12 @@ import java.util.function.Supplier;
  * Experimental: with {@link LeiosConfig#isOneConnection()} on, a range is fetched in bounded BlockFetch windows along
  * its verified header path, on one connection (ADR 0018 D4). The listener receives the same callbacks.
  */
+@lombok.extern.slf4j.Slf4j
 public class BlockRangeSync {
     private String host;
     private int port;
     private long protocolMagic;
-    private final SyncControl<BlockFetcher> control;
+    private final SyncControl<RangeClient> control;
     /** The windowed range's limits with {@link LeiosConfig#isOneConnection()} on (ADR 0018 D4); null when off. */
     private final RangeSettings rangeSettings;
 
@@ -61,14 +62,27 @@ public class BlockRangeSync {
         this.control = new SyncControl<>(leiosConfig, cache,
                 owner -> {
                     Supplier<PeerAddress> peer = () -> {
-                        BlockFetcher fetcher = owner.get();
+                        RangeClient fetcher = owner.get();
                         return fetcher != null ? fetcher.mainPeer() : new PeerAddress(host, port);
                     };
                     return new EndorserBlockResolver(peer, () -> mainMagic(owner.get()), cache,
                             new ParentBlockLookup(peer, N2NVersionTableConstant.v4AndAbove(protocolMagic)));
                 },
-                budgetMillis, pauseMillis, SyncControl::runOnNewThread,
-                leiosConfig != null ? leiosConfig.getEndorserBlockReadAhead() : 0);
+                budgetMillis, pauseMillis, SyncControl::runOnNewThread, readAhead(leiosConfig));
+    }
+
+    /**
+     * ADR 0017 D4 read-ahead, on today's path only: with {@link LeiosConfig#isOneConnection()} the windowed range needs
+     * each block delivered before the next (its resume position), so delivery stays synchronous (ADR 0018 phase 2).
+     */
+    private static int readAhead(LeiosConfig config) {
+        if (config == null)
+            return 0;
+        if (config.isOneConnection() && config.getEndorserBlockReadAhead() > 0) {
+            log.warn("LeiosConfig.endorserBlockReadAhead is ignored with oneConnection on");
+            return 0;
+        }
+        return config.getEndorserBlockReadAhead();
     }
 
     /**
@@ -77,13 +91,13 @@ public class BlockRangeSync {
      */
     public void start(BlockChainDataListener blockChainDataListener) {
         control.startNew(blockChainDataListener, listener -> {
-            BlockFetcher fetcher = rangeSettings != null
-                    ? new WindowedBlockFetcher(host, port, protocolMagic, rangeSettings)
-                    : new BlockFetcher(host, port, protocolMagic);
-
             BlockFetchAgentListenerAdapter blockfetchAgentListener = new BlockFetchAgentListenerAdapter(listener);
+            if (rangeSettings != null)
+                return new WindowedRangeClient(host, port, protocolMagic, rangeSettings, blockfetchAgentListener);
+
+            BlockFetcher fetcher = new BlockFetcher(host, port, protocolMagic);
             fetcher.addBlockFetchListener(blockfetchAgentListener);
-            return fetcher;
+            return RangeClient.of(fetcher);
         });
     }
 
@@ -102,11 +116,16 @@ public class BlockRangeSync {
      * {@code LeiosConfig.inlineEndorserBlockTxs} (the default), it throws {@link IllegalStateException}, before
      * anything is sent, after a halt (call {@link #restart(BlockChainDataListener)} then fetch) and while a
      * certifying block of this start waits for its endorser block. Neither happens before Dijkstra.
+     * <p>
+     * With {@link LeiosConfig#isOneConnection()} on, it also throws {@link IllegalStateException} while the previous
+     * range is still in progress (until its {@code batchDone} or {@code noBlockFound}; calling it from inside those
+     * works), and after {@link #stop()}. The range starts on the connection's event loop, so the call never waits
+     * for a callback in progress.
      * @param from  from point
      * @param to  to point
      */
     public void fetch(Point from, Point to) {
-        SyncControl.Start<BlockFetcher> start = control.current();
+        SyncControl.Start<RangeClient> start = control.current();
         if (start == null)
             throw new IllegalStateException("Please call start before fetch");
 
@@ -153,7 +172,7 @@ public class BlockRangeSync {
         return control.isRunning();
     }
 
-    private long mainMagic(BlockFetcher fetcher) {
+    private long mainMagic(RangeClient fetcher) {
         AcceptVersion accepted = fetcher != null ? fetcher.getAcceptedVersion() : null;
         return accepted != null && accepted.getVersionData() != null
                 ? accepted.getVersionData().getNetworkMagic() : protocolMagic;

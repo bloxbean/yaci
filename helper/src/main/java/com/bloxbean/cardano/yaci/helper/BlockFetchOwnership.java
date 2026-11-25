@@ -127,17 +127,17 @@ final class BlockFetchOwnership implements BlockfetchAgentListener {
 
     @Override
     public void blockFound(Block block) {
-        block(RangeBlock.of(block, agent.getBlockSize()));
+        block(RangeBlock.of(block, agent.getBlockBytes()));
     }
 
     @Override
     public void byronBlockFound(ByronMainBlock byronBlock) {
-        block(RangeBlock.of(byronBlock, agent.getBlockSize()));
+        block(RangeBlock.of(byronBlock, agent.getBlockBytes()));
     }
 
     @Override
     public void byronEbBlockFound(ByronEbBlock byronEbBlock) {
-        block(RangeBlock.of(byronEbBlock, agent.getBlockSize()));
+        block(RangeBlock.of(byronEbBlock, agent.getBlockBytes()));
     }
 
     private void block(RangeBlock block) {

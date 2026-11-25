@@ -2,30 +2,43 @@ package com.bloxbean.cardano.yaci.helper;
 
 import com.bloxbean.cardano.yaci.core.exception.BlockParseRuntimeException;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
+import lombok.extern.slf4j.Slf4j;
+
+import java.util.function.BooleanSupplier;
 
 /**
  * What one {@code fetch(from, to)} has published (ADR 0018 D4 callbacks, D2 exactly once), in front of
  * {@link RangeDelivery}:
  * <ul>
  *   <li>{@code batchStarted} once per range, immediately before its first published block, or at D4c's wire
- *       {@code StartBatch} if nothing was published before (V1: never repeated).</li>
+ *       {@code StartBatch} if nothing was published before (V1: never repeated). A marker's exception is logged, as
+ *       today's channel pipeline logs it; it never becomes a block's {@code onParsingError} (D1).</li>
+ *   <li>A listener exception on a block becomes that block's {@code onParsingError}, in its place, with the block's
+ *       bytes, as {@code BlockfetchAgent} reports it today. It is delivered even if the start was retired from
+ *       inside the failing callback (I-Stop keeps that one callback), and exactly once.</li>
  *   <li>The resume position: the last block whose delivery returned. A block whose listener threw does not move
  *       it, as {@code BlockfetchAgent}'s cursor today.</li>
  *   <li>The seam: a request that starts at a block already delivered repeats it; that one block is dropped by its
  *       exact hash before it reaches {@code CompleteBlockAssembler}.</li>
- *   <li>Nothing is published once the range is stopped.</li>
+ *   <li>Nothing else is published once the start is retired.</li>
  * </ul>
  */
+@Slf4j
 final class RangePublisher {
     private final RangeDelivery delivery;
+    private final BooleanSupplier retired;
     private boolean batchStarted;
     private RangeHeader lastDelivered;
     private String seamHash;
-    private boolean listenerFailed;
-    private volatile boolean stopped;
 
-    RangePublisher(RangeDelivery delivery) {
+    /** @param retired true once the start is retired (read on every call, from the start's lifecycle) */
+    RangePublisher(RangeDelivery delivery, BooleanSupplier retired) {
         this.delivery = delivery;
+        this.retired = retired;
+    }
+
+    boolean isRetired() {
+        return retired.getAsBoolean();
     }
 
     /** The resume position: the last block delivered, or null if none. */
@@ -39,54 +52,54 @@ final class RangePublisher {
     }
 
     void exposeBatchStarted() {
-        if (batchStarted || stopped)
+        if (batchStarted || retired.getAsBoolean())
             return;
         batchStarted = true;
-        delivery.batchStarted();
+        try {
+            delivery.batchStarted();
+        } catch (RuntimeException e) {
+            log.warn("The listener's batchStarted failed", e);
+        }
     }
 
-    /**
-     * Publishes one block of the range. A listener exception propagates, so {@code BlockfetchAgent} turns it into
-     * {@code onParsingError} with the block's bytes, as today; {@link #takeListenerFailure()} then tells the
-     * range that this parse error is the listener's.
-     */
+    /** Publishes one block of the range; a listener exception becomes its {@code onParsingError}, never thrown. */
     void publish(RangeBlock block) {
-        if (stopped)
+        if (retired.getAsBoolean())
             return;
         String seam = seamHash;
         seamHash = null;
         if (seam != null && seam.equals(block.header().hash()))
             return; //the repeated first block of a continuation request
-        listenerFailed = true;
         exposeBatchStarted();
-        delivery.block(block);
-        listenerFailed = false;
+        if (retired.getAsBoolean())
+            return; //stopped from inside batchStarted
+        try {
+            delivery.block(block);
+        } catch (RuntimeException e) {
+            log.error("Error in delivering block {}", block.header().point(), e);
+            try {
+                delivery.parsingError(block.parsingError(e)); //even if retired by that callback
+            } catch (RuntimeException again) {
+                log.warn("The listener's onParsingError failed", again);
+            }
+            return;
+        }
         lastDelivered = block.header();
     }
 
-    /** @return true, once, if the last {@link #publish} threw from the listener */
-    boolean takeListenerFailure() {
-        boolean failed = listenerFailed;
-        listenerFailed = false;
-        return failed;
-    }
-
+    /** A block that failed to parse, on today's path (D4c): reported in its place, as today. */
     void parsingError(BlockParseRuntimeException e) {
-        if (!stopped)
+        if (!retired.getAsBoolean())
             delivery.parsingError(e);
     }
 
     void batchDone() {
-        if (!stopped)
+        if (!retired.getAsBoolean())
             delivery.batchDone();
     }
 
     void noBlockFound(Point from, Point to) {
-        if (!stopped)
+        if (!retired.getAsBoolean())
             delivery.noBlockFound(from, to);
-    }
-
-    void stop() {
-        stopped = true;
     }
 }

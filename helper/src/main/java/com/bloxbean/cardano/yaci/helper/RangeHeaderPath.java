@@ -14,7 +14,7 @@ import java.util.Objects;
  *       epoch-boundary block that shares it. Anything else means the peer has left {@code to}'s chain.</li>
  *   <li><b>Final zone</b>, block number at or below {@code F = to.blockNo − k}: windowed at once.</li>
  *   <li><b>Mutable zone</b>, above {@code F}: held until the path reaches {@code to}'s hash. At most k + 2 such
- *       headers; a zone that needs more goes to D4c.</li>
+ *       headers, {@code to} included; a zone that needs more goes to D4c as soon as that shows.</li>
  *   <li>{@link #headersWanted()} keeps requests from passing {@code to}: never more than the blocks left before it,
  *       and one more at equal block number, for a Byron epoch-boundary block. Headers in flight and buffered
  *       together stay within the header buffer.</li>
@@ -41,22 +41,19 @@ final class RangeHeaderPath {
     private boolean reachedTo;
 
     /**
-     * @param start        the block the path starts from: already delivered, or {@code from} when
-     *                     {@code includeStart}
-     * @param includeStart true if {@code start} is not yet delivered (a {@code from} in the mutable zone): it then
-     *                     heads the path and is fetched again in its window
-     * @param to           {@code to}'s header, from the {@code [to, to]} anchor
+     * @param start     the block the path starts from: already delivered, or {@code from} when {@code heldStart}
+     * @param heldStart true if {@code start} is not yet delivered: a {@code from} in the mutable zone, whose body the
+     *                  range holds until the path reaches {@code to}. It counts in the mutable zone and is never
+     *                  windowed.
+     * @param to        {@code to}'s header, from the {@code [to, to]} anchor
      */
-    RangeHeaderPath(RangeHeader start, boolean includeStart, RangeHeader to, RangeSettings settings) {
+    RangeHeaderPath(RangeHeader start, boolean heldStart, RangeHeader to, RangeSettings settings) {
         this.to = to;
         this.settings = settings;
         this.finalZoneTop = to.blockNo() - settings.securityParameter();
         this.last = start;
-        if (includeStart) {
-            buffered.add(start);
-            if (isMutable(start))
-                mutableZoneHeaders++;
-        }
+        if (heldStart && isMutable(start))
+            mutableZoneHeaders++;
         this.reachedTo = start.is(to.point());
     }
 
@@ -73,14 +70,19 @@ final class RangeHeaderPath {
         return buffered.size();
     }
 
+    /**
+     * Adds the next header of the stream. The mutable zone is full when its last place is taken by a header that is
+     * not {@code to}: at that point no further header could be held, so the range goes to D4c instead of waiting.
+     */
     Verdict accept(RangeHeader header) {
         if (reachedTo || !Objects.equals(header.prevHash(), last.hash()) || passesTo(header))
             return Verdict.OFF_PATH;
-        if (isMutable(header) && ++mutableZoneHeaders > settings.mutableZoneCapacity())
+        boolean isTo = header.is(to.point());
+        if (isMutable(header) && ++mutableZoneHeaders >= settings.mutableZoneCapacity() && !isTo)
             return Verdict.MUTABLE_ZONE_FULL;
         buffered.add(header);
         last = header;
-        if (header.is(to.point())) {
+        if (isTo) {
             reachedTo = true;
             return Verdict.REACHED_TO;
         }

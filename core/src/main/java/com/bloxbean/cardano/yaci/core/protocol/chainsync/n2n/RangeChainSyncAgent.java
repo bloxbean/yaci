@@ -123,8 +123,11 @@ public class RangeChainSyncAgent extends Agent<RangeChainSyncListener> {
         } else if (message instanceof Rollbackward backward) {
             settleRequest();
             getAgentListeners().forEach(l -> l.rollBackward(backward.getPoint(), backward.getTip()));
-        } else if (message != null) {
+        } else if (message == null) { //the shared decoder logged it and returned nothing
+            getAgentListeners().forEach(RangeChainSyncListener::unreadableReply);
+        } else {
             log.warn("Unexpected ChainSync message on a range connection: {}", message.getClass().getSimpleName());
+            getAgentListeners().forEach(RangeChainSyncListener::unreadableReply);
         }
     }
 

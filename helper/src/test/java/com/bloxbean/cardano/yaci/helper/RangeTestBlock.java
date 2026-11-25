@@ -62,6 +62,30 @@ record RangeTestBlock(Point point, long blockNo, String prevHash, byte[] blockBy
         return new RangeTestBlock(new Point(slot, hash), blockNo, prevHash, blockBytes, wrappedHeader, false);
     }
 
+    /**
+     * A real post-Byron block, as BlockFetch serves it ({@code [era, [header, ...]]}): its roll forward carries the
+     * header's original bytes, so both hash alike.
+     */
+    static RangeTestBlock fromBlockBytes(byte[] blockBytes) {
+        var header = BlockSerializer.INSTANCE.deserialize(blockBytes).getHeader().getHeaderBody();
+        int era = blockBytes[1] & 0xFF; //0x82, the era (a one-byte integer), the block's array head, the header
+        int headerStart = 3;
+        java.io.ByteArrayInputStream in = new java.io.ByteArrayInputStream(blockBytes, headerStart,
+                blockBytes.length - headerStart);
+        try {
+            new co.nstant.in.cbor.CborDecoder(in).decodeNext();
+        } catch (co.nstant.in.cbor.CborException e) {
+            throw new IllegalStateException(e);
+        }
+        int headerEnd = blockBytes.length - in.available();
+        ByteString wrapped = new ByteString(Arrays.copyOfRange(blockBytes, headerStart, headerEnd));
+        wrapped.setTag(24);
+        byte[] wrappedHeader = CborSerializationUtil.serialize(new Array().add(new UnsignedInteger(era - 1))
+                .add(wrapped));
+        return new RangeTestBlock(new Point(header.getSlot(), header.getBlockHash()), header.getBlockNumber(),
+                header.getPrevHash(), blockBytes, wrappedHeader, false);
+    }
+
     /** A Byron main block at {@code epoch}/{@code slotInEpoch} with the given difficulty. */
     static RangeTestBlock byronMain(long epoch, long slotInEpoch, long difficulty, String prevHash) {
         Array envelope = (Array) CborSerializationUtil.deserializeOne(byronTemplate());
