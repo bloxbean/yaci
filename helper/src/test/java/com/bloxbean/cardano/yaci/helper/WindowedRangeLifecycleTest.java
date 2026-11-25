@@ -51,8 +51,11 @@ class WindowedRangeLifecycleTest {
 
     private void newClient(long promotionMillis, long handshakeTimeoutMillis) {
         client = new WindowedRangeClient("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
-                RangeSettings.of(3, 4, 2L * 1024 * 1024), new BlockFetchAgentListenerAdapter(listener), () -> false,
-                new StartConnection.Timings(RECONNECT_MILLIS, promotionMillis, handshakeTimeoutMillis));
+                RangeSettings.of(3, 4, 2L * 1024 * 1024),
+                com.bloxbean.cardano.yaci.core.network.NodeClientConfig.builder()
+                        .initialRetryDelayMs((int) RECONNECT_MILLIS).build(),
+                new BlockFetchAgentListenerAdapter(listener), () -> false,
+                new StartConnection.Timings(promotionMillis, handshakeTimeoutMillis));
     }
 
     /** The window holding block 9 gets block 10 in its place: a verification fault, so D4c. */
@@ -311,5 +314,152 @@ class WindowedRangeLifecycleTest {
         assertThat(listener.calls.subList(promoted, listener.calls.size()))
                 .as("the replacement's blocks come after the promoted disconnect")
                 .contains("block " + c.get(8).hash());
+    }
+
+    // ---- review round 3 ----
+
+    private WindowedRangeClient client(com.bloxbean.cardano.yaci.core.network.NodeClientConfig config,
+                                       long handshakeTimeoutMillis) {
+        return new WindowedRangeClient("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
+                RangeSettings.of(3, 4, 2L * 1024 * 1024), config, new BlockFetchAgentListenerAdapter(listener),
+                () -> false, new StartConnection.Timings(15_000, handshakeTimeoutMillis));
+    }
+
+    @Test
+    void theStartUpNotificationRunsOnTheStartingThreadSoAMonitorItHoldsCannotDeadlock() throws Exception {
+        //yaci-store holds its service monitor across restart(this); its onDisconnect takes the same monitor
+        peer.select(WindowedRangeTest.chain(3));
+        Object service = new Object();
+        List<Thread> threads = new java.util.concurrent.CopyOnWriteArrayList<>();
+        listener.onCall = call -> {
+            if (call.equals("disconnect")) {
+                synchronized (service) {
+                    threads.add(Thread.currentThread());
+                }
+            }
+        };
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
+                LeiosConfig.builder().oneConnection(true).build());
+        Thread starter = new Thread(() -> {
+            synchronized (service) {
+                sync.start(listener);
+            }
+        }, "starter");
+        starter.start();
+        starter.join(10_000);
+
+        assertThat(starter.isAlive()).as("start() returned").isFalse();
+        assertThat(sync.isRunning()).isTrue();
+        assertThat(threads).containsExactly(starter);
+    }
+
+    @Test
+    void theHandshakeTimeoutStartsAfterTheStartUpNotificationAndAStopThereSendsNoProposal() throws Exception {
+        peer.select(WindowedRangeTest.chain(3));
+        listener.onCall = call -> {
+            if (call.equals("disconnect")) {
+                try {
+                    Thread.sleep(600); //longer than the handshake timeout
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        client = client(com.bloxbean.cardano.yaci.core.network.NodeClientConfig.defaultConfig(), 300);
+        client.start();
+        assertThat(client.isRunning()).isTrue();
+        assertThat(peer.connections.get()).as("no timeout was charged for the callback").isEqualTo(1);
+        client.shutdown();
+
+        FakeRangePeer quiet = new FakeRangePeer();
+        try {
+            quiet.select(WindowedRangeTest.chain(3));
+            RangeRecorder stopping = new RangeRecorder();
+            WindowedRangeClient[] holder = new WindowedRangeClient[1];
+            stopping.onCall = call -> {
+                if (call.equals("disconnect"))
+                    holder[0].shutdown(); //stopped from inside the start-up notification
+            };
+            holder[0] = new WindowedRangeClient("127.0.0.1", quiet.port(), FakeRangePeer.MAGIC,
+                    RangeSettings.of(3, 4, 2L * 1024 * 1024),
+                    com.bloxbean.cardano.yaci.core.network.NodeClientConfig.defaultConfig(),
+                    new BlockFetchAgentListenerAdapter(stopping), () -> false, StartConnection.Timings.DEFAULT);
+            holder[0].start();
+            waitUntil(() -> holder[0].lifecycle().isTerminated(), 10_000);
+            assertThat(quiet.received(0, 0)).as("no version proposal after the stop").isEmpty();
+        } finally {
+            quiet.close();
+        }
+    }
+
+    @Test
+    void anInterruptedStartRetiresTheStartAndKeepsTheInterrupt() throws Exception {
+        peer.select(WindowedRangeTest.chain(3));
+        peer.silentHandshake.add(1);
+        client = client(com.bloxbean.cardano.yaci.core.network.NodeClientConfig.defaultConfig(), 30_000);
+        AtomicBoolean interruptKept = new AtomicBoolean();
+        Thread starter = new Thread(() -> {
+            client.start();
+            interruptKept.set(Thread.currentThread().isInterrupted());
+        });
+        starter.start();
+        waitUntil(() -> peer.received(0, 0).size() == 1, 10_000);
+        starter.interrupt();
+        starter.join(5_000);
+
+        assertThat(starter.isAlive()).isFalse();
+        assertThat(interruptKept.get()).isTrue();
+        assertThat(client.isRunning()).isFalse();
+        waitUntil(() -> client.lifecycle().isTerminated(), 10_000);
+    }
+
+    @Test
+    void whenThePolicyGivesUpTheStartEndsAndTheFailureIsThrown() {
+        var config = com.bloxbean.cardano.yaci.core.network.NodeClientConfig.builder()
+                .maxRetryAttempts(1).initialRetryDelayMs(100).propagateStartupFailure(true).build();
+        client = new WindowedRangeClient("no-such-host.invalid", 3001, FakeRangePeer.MAGIC,
+                RangeSettings.of(3, 4, 2L * 1024 * 1024), config, new BlockFetchAgentListenerAdapter(listener),
+                () -> false, StartConnection.Timings.DEFAULT);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(client::start)
+                .isInstanceOf(com.bloxbean.cardano.yaci.core.network.NodeClientException.class);
+        assertThat(client.isRunning()).isFalse();
+    }
+
+    @Test
+    void aLocalBindAddressInUseFallsBackToAnEphemeralPortWhenConfigured() throws Exception {
+        peer.select(WindowedRangeTest.chain(3));
+        try (java.net.ServerSocket taken = new java.net.ServerSocket(0, 1,
+                java.net.InetAddress.getByName("127.0.0.1"))) {
+            var config = com.bloxbean.cardano.yaci.core.network.NodeClientConfig.builder()
+                    .localBindHost("127.0.0.1").localBindPort(taken.getLocalPort())
+                    .localBindFallbackToEphemeral(true).build();
+            client = client(config, 30_000);
+            client.start();
+            assertThat(client.isRunning()).isTrue();
+            assertThat(peer.connections.get()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void aThrowingPromotedDisconnectGoesToErrorHandlingAndTheRangeCompletes() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(20);
+        peer.select(c);
+        wrongBlockAt9(c, FakeRangePeer.Ending.BATCH_DONE);
+        CountDownLatch release = new CountDownLatch(1);
+        peer.holdHandshake = release;
+        startClient(300);
+        listener.onCall = call -> {
+            if (call.equals("disconnect")) {
+                release.countDown();
+                throw new IllegalStateException("onDisconnect failed");
+            }
+        };
+
+        client.fetch(c.get(0).point(), c.get(19).point());
+        waitUntil(listener::ended, 20_000);
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        assertThat(listener.count("disconnect")).isEqualTo(2);
     }
 }

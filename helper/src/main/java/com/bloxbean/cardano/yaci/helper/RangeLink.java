@@ -16,6 +16,7 @@ import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoop;
 import io.netty.channel.socket.nio.NioSocketChannel;
+import io.netty.util.concurrent.ScheduledFuture;
 
 import java.net.SocketAddress;
 
@@ -28,8 +29,6 @@ import java.net.SocketAddress;
  * runs on the start's loop, except {@link #sendKeepAlive}.
  */
 final class RangeLink {
-    static final int CONNECT_TIMEOUT_MILLIS = 30_000;
-
     final int generation;
     final HandshakeAgent handshake;
     final KeepAliveAgent keepAlive = new KeepAliveAgent();
@@ -38,8 +37,7 @@ final class RangeLink {
     final BlockFetchOwnership blockFetch = new BlockFetchOwnership(blockfetch);
     private final Agent<?>[] agents = {keepAlive, blockfetch, chainSync};
     private Channel channel;
-    /** True once the TCP connection is up. */
-    boolean connected;
+    private ScheduledFuture<?> handshakeTimeout;
     /** True from this connection's accepted handshake until it closes. */
     volatile boolean accepted;
 
@@ -48,14 +46,14 @@ final class RangeLink {
         this.handshake = new HandshakeAgent(versionTable);
     }
 
-    /** Starts connecting, on {@code loop}; the returned future completes there. */
-    ChannelFuture connect(EventLoop loop, SocketAddress address) {
+    /** Starts connecting to {@code remote}, from {@code local} if not null, on {@code loop}. */
+    ChannelFuture connect(EventLoop loop, SocketAddress remote, SocketAddress local, int timeoutMillis) {
         Bootstrap bootstrap = new Bootstrap()
                 .group(loop)
                 .channel(NioSocketChannel.class)
                 .option(ChannelOption.SO_KEEPALIVE, true)
                 .option(ChannelOption.TCP_NODELAY, true)
-                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, CONNECT_TIMEOUT_MILLIS)
+                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, timeoutMillis)
                 .handler(new ChannelInitializer<>() {
                     @Override
                     protected void initChannel(Channel ch) {
@@ -64,19 +62,30 @@ final class RangeLink {
                                 new MiniProtoClientInboundHandler(handshake, agents));
                     }
                 });
-        ChannelFuture future = bootstrap.connect(address);
+        if (local != null)
+            bootstrap.option(ChannelOption.SO_REUSEADDR, true);
+        ChannelFuture future = local != null ? bootstrap.connect(remote, local) : bootstrap.connect(remote);
         channel = future.channel();
         return future;
     }
 
     /** The TCP connection is up: attach the agents to it and propose versions, as {@code Session} does. */
     void startHandshake() {
-        connected = true;
         handshake.setChannel(channel);
         for (Agent<?> agent : agents)
             agent.setChannel(channel);
         if (handshake.hasAgency())
             handshake.sendNextMessage();
+    }
+
+    void armHandshakeTimeout(ScheduledFuture<?> timeout) {
+        handshakeTimeout = timeout;
+    }
+
+    void cancelHandshakeTimeout() {
+        if (handshakeTimeout != null)
+            handshakeTimeout.cancel(false);
+        handshakeTimeout = null;
     }
 
     /** The handshake was accepted: the agents learn the version, as {@code NodeClient} tells them. */
@@ -86,14 +95,33 @@ final class RangeLink {
         accepted = true;
     }
 
-    Channel channel() {
-        return channel;
+    boolean isRegistered() {
+        return channel != null && channel.isRegistered();
     }
 
-    /** Closes the connection, or cancels it while it is being made; its close is reported like any other. */
+    ChannelFuture closeFuture() {
+        return channel.closeFuture();
+    }
+
+    /** Closes the connection, or cancels it while it is being made; a registered one reports its close. */
     void close() {
-        if (channel != null)
+        if (channel == null)
+            return;
+        try {
             channel.close();
+        } catch (RuntimeException e) {
+            //a channel that never registered has nothing to close
+        }
+    }
+
+    /** A listener's exception from a callback of this connection: its channel's error handling, as today. */
+    void fireExceptionCaught(Throwable e) {
+        if (channel != null)
+            channel.pipeline().fireExceptionCaught(e);
+    }
+
+    Channel channel() {
+        return channel;
     }
 
     /** Any thread: a keep-alive on this connection, if it is up. */

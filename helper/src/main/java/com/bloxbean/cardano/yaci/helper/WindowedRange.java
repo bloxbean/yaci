@@ -65,6 +65,9 @@ final class WindowedRange {
     interface Connection {
         /** D4c entry: retire the connection privately; {@link #connected(RangeLink)} follows on the fresh one. */
         void replaceForD4c();
+
+        /** The range's last callback returned: a fetch held meanwhile may start. */
+        void finished(WindowedRange range);
     }
 
     private final Point from;
@@ -73,7 +76,7 @@ final class WindowedRange {
     private final RangePublisher publisher;
     private final Connection connection;
 
-    /** Read without the lock by {@code fetch()}: whether a range is still in progress. */
+    /** Read by {@code fetch()} from any thread: whether a range is still in progress. Changed on the loop only. */
     private volatile State state = State.AWAIT_CONNECTION;
     /** The connection the range is driving; its agents carry every request. */
     private RangeLink link;
@@ -115,13 +118,15 @@ final class WindowedRange {
         return now == State.FINISHING || now == State.DONE || now == State.STOPPED;
     }
 
-    /**
-     * Whether a next range may start: once this one ended, and while its last callback runs only from inside it
-     * (on the start's loop), so the delivering listener's own fetch wins over any other caller.
-     */
-    boolean admitsNext(boolean onLoop) {
+    /** True once the range ended and its last callback returned. */
+    boolean isOver() {
         State now = state;
-        return now == State.DONE || now == State.STOPPED || (now == State.FINISHING && onLoop);
+        return now == State.DONE || now == State.STOPPED;
+    }
+
+    /** True while the range's last callback runs. */
+    boolean isFinishing() {
+        return state == State.FINISHING;
     }
 
     // ---- connection events ----
@@ -158,7 +163,7 @@ final class WindowedRange {
         }
     }
 
-    /** The start was retired: nothing more is requested or published. Under the owner's lock. */
+    /** The start was retired or halted: nothing more is requested or published. On the start's loop. */
     void stop() {
         if (isFinished())
             return;
@@ -531,6 +536,7 @@ final class WindowedRange {
                     publisher.noBlockFound(d4cFrom, to);
                 } finally {
                     state = State.DONE;
+                    connection.finished(WindowedRange.this);
                 }
             }
         });
@@ -547,6 +553,7 @@ final class WindowedRange {
             publisher.batchDone(); //last: the listener may fetch the next range from inside it
         } finally {
             state = State.DONE;
+            connection.finished(this);
         }
     }
 

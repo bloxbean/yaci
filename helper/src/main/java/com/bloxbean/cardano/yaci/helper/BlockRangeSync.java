@@ -1,5 +1,6 @@
 package com.bloxbean.cardano.yaci.helper;
 
+import com.bloxbean.cardano.yaci.core.network.NodeClientConfig;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant;
@@ -27,6 +28,7 @@ public class BlockRangeSync {
     private final SyncControl<RangeClient> control;
     /** The windowed range's limits with {@link LeiosConfig#isOneConnection()} on (ADR 0018 D4); null when off. */
     private final RangeSettings rangeSettings;
+    private final NodeClientConfig nodeClientConfig;
 
     /**
      * Construct a {@link BlockRangeSync} instance
@@ -46,15 +48,34 @@ public class BlockRangeSync {
      * @param leiosConfig Leios settings, see {@link LeiosConfig}
      */
     public BlockRangeSync(String host, int port, long protocolMagic, LeiosConfig leiosConfig) {
-        this(host, port, protocolMagic, leiosConfig, CompleteBlockAssembler.BUDGET_MILLIS,
+        this(host, port, protocolMagic, leiosConfig, NodeClientConfig.defaultConfig());
+    }
+
+    /**
+     * Construct a {@link BlockRangeSync} instance
+     * @param host Cardano node host
+     * @param port Cardano node port
+     * @param protocolMagic protocol magic
+     * @param leiosConfig Leios settings, see {@link LeiosConfig}
+     * @param nodeClientConfig how the connection is made and remade (ADR 0002)
+     */
+    public BlockRangeSync(String host, int port, long protocolMagic, LeiosConfig leiosConfig,
+                          NodeClientConfig nodeClientConfig) {
+        this(host, port, protocolMagic, leiosConfig, nodeClientConfig, CompleteBlockAssembler.BUDGET_MILLIS,
                 CompleteBlockAssembler.PAUSE_MILLIS);
     }
 
     BlockRangeSync(String host, int port, long protocolMagic, LeiosConfig leiosConfig, long budgetMillis,
                    long pauseMillis) {
+        this(host, port, protocolMagic, leiosConfig, NodeClientConfig.defaultConfig(), budgetMillis, pauseMillis);
+    }
+
+    BlockRangeSync(String host, int port, long protocolMagic, LeiosConfig leiosConfig,
+                   NodeClientConfig nodeClientConfig, long budgetMillis, long pauseMillis) {
         this.host = host;
         this.port = port;
         this.protocolMagic = protocolMagic;
+        this.nodeClientConfig = nodeClientConfig != null ? nodeClientConfig : NodeClientConfig.defaultConfig();
         this.rangeSettings = leiosConfig != null && leiosConfig.isOneConnection()
                 ? RangeSettings.of(leiosConfig) : null;
 
@@ -93,10 +114,12 @@ public class BlockRangeSync {
         control.startNew(blockChainDataListener, listener -> {
             BlockFetchAgentListenerAdapter blockfetchAgentListener = new BlockFetchAgentListenerAdapter(listener);
             if (rangeSettings != null) //a halt stops the range's requests at once (ADR 0018 D4)
-                return new WindowedRangeClient(host, port, protocolMagic, rangeSettings, blockfetchAgentListener,
+                return new WindowedRangeClient(host, port, protocolMagic, rangeSettings, nodeClientConfig,
+                        blockfetchAgentListener,
                         listener instanceof CompleteBlockAssembler delegate ? delegate::isHalted : () -> false);
 
-            BlockFetcher fetcher = new BlockFetcher(host, port, protocolMagic);
+            BlockFetcher fetcher = new BlockFetcher(host, port, N2NVersionTableConstant.v4AndAbove(protocolMagic),
+                    nodeClientConfig);
             fetcher.addBlockFetchListener(blockfetchAgentListener);
             return RangeClient.of(fetcher);
         });

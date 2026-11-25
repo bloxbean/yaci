@@ -7,6 +7,8 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
@@ -1051,7 +1053,7 @@ class WindowedRangeTest {
     }
 
     @Test
-    void whileBatchDoneRunsOnlyTheDeliveringListenerMayFetchTheNextRange() throws Exception {
+    void whileBatchDoneRunsTheDeliveringListenersOwnFetchWinsOverAHeldOne() throws Exception {
         List<RangeTestBlock> c = chain(10);
         peer.select(c);
         AtomicReference<Throwable> other = new AtomicReference<>();
@@ -1059,7 +1061,7 @@ class WindowedRangeTest {
         AtomicBoolean once = new AtomicBoolean();
         listener.onCall = call -> {
             if (call.equals("batchDone") && once.compareAndSet(false, true)) {
-                Thread caller = new Thread(() -> { //another thread, while batchDone runs: refused, at once
+                Thread caller = new Thread(() -> { //another thread, while batchDone runs: held, without waiting
                     try {
                         fetch(c.get(9), c.get(9));
                     } catch (Throwable e) {
@@ -1084,10 +1086,11 @@ class WindowedRangeTest {
         fetch(c.get(0), c.get(9));
         waitUntil(() -> listener.count("batchDone") == 2, 20_000);
 
-        assertThat(other.get()).isInstanceOf(IllegalStateException.class);
+        Thread.sleep(300);
+        assertThat(other.get()).isNull();
         assertThat(own.get()).isNull();
         List<String> expected = new ArrayList<>(batch(c));
-        expected.addAll(batch(List.of(c.get(9))));
+        expected.addAll(batch(List.of(c.get(9)))); //the listener's own: the held one is dropped
         assertThat(listener.withoutDisconnects()).isEqualTo(expected);
     }
 
@@ -1148,6 +1151,116 @@ class WindowedRangeTest {
 
         assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
         assertThat(peer.connections.get()).isEqualTo(2);
+    }
+
+    // ---- review round 3 ----
+
+    @Test
+    void aFetchFromAnotherThreadWokenByBatchDoneIsServedAfterIt() throws Exception {
+        List<RangeTestBlock> c = chain(10);
+        peer.select(c);
+        CountDownLatch inBatchDone = new CountDownLatch(1);
+        AtomicBoolean once = new AtomicBoolean();
+        listener.onCall = call -> {
+            if (call.equals("batchDone") && once.compareAndSet(false, true)) {
+                inBatchDone.countDown();
+                try {
+                    Thread.sleep(300); //batchDone goes on while the other thread fetches
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        start(3, 4);
+        AtomicReference<Throwable> failed = new AtomicReference<>();
+        Thread probe = new Thread(() -> {
+            try {
+                inBatchDone.await(20, TimeUnit.SECONDS);
+                fetch(c.get(9), c.get(9));
+            } catch (Throwable e) {
+                failed.set(e);
+            }
+        });
+        probe.start();
+
+        fetch(c.get(0), c.get(9));
+        waitUntil(() -> listener.count("batchDone") == 2, 20_000);
+
+        assertThat(failed.get()).isNull();
+        List<String> expected = new ArrayList<>(batch(c));
+        expected.addAll(batch(List.of(c.get(9))));
+        assertThat(listener.withoutDisconnects()).isEqualTo(expected);
+    }
+
+    @Test
+    void aStartSharingTheListenerWaitsForTheBatchDoneThatStartedIt() throws Exception {
+        List<RangeTestBlock> c = chain(10);
+        peer.select(c);
+        BlockRangeSync[] next = new BlockRangeSync[1];
+        AtomicBoolean once = new AtomicBoolean();
+        listener.onCall = call -> {
+            if (call.equals("batchDone") && once.compareAndSet(false, true)) {
+                next[0] = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC, LeiosConfig.builder()
+                        .oneConnection(true).securityParameter(3).windowBlocks(4).build());
+                next[0].start(listener); //its start-up onDisconnect comes here, nested, as today
+                next[0].fetch(c.get(9).point(), c.get(9).point());
+                try {
+                    Thread.sleep(500);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                listener.calls.add("exit batchDone");
+            }
+        };
+        start(3, 4);
+        try {
+            fetch(c.get(0), c.get(9));
+            waitUntil(() -> listener.count("batchDone") == 2, 20_000);
+
+            int exit = listener.calls.indexOf("exit batchDone");
+            assertThat(listener.calls.subList(exit + 1, listener.calls.size()))
+                    .as("the second start's callbacks come after the first one's batchDone returned")
+                    .containsSubsequence("batchStarted", "block " + c.get(9).hash(), "batchDone");
+            assertThat(listener.calls.subList(0, exit)).filteredOn("batchStarted"::equals).hasSize(1);
+        } finally {
+            if (next[0] != null)
+                next[0].stop();
+        }
+    }
+
+    @Test
+    void aBlockSyncStartedFromBatchDoneDeliversNothingBeforeBatchDoneReturns() throws Exception {
+        List<RangeTestBlock> c = chain(10);
+        peer.select(c);
+        BlockSync[] tip = new BlockSync[1];
+        AtomicBoolean once = new AtomicBoolean();
+        listener.onCall = call -> {
+            if (call.equals("batchDone") && once.compareAndSet(false, true)) {
+                sync.stop(); //yaci-store's handoff: stop the range, start the tip sync on the same listener
+                tip[0] = new BlockSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC, c.get(5).point(),
+                        LeiosConfig.builder().oneConnection(true).build());
+                tip[0].startSync(c.get(5).point(), listener);
+                try {
+                    Thread.sleep(500);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                listener.calls.add("exit batchDone");
+            }
+        };
+        start(3, 4);
+        try {
+            fetch(c.get(0), c.get(9));
+            waitUntil(() -> listener.calls.contains("intersactFound"), 20_000);
+
+            int exit = listener.calls.indexOf("exit batchDone");
+            int intersection = listener.calls.indexOf("intersactFound");
+            assertThat(exit).isPositive();
+            assertThat(intersection).as("BlockSync's intersection waits for batchDone").isGreaterThan(exit);
+        } finally {
+            if (tip[0] != null)
+                tip[0].stop();
+        }
     }
 
     private static int indexOf(List<RangeTestBlock> chain, Point point) {

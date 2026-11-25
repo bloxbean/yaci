@@ -1,6 +1,8 @@
 package com.bloxbean.cardano.yaci.helper;
 
 import com.bloxbean.cardano.yaci.core.model.Block;
+import com.bloxbean.cardano.yaci.core.network.ConnectionPolicy;
+import com.bloxbean.cardano.yaci.core.network.NodeClientConfig;
 import com.bloxbean.cardano.yaci.core.protocol.blockfetch.BlockfetchAgentListener;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.RollForward;
@@ -39,6 +41,8 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     private final StartConnection lifecycle;
     private final PeerAddress.Tracker peer;
     private final AtomicReference<WindowedRange> range = new AtomicReference<>();
+    /** A fetch from another thread while the range's last callback runs: started when that callback returns. */
+    private final AtomicReference<WindowedRange> pending = new AtomicReference<>();
     private final AtomicLong d4cRanges = new AtomicLong();
     private volatile AcceptVersion acceptedVersion;
     private volatile int lastKeepAliveResponseCookie;
@@ -48,19 +52,19 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
      * @param listener the start's listener chain, as {@code BlockfetchAgent} would call it
      * @param halted   true once that chain halted the start (a Leios halt): no more requests from then on
      */
-    WindowedRangeClient(String host, int port, long protocolMagic, RangeSettings settings,
+    WindowedRangeClient(String host, int port, long protocolMagic, RangeSettings settings, NodeClientConfig config,
                         BlockfetchAgentListener listener, BooleanSupplier halted) {
-        this(host, port, protocolMagic, settings, listener, halted, StartConnection.Timings.DEFAULT);
+        this(host, port, protocolMagic, settings, config, listener, halted, StartConnection.Timings.DEFAULT);
     }
 
-    WindowedRangeClient(String host, int port, long protocolMagic, RangeSettings settings,
+    WindowedRangeClient(String host, int port, long protocolMagic, RangeSettings settings, NodeClientConfig config,
                         BlockfetchAgentListener listener, BooleanSupplier halted, StartConnection.Timings timings) {
         this.versionTable = N2NVersionTableConstant.v4AndAbove(protocolMagic);
         this.settings = settings;
         this.delivery = RangeDelivery.synchronous(listener);
         this.halted = halted;
         this.peer = new PeerAddress.Tracker(host, port);
-        this.lifecycle = new StartConnection(host, port, this, timings);
+        this.lifecycle = new StartConnection(new ConnectionPolicy(host, port, config), this, timings);
     }
 
     // ---- RangeClient ----
@@ -73,19 +77,32 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     }
 
     /**
-     * Starts a range on the start's loop. Fails fast if the start is retired, or a range is still in progress: its
-     * end ({@code batchDone} or {@code noBlockFound}) admits the next range only from inside that callback until it
-     * returns, so the delivering listener's own fetch there always wins.
+     * Starts a range on the start's loop. Fails fast if the start is retired, or a range is still in progress. While
+     * the range's last callback ({@code batchDone} or {@code noBlockFound}) runs, a fetch from inside it starts the
+     * next range at once; one from another thread is held and starts when that callback returns, unless the
+     * callback fetched one itself (the delivering listener's fetch wins), as today's fetch there would be served.
      */
     @Override
     public void fetch(Point from, Point to) {
         if (lifecycle.isRetired())
             throw new IllegalStateException("fetch() should be called after start()");
         WindowedRange previous = range.get();
-        if (previous != null && !previous.admitsNext(lifecycle.inLoop()))
-            throw new IllegalStateException("A range is in progress: " + previous.state());
         WindowedRange next = new WindowedRange(from, to, settings,
                 new RangePublisher(delivery, this::stopped, this::markerFailed), this);
+        if (previous == null || previous.isOver() || (previous.isFinishing() && lifecycle.inLoop())) {
+            admit(previous, next);
+        } else if (previous.isFinishing()) {
+            if (!pending.compareAndSet(null, next))
+                throw new IllegalStateException("A range is in progress: " + previous.state());
+            if (previous.isOver() && pending.compareAndSet(next, null)) //its callback returned meanwhile
+                admit(previous, next);
+        } else {
+            throw new IllegalStateException("A range is in progress: " + previous.state());
+        }
+    }
+
+    /** Makes {@code next} the range and starts it on the loop. */
+    private void admit(WindowedRange previous, WindowedRange next) {
         if (!range.compareAndSet(previous, next))
             throw new IllegalStateException("A range is in progress");
         if (!lifecycle.execute(() -> drive(next))) {
@@ -198,6 +215,17 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     // ---- WindowedRange.Connection ----
 
     @Override
+    public void finished(WindowedRange ended) {
+        WindowedRange held = pending.getAndSet(null);
+        if (held == null)
+            return;
+        if (range.get() == ended && !lifecycle.isRetired())
+            admit(ended, held);
+        else
+            log.warn("A fetch made while the last range ended is dropped: the listener started another range");
+    }
+
+    @Override
     public void replaceForD4c() {
         d4cRanges.incrementAndGet();
         lifecycle.replacePrivately();
@@ -214,8 +242,8 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
      */
     private void markerFailed(Exception e) {
         RangeLink link = lifecycle.current();
-        if (link != null && link.channel() != null)
-            link.channel().pipeline().fireExceptionCaught(e);
+        if (link != null && link.isRegistered())
+            link.fireExceptionCaught(e);
         else
             log.warn("A listener callback failed", e);
     }

@@ -97,6 +97,8 @@ final class SyncControl<C extends Fetcher<Block>> {
             CompleteBlockAssembler.EndorserBlockSource source = null;
             AtomicReference<C> owner = new AtomicReference<>();
             AtomicBoolean retired = new AtomicBoolean();
+            if (config.isOneConnection() && listener != null) //ADR 0018 D1: the gate, and admission at the listener
+                listener = new GatedListener(listener, retired);
             if (config.isInlineEndorserBlockTxs() && listener != null) {
                 source = readAhead > 0 ? pooledSource(owner) : sourceFactory.apply(owner::get);
                 delegate = new CompleteBlockAssembler(listener, cache, source,
@@ -159,7 +161,7 @@ final class SyncControl<C extends Fetcher<Block>> {
             start.starting = true;
         }
         try {
-            start.client.start();
+            GatedListener.startingOnThisThread(start.client::start); //start-up notifications pass the gate (D1)
         } catch (RuntimeException e) {
             if (isCurrent(start))
                 throw e;

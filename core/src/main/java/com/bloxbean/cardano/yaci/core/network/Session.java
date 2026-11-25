@@ -280,14 +280,7 @@ class Session implements Disposable {
     }
 
     private SocketAddress localBindAddress() {
-        if (!config.hasLocalBindAddress()) {
-            return null;
-        }
-        String host = config.getLocalBindHost();
-        if (host == null || host.isBlank()) {
-            return new InetSocketAddress(config.getLocalBindPort());
-        }
-        return new InetSocketAddress(host, config.getLocalBindPort());
+        return ConnectionPolicy.localBindAddress(config);
     }
 
     private String localBindLogSuffix() {
