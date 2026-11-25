@@ -5,7 +5,7 @@ import com.bloxbean.cardano.client.exception.CborRuntimeException;
 import com.bloxbean.cardano.yaci.core.protocol.Agent;
 import com.bloxbean.cardano.yaci.core.protocol.Segment;
 import com.bloxbean.cardano.yaci.core.protocol.leios.LeiosProtocolConstants;
-import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.LeiosFetchAgent;
+import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.LeiosFetchSegmentObserver;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.DecoderException;
@@ -29,7 +29,7 @@ public class MiniProtoStreamingByteToMessageDecoder
     private final Set<Integer> registeredProtocols = new HashSet<>();
     private final int maxIncompleteLeiosBytes;
     /** The connection's LeiosFetch agent, told of each LeiosFetch segment received; null on other connections. */
-    private final LeiosFetchAgent leiosFetchAgent;
+    private final LeiosFetchSegmentObserver leiosFetchAgent;
 
     public MiniProtoStreamingByteToMessageDecoder(Agent... agents) {
         this(MAX_INCOMPLETE_LEIOS_BYTES, agents);
@@ -38,10 +38,10 @@ public class MiniProtoStreamingByteToMessageDecoder
     MiniProtoStreamingByteToMessageDecoder(int maxIncompleteLeiosBytes, Agent... agents) {
         this.maxIncompleteLeiosBytes = maxIncompleteLeiosBytes;
         registeredProtocols.add(0); //handshake
-        LeiosFetchAgent fetchAgent = null;
+        LeiosFetchSegmentObserver fetchAgent = null;
         for (Agent agent: agents) {
             registeredProtocols.add(agent.getProtocolId());
-            if (agent instanceof LeiosFetchAgent leiosFetch)
+            if (agent instanceof LeiosFetchSegmentObserver leiosFetch)
                 fetchAgent = leiosFetch;
         }
         this.leiosFetchAgent = fetchAgent;
@@ -80,7 +80,7 @@ public class MiniProtoStreamingByteToMessageDecoder
             stream.append(payload);
             if (protocol == LeiosProtocolConstants.LEIOS_FETCH_PROTOCOL_ID && responder && payloadLen > 0
                     && leiosFetchAgent != null)
-                leiosFetchAgent.segmentReceived(); //progress of a reply that may span many segments
+                leiosFetchAgent.segmentReceived(ctx.channel()); //progress of a reply that may span many segments
             stream.frame(protocol, timestamp, out);
             if (stream.remaining() == 0 && !registeredProtocols.contains(protocol))
                 streams.remove(streamKey); //no agent handles it: keep nothing for it

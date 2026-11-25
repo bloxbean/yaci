@@ -75,7 +75,14 @@ public abstract class Agent<T extends AgentListener> {
     }
 
     protected void writeMessage(Message message, Runnable onSuccess) {
-        Channel ch = this.channel; // volatile read, captured once
+        writeMessage(this.channel, message, onSuccess); // volatile read, captured once
+    }
+
+    /**
+     * Writes {@code message} on {@code ch}, which may differ from the agent's current channel: an agent that keeps
+     * per-connection state writes only on the connection that state belongs to.
+     */
+    protected void writeMessage(Channel ch, Message message, Runnable onSuccess) {
         if (ch == null || !ch.isActive()) {
             log.warn("Cannot write message: channel is null or inactive");
             return;
