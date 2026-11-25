@@ -17,23 +17,27 @@ import java.util.concurrent.RejectedExecutionException;
 /**
  * The LeiosFetch state of one connection of {@link PipelinedLeiosFetchAgent} (ADR 0018 D3, "Generations").
  * <ul>
- *   <li><b>Waiting:</b> requests submitted and not yet written, in submission order.</li>
+ *   <li><b>Phase:</b> {@code AWAITING_HANDSHAKE}, then {@code READY} once this connection's handshake has accepted
+ *       N2N V15 or later, not app-layer; {@code ENDED} is terminal. Nothing is written before {@code READY}.</li>
+ *   <li><b>Waiting:</b> requests submitted and not yet written, in submission order. A request given up while it
+ *       waits stays here until the writer reaches it and skips it.</li>
  *   <li><b>FIFO:</b> requests written and not yet answered, in write order. The peer answers in order, so a reply
  *       belongs to the head; there are no request ids.</li>
  *   <li><b>Credit:</b> the expected reply bytes of the FIFO. A request is written only while the FIFO is under both
  *       caps, count and bytes; an empty FIFO always admits one, so an oversized reply still makes progress.</li>
- *   <li><b>Handshake gate:</b> nothing is written before this connection's handshake has accepted N2N V15 or later,
- *       not app-layer. Any other outcome ends the generation without touching the connection.</li>
- *   <li><b>Terminal:</b> once ended, nothing more is written, and every future still pending has failed. The end is
- *       recorded <i>before</i> the futures fail, so a caller reacting to a failure cannot write here again.</li>
+ *   <li><b>End:</b> the phase becomes {@code ENDED} <i>before</i> any future fails, so a caller reacting to a failure
+ *       cannot write here again.</li>
  *   <li><b>Abandoned requests:</b> a written request cannot be taken back. If its caller gives up, or the generation
  *       ends, it stays in the FIFO with its credit until its reply is drained and discarded, or the connection
  *       closes.</li>
  * </ul>
- * A generation is confined to its channel's event loop: every method runs there ({@link #runOnLoop}).
+ * A generation is confined to its channel's event loop: every method runs there ({@link #runOnLoop}), except
+ * {@link #isReady()}, which any thread may read.
  */
 @Slf4j
 final class LeiosFetchGeneration {
+    enum Phase { AWAITING_HANDSHAKE, READY, ENDED }
+
     final Channel channel;
     final StallClock stallClock = new StallClock();
 
@@ -43,8 +47,9 @@ final class LeiosFetchGeneration {
     private final ArrayDeque<LeiosFetchRequest> waiting = new ArrayDeque<>();
     private final ArrayDeque<LeiosFetchRequest> fifo = new ArrayDeque<>();
     private long fifoBytes;
-    private boolean handshakeAccepted;
-    /** Why the generation ended; null while it is live. */
+    /** Written on the loop; volatile so {@link #isReady()} can be read from any thread. */
+    private volatile Phase phase = Phase.AWAITING_HANDSHAKE;
+    /** Why the generation ended; set just before {@code phase} becomes {@code ENDED}. */
     private String endReason;
 
     LeiosFetchGeneration(PipelinedLeiosFetchAgent agent, Channel channel, int maxInFlight, long maxInFlightBytes) {
@@ -73,22 +78,22 @@ final class LeiosFetchGeneration {
         }
     }
 
-    /** The handshake of this connection completed with {@code accepted}, or failed (null). */
+    /** This connection's handshake completed with {@code accepted}, or failed (null). */
     void handshakeDone(AcceptVersion accepted) {
-        if (handshakeAccepted || endReason != null)
+        if (phase != Phase.AWAITING_HANDSHAKE)
             return;
         String problem = PipelinedLeiosFetchAgent.versionProblem(accepted);
         if (problem != null) {
             end("LeiosFetch is not used on this connection: " + problem, false);
             return;
         }
-        handshakeAccepted = true;
+        phase = Phase.READY;
         writeWhileCapsAllow();
     }
 
     /** Queues {@code requests} together, in order, and writes what the caps allow. */
     void submit(List<LeiosFetchRequest> requests) {
-        if (endReason != null) {
+        if (phase == Phase.ENDED) {
             requests.forEach(request -> fail(request, false));
             return;
         }
@@ -96,10 +101,10 @@ final class LeiosFetchGeneration {
         writeWhileCapsAllow();
     }
 
-    /** A reply for this connection was received (a {@link MsgLeiosFetchError} if it could not be decoded). */
+    /** A reply that arrived on this generation's channel ({@link MsgLeiosFetchError} if it could not be decoded). */
     void replyReceived(Message reply) {
-        if (endReason != null) {
-            //ended: the FIFO cannot be trusted any more; drain it and discard the reply
+        if (phase == Phase.ENDED) {
+            //the FIFO cannot be trusted any more: drain its head and discard the reply
             if (!fifo.isEmpty())
                 release(fifo.poll());
             return;
@@ -125,7 +130,7 @@ final class LeiosFetchGeneration {
 
     /** Ends this generation and closes its connection: the FIFO cannot be resynchronised. */
     void abort(String reason) {
-        if (endReason != null)
+        if (phase == Phase.ENDED)
             return;
         log.warn("LeiosFetch aborted, closing the connection: {}", reason);
         end("LeiosFetch aborted: " + reason, true);
@@ -136,13 +141,16 @@ final class LeiosFetchGeneration {
      * FIFO with their credit until their replies are drained or the connection closes.
      */
     void end(String reason, boolean closeChannel) {
-        if (endReason != null)
+        if (phase == Phase.ENDED)
             return;
-        endReason = reason; //terminal first: a caller reacting to a failure below cannot write here
+        endReason = reason;
+        phase = Phase.ENDED; //terminal first: a caller reacting to a failure below cannot write here
+        //both groups are taken before any future fails: a failure callback may close the channel and clear the FIFO
         List<LeiosFetchRequest> notWritten = new ArrayList<>(waiting);
+        List<LeiosFetchRequest> written = new ArrayList<>(fifo);
         waiting.clear();
         notWritten.forEach(request -> fail(request, false));
-        new ArrayList<>(fifo).forEach(request -> fail(request, true));
+        written.forEach(request -> fail(request, true));
         if (closeChannel)
             channel.close();
     }
@@ -156,11 +164,7 @@ final class LeiosFetchGeneration {
     }
 
     boolean isReady() {
-        return handshakeAccepted && endReason == null;
-    }
-
-    boolean isEnded() {
-        return endReason != null;
+        return phase == Phase.READY;
     }
 
     int inFlightCount() {
@@ -176,9 +180,7 @@ final class LeiosFetchGeneration {
     }
 
     private void writeWhileCapsAllow() {
-        if (!isReady())
-            return;
-        while (!waiting.isEmpty()) {
+        while (phase == Phase.READY && !waiting.isEmpty()) {
             LeiosFetchRequest next = waiting.peek();
             if (next.reply().isDone()) { //given up before it was written: nothing to send
                 waiting.poll();
@@ -186,14 +188,20 @@ final class LeiosFetchGeneration {
             }
             if (!fitsCaps(next))
                 return;
+            if (!channel.isActive()) { //closing; nothing more can be written on it
+                end("The connection is not active", false);
+                return;
+            }
             waiting.poll();
             write(next);
         }
     }
 
     private boolean fitsCaps(LeiosFetchRequest next) {
-        return fifo.isEmpty()
-                || (fifo.size() < maxInFlight && fifoBytes + next.expectedBytes() <= maxInFlightBytes);
+        if (fifo.isEmpty())
+            return true;
+        return fifo.size() < maxInFlight && fifoBytes <= maxInFlightBytes
+                && next.expectedBytes() <= maxInFlightBytes - fifoBytes;
     }
 
     private void write(LeiosFetchRequest request) {
@@ -201,7 +209,12 @@ final class LeiosFetchGeneration {
         fifo.add(request);
         fifoBytes += request.expectedBytes();
         agent.depthReached(fifo.size());
-        agent.write(channel, request.message());
+        try {
+            agent.write(channel, request.message());
+        } catch (RuntimeException e) {
+            //whether the peer got any of it is unknown: the FIFO cannot be trusted
+            abort("a write failed: " + e);
+        }
     }
 
     private void release(LeiosFetchRequest request) {

@@ -13,7 +13,9 @@ import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgent;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgentListener;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.N2NVersionData;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.OldN2CVersionData;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.Reason;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant;
 import com.bloxbean.cardano.yaci.core.protocol.leios.LeiosPoint;
 import com.bloxbean.cardano.yaci.core.protocol.leios.LeiosProtocolConstants;
@@ -30,7 +32,9 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
+import io.netty.channel.DefaultEventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.channel.local.LocalChannel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -39,6 +43,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -46,6 +51,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -439,12 +445,216 @@ class PipelinedLeiosFetchAgentTest {
         assertFalse(clock.isArmed(), "nothing outstanding any more");
     }
 
+    // --- generations: connection replaced or detached ---
+
+    @Test
+    void replyOfAConnectionReplacedWhileTheReplyIsDecodedIsDropped() {
+        HookedAgent agent = new HookedAgent();
+        Connection first = connected(agent);
+        CompletableFuture<LeiosRawCbor> lost = agent.fetchBlock(point(1), 100);
+        first.requestsWritten();
+        AtomicReference<Connection> second = new AtomicReference<>();
+        AtomicReference<CompletableFuture<LeiosRawCbor>> next = new AtomicReference<>();
+        //the handler has checked that the reply's channel is the agent's; the reconnect happens before it is decoded
+        agent.beforeDecode = () -> {
+            second.set(connected(agent));
+            next.set(agent.fetchBlock(point(2), 100));
+        };
+
+        first.reply(blockReply(1));
+
+        assertEquals(1, second.get().requestsWritten().size());
+        assertFalse(next.get().isDone(), "the first connection's reply must not complete the second's request");
+        assertEquals(1, agent.getInFlightCount());
+        assertTrue(aborted(lost).wasWritten());
+        second.get().reply(blockReply(2));
+        assertArrayEquals(raw(2).getCbor(), next.get().join().getCbor());
+    }
+
+    @Test
+    void handshakeOfAConnectionReplacedWhileItIsProcessedDoesNotOpenTheNewGate() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent();
+        HookedHandshakeAgent handshake = new HookedHandshakeAgent(N2NVersionTableConstant.v11AndAbove(MAGIC));
+        wired(handshake, agent);
+        Connection first = connect(agent, handshake);
+        AtomicReference<Connection> second = new AtomicReference<>();
+        //the handler has checked the handshake's channel; the reconnect happens before the accept is processed
+        handshake.beforeDecode = () -> second.set(connect(agent, handshake));
+
+        first.acceptHandshake(15);
+        CompletableFuture<LeiosRawCbor> block = agent.fetchBlock(point(1), 100);
+
+        assertFalse(agent.isReady(), "the first connection's handshake must not open the second's gate");
+        assertEquals(List.of(), second.get().requestsWritten());
+        assertFalse(block.isDone());
+        second.get().acceptHandshake(15);
+        assertEquals(1, second.get().requestsWritten().size());
+    }
+
+    @Test
+    void replacedConnectionFailsItsRequests() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent(1, 1_000);
+        Connection first = connected(agent);
+        CompletableFuture<LeiosRawCbor> written = agent.fetchBlock(point(1), 10);
+        CompletableFuture<LeiosRawCbor> waiting = agent.fetchBlock(point(2), 10);
+        assertEquals(1, first.requestsWritten().size());
+
+        connect(agent); //setChannel(new) without an abort or a close
+
+        assertTrue(aborted(written).wasWritten());
+        assertFalse(aborted(waiting).wasWritten());
+        assertEquals("Replaced by a new connection", aborted(written).getMessage());
+        assertTrue(first.channel.isActive(), "the old connection is its owner's to close");
+    }
+
+    @Test
+    void detachedConnectionAdmitsNothing() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent();
+        Connection connection = connected(agent);
+        CompletableFuture<LeiosRawCbor> written = agent.fetchBlock(point(1), 100);
+        connection.requestsWritten();
+
+        agent.setChannel(null); //Session.dispose detaches, then closes
+        CompletableFuture<LeiosRawCbor> after = agent.fetchBlock(point(2), 100);
+        connection.channel.close();
+
+        assertEquals("Detached from the connection", aborted(written).getMessage());
+        assertFalse(aborted(after).wasWritten());
+        assertEquals(List.of(), connection.requestsWritten());
+        assertFalse(agent.isReady());
+        assertEquals(0, agent.getInFlightCount());
+    }
+
+    @Test
+    void requestWithNoConnectionFailsAtOnce() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent();
+
+        assertEquals("No connection", aborted(agent.fetchBlock(point(1), 100)).getMessage());
+    }
+
+    @Test
+    void requestOnAShutDownEventLoopFailsAtOnce() throws Exception {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent();
+        DefaultEventLoopGroup group = new DefaultEventLoopGroup(1);
+        LocalChannel channel = new LocalChannel();
+        group.register(channel).sync();
+        agent.setChannel(channel);
+        group.shutdownGracefully(0, 0, TimeUnit.SECONDS).sync();
+
+        assertFalse(aborted(agent.fetchBlock(point(1), 100)).wasWritten());
+    }
+
+    // --- shutdown and re-entrant failure callbacks ---
+
+    @Test
+    void shutdownFailsPendingRequestsLeavesTheConnectionAndDrainsLateReplies() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent(1, 1_000);
+        Connection connection = connected(agent);
+        CompletableFuture<LeiosRawCbor> written = agent.fetchBlock(point(1), 10);
+        CompletableFuture<LeiosRawCbor> waiting = agent.fetchBlock(point(2), 10);
+        connection.requestsWritten();
+
+        agent.shutdown();
+
+        assertTrue(aborted(written).wasWritten());
+        assertFalse(aborted(waiting).wasWritten());
+        assertTrue(connection.channel.isActive());
+        assertFalse(aborted(agent.fetchBlock(point(3), 10)).wasWritten());
+        assertEquals(1, agent.getInFlightCount());
+        connection.reply(blockReply(1));
+        assertEquals(0, agent.getInFlightCount(), "the late reply was drained");
+        assertEquals(List.of(), connection.requestsWritten());
+        assertTrue(connection.channel.isActive());
+    }
+
+    @Test
+    void writtenRequestFailsEvenIfAFailureCallbackClosesTheConnection() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent(1, 1_000);
+        Connection connection = connected(agent);
+        CompletableFuture<LeiosRawCbor> written = agent.fetchBlock(point(1), 10);
+        CompletableFuture<LeiosRawCbor> waiting = agent.fetchBlock(point(2), 10);
+        waiting.whenComplete((result, error) -> connection.channel.close()); //clears the FIFO, re-entrantly
+
+        agent.shutdown();
+
+        assertFalse(connection.channel.isActive());
+        assertTrue(aborted(written).wasWritten());
+    }
+
+    @Test
+    void refusedHandshakeFailsQueuedRequestsWithoutWriting() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent();
+        Connection connection = connect(agent);
+        CompletableFuture<LeiosRawCbor> block = agent.fetchBlock(point(1), 100);
+
+        agent.setProtocolVersion(connection.channel, null);
+
+        assertTrue(aborted(block).getMessage().contains("no version"));
+        assertEquals(List.of(), connection.requestsWritten());
+    }
+
+    @Test
+    void handshakeWithoutNodeToNodeVersionDataFailsQueuedRequestsWithoutWriting() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent();
+        Connection connection = connect(agent);
+        CompletableFuture<LeiosRawCbor> block = agent.fetchBlock(point(1), 100);
+
+        agent.setProtocolVersion(connection.channel, new AcceptVersion(15, new OldN2CVersionData(MAGIC)));
+
+        assertTrue(aborted(block).getMessage().contains("node-to-node"));
+        assertEquals(List.of(), connection.requestsWritten());
+    }
+
+    @Test
+    void emptyBitmapIsRejected() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent();
+        connected(agent);
+
+        assertThrows(IllegalArgumentException.class, () -> agent.fetchBlockTxs(point(1),
+                List.of(new TxsBatch(LeiosTxBitmap.empty(), 10))));
+    }
+
+    @Test
+    void byteCapDoesNotOverflow() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent(150, Long.MAX_VALUE);
+        Connection connection = connected(agent);
+
+        agent.fetchBlock(point(1), Long.MAX_VALUE - 10);
+        agent.fetchBlock(point(2), 100);
+
+        assertEquals(1, connection.requestsWritten().size());
+        assertEquals(1, agent.getWaitingCount());
+    }
+
+    @Test
+    void stallClockDisarmsWhenDrainedAndRearmsOnTheNextWrite() throws Exception {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent();
+        Connection connection = connected(agent);
+        StallClock clock = agent.getStallClock();
+
+        agent.fetchBlock(point(1), 100).cancel(false); //abandoned: the clock runs until its reply is drained
+        long firstArmed = clock.lastProgressNanos();
+        assertTrue(clock.isArmed());
+        connection.reply(blockReply(1));
+        assertFalse(clock.isArmed());
+
+        Thread.sleep(2);
+        agent.fetchBlock(point(2), 100);
+        assertTrue(clock.isArmed());
+        assertTrue(clock.lastProgressNanos() > firstArmed, "re-armed at the new write");
+        long armed = clock.lastProgressNanos();
+        agent.fetchBlock(point(3), 100);
+        assertEquals(armed, clock.lastProgressNanos(), "a write while armed is not progress");
+
+        connection.channel.close();
+        assertFalse(clock.isArmed());
+    }
+
     // --- helpers ---
 
     private static LeiosFetchAbortedException aborted(CompletableFuture<LeiosRawCbor> future) {
         assertTrue(future.isCompletedExceptionally(), "expected the request to have failed");
-        ExecutionException error = org.junit.jupiter.api.Assertions.assertThrows(ExecutionException.class,
-                future::get);
+        ExecutionException error = assertThrows(ExecutionException.class, future::get);
         return assertInstanceOf(LeiosFetchAbortedException.class, error.getCause());
     }
 
@@ -458,12 +668,33 @@ class PipelinedLeiosFetchAgentTest {
         return connect(agent, N2NVersionTableConstant.v11AndAbove(MAGIC));
     }
 
-    private Connection connect(PipelinedLeiosFetchAgent agent,
-                               com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable versions,
+    private Connection connect(PipelinedLeiosFetchAgent agent, VersionTable versions,
                                ChannelOutboundHandlerAdapter... extra) {
-        Connection connection = new Connection(agent, versions, extra);
+        return connect(agent, wired(new HandshakeAgent(versions), agent), extra);
+    }
+
+    /** A new connection that shares {@code handshake}, as reconnects of one NodeClient do. */
+    private Connection connect(PipelinedLeiosFetchAgent agent, HandshakeAgent handshake,
+                               ChannelOutboundHandlerAdapter... extra) {
+        Connection connection = new Connection(agent, handshake, extra);
         connections.add(connection);
         return connection;
+    }
+
+    /** Passes handshake results to the agent as NodeClient does, with the channel they arrived on. */
+    private static HandshakeAgent wired(HandshakeAgent handshake, PipelinedLeiosFetchAgent agent) {
+        handshake.addListener(new HandshakeAgentListener() {
+            @Override
+            public void handshakeOk() {
+                agent.setProtocolVersion(handshake.getResponseChannel(), handshake.getProtocolVersion());
+            }
+
+            @Override
+            public void handshakeError(Reason reason) {
+                agent.setProtocolVersion(handshake.getResponseChannel(), handshake.getProtocolVersion());
+            }
+        });
+        return handshake;
     }
 
     private static MsgLeiosBlock blockReply(int seed) {
@@ -498,21 +729,8 @@ class PipelinedLeiosFetchAgentTest {
         final EmbeddedChannel channel;
         final HandshakeAgent handshake;
 
-        Connection(PipelinedLeiosFetchAgent agent,
-                   com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable versions,
-                   ChannelOutboundHandlerAdapter... extra) {
-            handshake = new HandshakeAgent(versions);
-            handshake.addListener(new HandshakeAgentListener() { //as NodeClient wires its agents
-                @Override
-                public void handshakeOk() {
-                    agent.setProtocolVersion(handshake.getProtocolVersion());
-                }
-
-                @Override
-                public void handshakeError(Reason reason) {
-                    agent.setProtocolVersion(handshake.getProtocolVersion());
-                }
-            });
+        Connection(PipelinedLeiosFetchAgent agent, HandshakeAgent handshake, ChannelOutboundHandlerAdapter... extra) {
+            this.handshake = handshake;
             channel = new EmbeddedChannel();
             channel.pipeline().addLast(extra);
             channel.pipeline().addLast(new MiniProtoRequestDataEncoder(),
@@ -523,6 +741,7 @@ class PipelinedLeiosFetchAgentTest {
         }
 
         void acceptHandshake(long version) {
+            handshake.reset();
             handshake.sendRequest(handshake.buildNextMessage()); //proposed
             channel.writeInbound(frame(0, new AcceptVersion(version,
                     new N2NVersionData(MAGIC, false, 0, false)).serialize()));
@@ -552,6 +771,38 @@ class PipelinedLeiosFetchAgentTest {
                 }
             }
             return requests;
+        }
+    }
+
+    /** An agent with a hook between the handler's channel check and the reply's dispatch. */
+    private static final class HookedAgent extends PipelinedLeiosFetchAgent {
+        Runnable beforeDecode;
+
+        @Override
+        public Message deserializeResponse(byte[] bytes) {
+            Runnable hook = beforeDecode;
+            beforeDecode = null;
+            if (hook != null)
+                hook.run();
+            return super.deserializeResponse(bytes);
+        }
+    }
+
+    /** A handshake agent with a hook between the handler's channel check and the response's processing. */
+    private static final class HookedHandshakeAgent extends HandshakeAgent {
+        Runnable beforeDecode;
+
+        HookedHandshakeAgent(VersionTable versions) {
+            super(versions);
+        }
+
+        @Override
+        public Message deserializeResponse(byte[] bytes) {
+            Runnable hook = beforeDecode;
+            beforeDecode = null;
+            if (hook != null)
+                hook.run();
+            return super.deserializeResponse(bytes);
         }
     }
 

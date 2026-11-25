@@ -4,6 +4,7 @@ import com.bloxbean.cardano.yaci.core.protocol.Agent;
 import com.bloxbean.cardano.yaci.core.protocol.Message;
 import com.bloxbean.cardano.yaci.core.protocol.StallClock;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.N2NVersionData;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant;
 import com.bloxbean.cardano.yaci.core.protocol.leios.LeiosPoint;
 import com.bloxbean.cardano.yaci.core.protocol.leios.LeiosProtocolConstants;
@@ -28,14 +29,18 @@ import java.util.concurrent.CompletableFuture;
  *   <li><b>Per EB.</b> {@link #fetchBlock} requests the EB. When it arrives, {@link #fetchBlockTxs} requests all its
  *       transaction batches at once.</li>
  *   <li><b>Generations.</b> Each connection the agent is attached to ({@link #setChannel}) gets its own
- *       {@link LeiosFetchGeneration}: its FIFO, writes, readiness and abort. A reply never completes a request of
- *       another connection (I-Generation).</li>
- *   <li><b>Handshake gate.</b> Nothing is written before the current connection's handshake has accepted N2N V15 or
- *       later, not app-layer (ADR 0016 D4a's rule), and nothing until a request is submitted. A peer that does not run
- *       LeiosFetch never sees protocol 19.</li>
+ *       {@link LeiosFetchGeneration}: its FIFO, writes, readiness and abort. Replies and handshake results are
+ *       matched by the channel they arrived on, so one connection's never reaches another's requests
+ *       (I-Generation).</li>
+ *   <li><b>Handshake gate.</b> Nothing is written before the connection's own handshake has accepted N2N V15 or
+ *       later, not app-layer (ADR 0016 D4a's rule), and nothing until a request is submitted. A peer that does not
+ *       run LeiosFetch never sees protocol 19.</li>
  *   <li><b>Stalls.</b> {@link #getStallClock()} tells a watchdog how long the peer has made no LeiosFetch progress
  *       while requests are outstanding.</li>
  * </ul>
+ * Results come only through the futures: listeners get {@code onDisconnect} from the base class and nothing else, and
+ * {@code currentState} stays {@code StIdle} (the FIFO is the protocol state).
+ * <p>
  * Threading (ADR 0018 D1, I-NoWait): a generation's state is touched only on its connection's event loop, and nothing
  * here blocks. Public methods may be called from any thread; they hop onto the loop. A future completes on the loop,
  * so a caller must not block on it there.
@@ -51,7 +56,7 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
 
     private final int maxInFlight;
     private final long maxInFlightBytes;
-    /** The generation of the connection the agent is attached to; null before the first. */
+    /** The generation that admits new requests: that of the attached connection; null when detached. */
     private volatile LeiosFetchGeneration current;
     private volatile int maxDepthReached;
 
@@ -111,37 +116,66 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
             generation.runOnLoop(() -> generation.abort(reason));
     }
 
-    /** Starts a new generation for a new connection; the previous one, if still live, ends. */
+    /**
+     * Attaches the agent to a new connection, with a new generation, or detaches it (null; {@code Session.dispose}
+     * detaches before it closes). The previous generation stops admitting requests at once and ends on its loop; its
+     * close listener still releases its credit.
+     */
     @Override
-    public synchronized void setChannel(Channel channel) {
-        LeiosFetchGeneration previous = current;
-        super.setChannel(channel);
-        if (channel == null || (previous != null && previous.channel == channel))
-            return; //detached (Session.dispose): the generation ends when its channel closes
-        LeiosFetchGeneration next = new LeiosFetchGeneration(this, channel, maxInFlight, maxInFlightBytes);
-        current = next;
-        channel.closeFuture().addListener(closed -> next.runOnLoop(next::closed));
-        if (previous != null)
-            previous.runOnLoop(() -> previous.end("Replaced by a new connection", false));
+    public void setChannel(Channel channel) {
+        LeiosFetchGeneration previous;
+        synchronized (this) {
+            previous = current;
+            if (previous != null && previous.channel == channel)
+                return;
+            super.setChannel(channel);
+            current = channel != null ? newGeneration(channel) : null;
+        }
+        //outside the monitor: ending runs callers' failure callbacks
+        if (previous != null) {
+            String reason = channel != null ? "Replaced by a new connection" : "Detached from the connection";
+            previous.runOnLoop(() -> previous.end(reason, false));
+        }
     }
 
-    /** The handshake of the current connection completed (null: it failed); opens or closes the gate. */
+    /**
+     * The handshake on {@code source} completed (null version: it failed). Opens or closes the gate of that
+     * connection's generation only; a result for any other connection is ignored.
+     */
+    @Override
+    public void setProtocolVersion(Channel source, AcceptVersion version) {
+        super.setProtocolVersion(version);
+        LeiosFetchGeneration generation = current;
+        if (generation != null && source != null && generation.channel == source)
+            generation.runOnLoop(() -> generation.handshakeDone(version));
+        else
+            log.debug("Ignoring a handshake result for a connection that is not the current one");
+    }
+
+    /**
+     * Records the version only: the gate opens through {@link #setProtocolVersion(Channel, AcceptVersion)}, which
+     * names the connection.
+     */
     @Override
     public void setProtocolVersion(AcceptVersion version) {
         super.setProtocolVersion(version);
-        LeiosFetchGeneration generation = current;
-        if (generation != null)
-            generation.runOnLoop(() -> generation.handshakeDone(version));
     }
 
+    /** A reply that arrived on {@code source}: it goes to that connection's generation if it is the current one. */
     @Override
-    public void receiveResponse(Message message) {
+    public void receiveResponse(Channel source, Message message) {
         LeiosFetchGeneration generation = current;
-        if (generation == null || generation.channel != getChannel()) {
-            log.debug("Dropping a LeiosFetch reply of an earlier connection");
+        if (generation == null || generation.channel != source) {
+            log.debug("Dropping a LeiosFetch reply of a connection that is not the current one");
             return;
         }
         generation.runOnLoop(() -> generation.replyReceived(message));
+    }
+
+    /** For callers that do not know the source; the inbound handler always uses the two-argument form. */
+    @Override
+    public void receiveResponse(Message message) {
+        receiveResponse(getChannel(), message);
     }
 
     @Override
@@ -156,7 +190,10 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
         return LeiosFetchStateBase.deserialize(bytes);
     }
 
-    /** Ends the current generation: every pending request fails. The connection itself is left to its owner. */
+    /**
+     * Ends the current generation: every pending request fails, and later requests on this connection fail at once.
+     * The connection itself is left to its owner, and replies still arriving on it are drained.
+     */
     @Override
     public void shutdown() {
         LeiosFetchGeneration generation = current;
@@ -180,7 +217,7 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
         return null;
     }
 
-    /** Replies are handled by {@link #receiveResponse}, never by the base class. */
+    /** Replies are handled by {@link #receiveResponse(Channel, Message)}, never by the base class. */
     @Override
     protected void processResponse(Message message) {
     }
@@ -194,6 +231,8 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
     public static String versionProblem(AcceptVersion accepted) {
         if (accepted == null || accepted.getVersionData() == null)
             return "the handshake accepted no version";
+        if (!(accepted.getVersionData() instanceof N2NVersionData))
+            return "the handshake accepted no node-to-node version data";
         long version = accepted.getVersionNumber();
         if (version < N2NVersionTableConstant.PROTOCOL_V15)
             return "the peer accepted version " + version + ", before V15";
@@ -202,7 +241,7 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
         return null;
     }
 
-    /** True once the current connection's handshake allowed LeiosFetch, until its generation ends. */
+    /** True once the current connection's handshake allowed LeiosFetch, until its generation ends. Any thread. */
     public boolean isReady() {
         LeiosFetchGeneration generation = current;
         return generation != null && generation.isReady();
@@ -220,7 +259,7 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
         maxDepthReached = 0;
     }
 
-    /** The current connection's LeiosFetch stall clock, or null before the first connection. */
+    /** The current connection's LeiosFetch stall clock, or null when detached. */
     public StallClock getStallClock() {
         LeiosFetchGeneration generation = current;
         return generation != null ? generation.stallClock : null;
@@ -241,7 +280,10 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
         return generation != null ? generation.inFlightBytes() : 0;
     }
 
-    /** Requests submitted and not yet written on the current connection. Read it on the connection's event loop. */
+    /**
+     * Requests submitted and not yet written on the current connection, including any given up that the writer has not
+     * reached yet. Read it on the connection's event loop.
+     */
     public int getWaitingCount() {
         LeiosFetchGeneration generation = current;
         return generation != null ? generation.waitingCount() : 0;
@@ -258,14 +300,18 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
         writeMessage(channel, message, null);
     }
 
+    private LeiosFetchGeneration newGeneration(Channel channel) {
+        LeiosFetchGeneration generation = new LeiosFetchGeneration(this, channel, maxInFlight, maxInFlightBytes);
+        channel.closeFuture().addListener(closed -> generation.runOnLoop(generation::closed));
+        return generation;
+    }
+
     private List<CompletableFuture<LeiosRawCbor>> submit(List<LeiosFetchRequest> requests) {
         List<CompletableFuture<LeiosRawCbor>> replies = requests.stream().map(LeiosFetchRequest::reply).toList();
         LeiosFetchGeneration generation = current;
-        if (generation == null) {
+        if (generation == null)
             failAll(requests, "No connection");
-            return replies;
-        }
-        if (!generation.runOnLoop(() -> generation.submit(requests)))
+        else if (!generation.runOnLoop(() -> generation.submit(requests)))
             failAll(requests, "The connection's event loop is shut down");
         return replies;
     }

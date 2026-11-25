@@ -22,6 +22,8 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
     private boolean suppressConnectionInfoLog = false;
 
     private ProposedVersions proposedVersions;
+    /** The channel whose response is being processed, while it is; else null. */
+    private volatile Channel responseChannel;
 
     public HandshakeAgent(VersionTable versionTable) {
         this(versionTable,true);
@@ -182,6 +184,25 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
     }
 
     /** A completed negotiation with a validated accepted version, rather than a refusal. */
+    /** Records the channel {@code message} arrived on while it is processed: see {@link #getResponseChannel()}. */
+    @Override
+    public synchronized void receiveResponse(Channel source, Message message) {
+        responseChannel = source;
+        try {
+            receiveResponse(message);
+        } finally {
+            responseChannel = null;
+        }
+    }
+
+    /**
+     * The channel whose handshake response is being processed, so a listener of {@code handshakeOk} or
+     * {@code handshakeError} knows which connection the result belongs to; null outside that processing.
+     */
+    public Channel getResponseChannel() {
+        return responseChannel;
+    }
+
     public boolean isHandshakeSuccessful() {
         return handshakeFinished && getProtocolVersion() != null;
     }

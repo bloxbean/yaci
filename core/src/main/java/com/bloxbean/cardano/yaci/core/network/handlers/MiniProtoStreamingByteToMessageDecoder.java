@@ -29,7 +29,7 @@ public class MiniProtoStreamingByteToMessageDecoder
     private final Set<Integer> registeredProtocols = new HashSet<>();
     private final int maxIncompleteLeiosBytes;
     /** The connection's LeiosFetch agent, told of each LeiosFetch segment received; null on other connections. */
-    private final LeiosFetchSegmentObserver leiosFetchAgent;
+    private final LeiosFetchSegmentObserver leiosFetchObserver;
 
     public MiniProtoStreamingByteToMessageDecoder(Agent... agents) {
         this(MAX_INCOMPLETE_LEIOS_BYTES, agents);
@@ -38,13 +38,13 @@ public class MiniProtoStreamingByteToMessageDecoder
     MiniProtoStreamingByteToMessageDecoder(int maxIncompleteLeiosBytes, Agent... agents) {
         this.maxIncompleteLeiosBytes = maxIncompleteLeiosBytes;
         registeredProtocols.add(0); //handshake
-        LeiosFetchSegmentObserver fetchAgent = null;
+        LeiosFetchSegmentObserver observer = null;
         for (Agent agent: agents) {
             registeredProtocols.add(agent.getProtocolId());
-            if (agent instanceof LeiosFetchSegmentObserver leiosFetch)
-                fetchAgent = leiosFetch;
+            if (agent instanceof LeiosFetchSegmentObserver segmentObserver)
+                observer = segmentObserver;
         }
-        this.leiosFetchAgent = fetchAgent;
+        this.leiosFetchObserver = observer;
     }
 
     /** A Leios protocol holding this many bytes without a complete CBOR item is malformed. */
@@ -79,8 +79,8 @@ public class MiniProtoStreamingByteToMessageDecoder
             CborFrameStream stream = streams.computeIfAbsent(streamKey, k -> new CborFrameStream(!leios));
             stream.append(payload);
             if (protocol == LeiosProtocolConstants.LEIOS_FETCH_PROTOCOL_ID && responder && payloadLen > 0
-                    && leiosFetchAgent != null)
-                leiosFetchAgent.segmentReceived(ctx.channel()); //progress of a reply that may span many segments
+                    && leiosFetchObserver != null)
+                leiosFetchObserver.segmentReceived(ctx.channel()); //progress of a reply that may span many segments
             stream.frame(protocol, timestamp, out);
             if (stream.remaining() == 0 && !registeredProtocols.contains(protocol))
                 streams.remove(streamKey); //no agent handles it: keep nothing for it
