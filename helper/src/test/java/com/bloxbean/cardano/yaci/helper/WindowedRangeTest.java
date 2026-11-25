@@ -505,7 +505,7 @@ class WindowedRangeTest {
         aChainSwitchInTheMutableZone(message -> message.tag() == 0);
     }
 
-    /** k = 4, to = 12 (F = 8): when {@code when} first holds for a ChainSync message, the peer switches to a fork at 9. */
+    /** k = 4, to = 12 (F = 8): when {@code when} first holds for a ChainSync message, the peer forks at 9. */
     private void aChainSwitchInTheMutableZone(java.util.function.Predicate<FakeRangePeer.Received> when)
             throws Exception {
         List<RangeTestBlock> a = chain(12);

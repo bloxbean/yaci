@@ -69,7 +69,8 @@ record RangeTestBlock(Point point, long blockNo, String prevHash, byte[] blockBy
         Array header = (Array) main.getDataItems().get(0);
         header.getDataItems().set(1, new ByteString(HexUtil.decodeHexString(prevHash)));
         Array consensus = (Array) header.getDataItems().get(3);
-        consensus.getDataItems().set(0, new Array().add(new UnsignedInteger(epoch)).add(new UnsignedInteger(slotInEpoch)));
+        consensus.getDataItems().set(0,
+                new Array().add(new UnsignedInteger(epoch)).add(new UnsignedInteger(slotInEpoch)));
         consensus.getDataItems().set(2, new Array().add(new UnsignedInteger(BigInteger.valueOf(difficulty))));
         byte[] blockBytes = CborSerializationUtil.serialize(envelope);
         ByronMainBlock parsed = ByronBlockSerializer.INSTANCE.deserialize(blockBytes);

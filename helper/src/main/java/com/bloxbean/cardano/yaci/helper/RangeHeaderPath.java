@@ -12,8 +12,7 @@ import java.util.Objects;
  *   <li>Each header must extend the path (its parent is the path's last block), and must not pass {@code to}: no
  *       higher block number, no later slot, and at {@code to}'s slot only {@code to} itself or the Byron
  *       epoch-boundary block that shares it. Anything else means the peer has left {@code to}'s chain.</li>
- *   <li><b>Final zone</b>, block number at or below {@code F = to.blockNo − k}: such a header can be windowed at once.
- *   </li>
+ *   <li><b>Final zone</b>, block number at or below {@code F = to.blockNo − k}: windowed at once.</li>
  *   <li><b>Mutable zone</b>, above {@code F}: held until the path reaches {@code to}'s hash. At most k + 2 such
  *       headers; a zone that needs more goes to D4c.</li>
  *   <li>{@link #headersWanted()} keeps requests from passing {@code to}: never more than the blocks left before it,

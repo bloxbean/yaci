@@ -54,7 +54,8 @@ public class BlockRangeSync {
         this.host = host;
         this.port = port;
         this.protocolMagic = protocolMagic;
-        this.rangeSettings = leiosConfig != null && leiosConfig.isOneConnection() ? RangeSettings.of(leiosConfig) : null;
+        this.rangeSettings = leiosConfig != null && leiosConfig.isOneConnection()
+                ? RangeSettings.of(leiosConfig) : null;
 
         EbAnnouncementCache cache = new EbAnnouncementCache();
         this.control = new SyncControl<>(leiosConfig, cache,

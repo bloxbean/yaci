@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *       {@code FindIntersect([start])}. Windowed only if both are on the peer's selected chain and
  *       {@code start.slot < to.slot}, or they are the same point. Anything else goes to D4c.</li>
  *   <li><b>Anchor</b> ({@code ANCHOR_TO}, {@code ANCHOR_FROM}): internal {@code [to, to]} gives {@code to.blockNo},
- *       so the final zone {@code F = to.blockNo − k}; internal {@code [from, from]} gives {@code from}'s block number.
+ *       so the final zone {@code F = to.blockNo − k}; internal {@code [from, from]} gives {@code from}'s number.
  *       {@code NoBlocks}, a wrong block or a parse error sends the whole range to D4c.</li>
  *   <li><b>Publish {@code from}</b> at once if it is in the final zone; otherwise it heads the mutable zone and is
  *       fetched again in its window once the zone is verified.</li>
