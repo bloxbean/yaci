@@ -267,6 +267,22 @@ class WindowedRangeTest {
     }
 
     @Test
+    void aForkWhoseOlderPredecessorWasCollectedGivesTodaysNoBlocks() throws Exception {
+        List<RangeTestBlock> a = chain(10);
+        List<RangeTestBlock> fork = extend(a.get(5), 7, 3, 1, 1); //7', 8', 9' after block 6
+        peer.select(a);
+        fork.subList(1, 3).forEach(peer::hold); //7' was collected: 8' no longer leads back to the chain
+        start(5, 4);
+
+        fetch(a.get(0), fork.get(2));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).containsExactly(
+                "noBlockFound " + a.get(0).point().getSlot() + " " + fork.get(2).point().getSlot());
+        assertThat(d4c()).isEqualTo(1);
+    }
+
+    @Test
     void reversedBoundsGiveTodaysNoBlocks() throws Exception {
         List<RangeTestBlock> c = chain(10);
         peer.select(c);
@@ -508,6 +524,54 @@ class WindowedRangeTest {
         assertThat(listener.withoutDisconnects()).isEqualTo(batch(a));
         assertThat(d4c()).isEqualTo(1);
         assertThat(listener.calls).noneMatch(call -> b.subList(9, 13).stream().anyMatch(x -> call.contains(x.hash())));
+    }
+
+    @Test
+    void aHeaderStreamThatParksBeforeToGoesToTodaysPath() throws Exception {
+        List<RangeTestBlock> a = chain(12);
+        peer.select(a);
+        peer.onMessage = message -> { //after classification the peer rolls back to 9: to (12) stays held
+            if (message.protocol() == 2 && message.tag() == 0 && peer.received(2, 0).size() == 1)
+                peer.select(a.subList(0, 9));
+        };
+        start(4, 3);
+
+        fetch(a.get(0), a.get(11));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(a));
+        assertThat(d4c()).isEqualTo(1);
+    }
+
+    @Test
+    void withKAt2160AndToAtTheTipTheMutableZoneVerifiesAndCompletes() throws Exception {
+        List<RangeTestBlock> c = chain(2_300);
+        peer.select(c);
+        start(2_160, 100);
+
+        fetch(c.get(0), c.get(2_299));
+        waitUntil(listener::ended, 60_000);
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        assertThat(d4c()).isZero();
+    }
+
+    @Test
+    void aConnectionLossBeforeTheFirstBlockDeliversFromOnceWithOneBatchStarted() throws Exception {
+        List<RangeTestBlock> c = chain(12);
+        peer.select(c);
+        //the internal [from, from] is cut before its block: nothing was delivered, so the range starts over
+        peer.rangeHook = (connection, number, path) -> number == 2
+                ? new FakeRangePeer.Reply(List.of(), FakeRangePeer.Ending.CLOSE)
+                : new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
+        start(3, 4);
+
+        fetch(c.get(0), c.get(11));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        assertThat(d4c()).isZero();
+        assertThat(ranges(2).get(1)).containsExactly(c.get(0).point(), c.get(0).point()); //from, anchored again
     }
 
     // ---- Byron ----
