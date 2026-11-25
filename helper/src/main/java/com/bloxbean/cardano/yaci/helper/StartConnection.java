@@ -3,6 +3,7 @@ package com.bloxbean.cardano.yaci.helper;
 import com.bloxbean.cardano.yaci.core.network.ConnectionPolicy;
 import com.bloxbean.cardano.yaci.core.network.NodeClientConfig;
 import com.bloxbean.cardano.yaci.core.network.NodeClientException;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
@@ -13,12 +14,13 @@ import lombok.extern.slf4j.Slf4j;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -26,23 +28,23 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * The connection lifecycle of one windowed start (ADR 0018 D1, D3, D4c), on the start's own pinned event loop: one
  * single thread, created with the start and shut down when it retires. Every connection of the start registers on it,
  * and every lifecycle step runs on it: opening a link, the connect and handshake outcomes, a close, the reconnect, the
- * private replacement and its promotion, retirement. So does every listener callback (C1), with one exception kept
- * from today: the notification a connection reports while {@link #start} is connecting runs on the starting thread.
+ * private replacement and its promotion, retirement. The one exception kept from today: the notification a
+ * connection reports while {@link #start} is still connecting runs on the starting thread.
  * <ul>
  *   <li><b>Connecting</b> follows {@link NodeClientConfig} as {@code Session} does ({@link ConnectionPolicy}, ADR
- *       0002): a cycle tries each address candidate (resolved off the loop), binding the local address if set, with
- *       its fallback; after a failed cycle the next follows the retry delay while the policy allows one, else the
- *       start ends. A refused handshake, or none within the handshake timeout, is a failed cycle too. After the close
- *       of an accepted link a new cycle starts at once.</li>
+ *       0002): a cycle resolves its address candidates and local bind address off the loop, then tries each
+ *       candidate in turn, with the local bind fallback. A failed connect, a refused handshake, or none within the
+ *       handshake timeout moves on to the next candidate; after the last, the next cycle follows the retry delay while
+ *       the policy allows one, else the start ends. After the close of an accepted link a new cycle starts at
+ *       once.</li>
  *   <li><b>onDisconnect</b> is reported as today: when a connection is made (as {@code Session} reports it) and when
- *       it closes, except during a private replacement. A listener exception there goes to the channel's error
- *       handling, and the lifecycle goes on.</li>
+ *       it closes, except during a private replacement ({@link Owner#disconnected} says which).</li>
  *   <li><b>Private replacement</b> (D4c entry): the current link is closed; nothing is reported until a handshake
- *       is accepted. If none is within the promotion delay, one {@code onDisconnect} is reported then, ahead of
- *       anything the replacement delivers, and the replacement goes on.</li>
- *   <li><b>Retirement.</b> {@link #retire()} only sets the flag and posts the rest: no lock, no wait. On the loop the
- *       current link is closed (a connect or handshake in progress is cancelled with it), its close is reported
- *       (I-Stop), and the loop shuts down.</li>
+ *       is accepted. If none is within the promotion delay, or the policy gives up first, one {@code onDisconnect} is
+ *       reported, ahead of anything the replacement delivers.</li>
+ *   <li><b>Retirement.</b> {@link #retire()} only sets the flag and posts the rest: no lock, no wait. On the loop a
+ *       queued address lookup is cancelled, the current link is closed (a connect or handshake in progress with
+ *       it), its close is reported (I-Stop), and the loop shuts down.</li>
  * </ul>
  */
 @Slf4j
@@ -50,6 +52,16 @@ final class StartConnection {
     /** The lifecycle's own delays; the connect timeout, retry delay and retry limit come from the config. */
     record Timings(long promotionMillis, long handshakeTimeoutMillis) {
         static final Timings DEFAULT = new Timings(15_000, 30_000);
+    }
+
+    /** Which {@code onDisconnect} a lifecycle step reports (ADR 0018 D1, I-Stop: only a close passes retirement). */
+    enum Disconnect {
+        /** A connection was made: {@code Session} reports this one today. */
+        CONNECTION_MADE,
+        /** A connection closed. */
+        CLOSE,
+        /** A private replacement turned genuine. */
+        PROMOTED_LOSS
     }
 
     /** What the start's client does for its lifecycle. Every call is on the start's loop, except as noted. */
@@ -63,12 +75,17 @@ final class StartConnection {
         /** The current link, accepted before, closed. */
         void linkLost(RangeLink link);
 
-        /** A genuine disconnect, for the listener ({@code onDisconnect}); while starting, on the starting thread. */
-        void disconnected();
+        /** A genuine disconnect, for the listener; while starting, a connection-made one is on the starting thread. */
+        void disconnected(Disconnect kind);
     }
 
-    /** Resolves addresses: blocking DNS never runs on a start's loop. Small and bounded, shared by all starts. */
-    private static final ExecutorService RESOLVER = Executors.newFixedThreadPool(2, task -> {
+    /** One cycle's addresses, resolved off the loop: Netty must never resolve on it. */
+    record Addresses(List<SocketAddress> candidates, SocketAddress local) {
+    }
+
+    /** Resolves addresses: two threads, a bounded queue; a lookup is skipped or cancelled once its start retired. */
+    private static final ThreadPoolExecutor RESOLVER = new ThreadPoolExecutor(2, 2, 60, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(64), task -> {
         Thread thread = new Thread(task, "yaci-range-resolve");
         thread.setDaemon(true);
         return thread;
@@ -81,13 +98,16 @@ final class StartConnection {
     private final EventLoopGroup group = new NioEventLoopGroup(1, new DefaultThreadFactory("yaci-range-start"));
     private final EventLoop loop = group.next();
     private final AtomicBoolean retired = new AtomicBoolean();
-    /** The start's first outcome: null once a handshake was accepted (or the start retired), else the failure. */
+    /**
+     * The start's first outcome: null once a handshake was accepted (or the start retired), else the failure that
+     * ended it. Until it is done, a connection's start-up notification goes to the starting thread; once it is done,
+     * to the loop: one transition, so a fast reconnect never hands work to a starter that has returned.
+     */
     private final CompletableFuture<Throwable> started = new CompletableFuture<>();
-    /** While {@link #start} waits: what the loop hands to the starting thread (the start-up notification). */
     private final BlockingQueue<Runnable> startingThreadTasks = new LinkedBlockingQueue<>();
-    private volatile boolean starting = true;
     /** The current link; read by other threads (keep-alive, peer address), changed on the loop only. */
     private volatile RangeLink current;
+    private volatile Future<?> lookup;
     private int generation;
     /** Failed cycles since the last accepted handshake: the policy's retry count. */
     private long retriesUsed;
@@ -112,16 +132,19 @@ final class StartConnection {
         try {
             while (!started.isDone()) {
                 Runnable task = startingThreadTasks.poll(100, TimeUnit.MILLISECONDS);
-                if (task != null)
+                if (task == null)
+                    continue;
+                try {
                     task.run();
+                } catch (RuntimeException e) {
+                    log.warn("The start-up onDisconnect failed", e); //the start goes on, its handshake was posted
+                }
             }
         } catch (InterruptedException e) {
             log.error("Interrupted while starting: the start is retired");
             retire();
             Thread.currentThread().interrupt();
             return;
-        } finally {
-            starting = false;
         }
         Throwable failure = started.join();
         if (failure == null)
@@ -137,11 +160,6 @@ final class StartConnection {
 
     boolean isRetired() {
         return retired.get();
-    }
-
-    /** True on the start's loop. */
-    boolean inLoop() {
-        return loop.inEventLoop();
     }
 
     /** Runs {@code task} on the start's loop; false if the loop has shut down. */
@@ -176,6 +194,7 @@ final class StartConnection {
     private void retireOnLoop() {
         cancelPromotion();
         replacement = null;
+        cancelLookup();
         RangeLink link = current;
         if (link != null && link.isRegistered()) {
             //the link's own close listener, added first, reports the close before the loop goes
@@ -190,9 +209,17 @@ final class StartConnection {
         group.shutdownGracefully(0, 1, TimeUnit.SECONDS);
     }
 
-    /** The connection policy gave up: the start ends, as a {@code Session} that may not reconnect. */
+    /**
+     * The connection policy gave up: the start ends, as a {@code Session} that may not reconnect. A private
+     * replacement in progress is resolved first: its one {@code onDisconnect} is reported.
+     */
     private void end(Throwable failure) {
         log.error("The range connection gives up: the start ends", failure);
+        if (replacement != null) {
+            replacement = null;
+            cancelPromotion();
+            owner.disconnected(Disconnect.PROMOTED_LOSS);
+        }
         started.complete(failure);
         retire();
     }
@@ -219,7 +246,7 @@ final class StartConnection {
         link.cancelHandshakeTimeout();
         if (!accepted) {
             log.warn("Connection attempt {}: the handshake was refused", link.generation);
-            link.close(); //closed() fails the cycle
+            link.close(); //closed() moves on to the next candidate
             return;
         }
         //the outcome is recorded before any range or application code runs (linkUp)
@@ -227,31 +254,35 @@ final class StartConnection {
         retriesUsed = 0;
         cancelPromotion();
         replacement = null;
-        started.complete(null);
+        started.complete(null); //from here on, connections report on the loop
         owner.linkUp(link);
     }
 
     // ---- connecting ----
 
-    /** A connection cycle: resolve the candidates off the loop, then try them in order on it. */
+    /** A connection cycle: resolve the addresses off the loop, then try the candidates in turn on it. */
     private void connectCycle() {
         if (retired.get())
             return;
         try {
-            CompletableFuture.supplyAsync(this::resolvedCandidates, RESOLVER).whenComplete((candidates, error) ->
-                    execute(() -> {
-                        if (error != null)
-                            cycleFailed(error);
-                        else
-                            tryCandidate(candidates, 0, false, null);
-                    }));
+            lookup = RESOLVER.submit(() -> {
+                if (retired.get())
+                    return; //retired while queued
+                Addresses addresses;
+                try {
+                    addresses = resolve();
+                } catch (RuntimeException e) {
+                    execute(() -> cycleFailed(e));
+                    return;
+                }
+                execute(() -> tryCandidate(addresses, 0, false, null));
+            });
         } catch (RejectedExecutionException e) {
             cycleFailed(e);
         }
     }
 
-    /** The cycle's candidates, each resolved to an address: Netty must never resolve on the loop. */
-    private List<SocketAddress> resolvedCandidates() {
+    private Addresses resolve() {
         List<SocketAddress> candidates = policy.candidates();
         if (candidates == null || candidates.isEmpty())
             throw new IllegalStateException("No socket addresses available for connection");
@@ -259,42 +290,70 @@ final class StartConnection {
             if (candidate instanceof InetSocketAddress address && address.isUnresolved())
                 throw new IllegalStateException("Unable to resolve " + address.getHostString());
         }
-        return candidates;
+        SocketAddress local = policy.localBindAddress();
+        if (local instanceof InetSocketAddress address && address.isUnresolved())
+            throw new IllegalStateException("Unable to resolve the local bind host " + address.getHostString());
+        return new Addresses(candidates, local);
     }
 
-    private void tryCandidate(List<SocketAddress> candidates, int index, boolean ephemeral, Throwable lastFailure) {
+    private void cancelLookup() {
+        Future<?> pending = lookup;
+        if (pending instanceof Runnable task) {
+            pending.cancel(false);
+            RESOLVER.remove(task);
+        }
+    }
+
+    /** Tries candidate {@code index} of the cycle (from {@code ephemeral}: without the local bind address). */
+    private void tryCandidate(Addresses addresses, int index, boolean ephemeral, Throwable lastFailure) {
         if (retired.get())
             return;
-        if (index >= candidates.size()) {
+        if (index >= addresses.candidates().size()) {
             cycleFailed(lastFailure);
             return;
         }
-        SocketAddress remote = candidates.get(index);
-        SocketAddress local = ephemeral ? null : policy.localBindAddress();
+        SocketAddress remote = addresses.candidates().get(index);
+        SocketAddress local = ephemeral ? null : addresses.local();
         RangeLink link = owner.newLink(++generation);
+        link.placeInCycle(addresses, index);
         current = link;
-        link.connect(loop, remote, local, policy.config().getConnectionTimeoutMs()).addListener(connected -> {
-            if (link != current || retired.get()) {
-                link.close();
-                return;
-            }
-            if (!connected.isSuccess()) { //refused, timed out, or never registered: no close is awaited
-                current = null;
-                link.close();
-                Throwable cause = connected.cause();
-                log.warn("Connection attempt {} to {} failed: {}", link.generation, remote, String.valueOf(cause));
-                if (local != null && policy.fallsBackToEphemeral(cause))
-                    tryCandidate(candidates, index, true, cause);
-                else
-                    tryCandidate(candidates, index + 1, false, cause);
-                return;
-            }
-            link.closeFuture().addListener(closed -> closed(link));
-            if (starting)
-                startingThreadTasks.add(() -> connectionMade(link)); //today's start-up notification thread
+        ChannelFuture connecting;
+        try {
+            connecting = link.connect(loop, remote, local, policy.config().getConnectionTimeoutMs());
+        } catch (RuntimeException e) {
+            current = null;
+            tryCandidate(addresses, index + 1, false, e);
+            return;
+        }
+        connecting.addListener(outcome -> {
+            //a channel that failed to register completes elsewhere: every outcome is handled on the loop
+            if (loop.inEventLoop())
+                connectOutcome(link, outcome.isSuccess(), outcome.cause(), local);
             else
-                connectionMade(link);
+                execute(() -> connectOutcome(link, outcome.isSuccess(), outcome.cause(), local));
         });
+    }
+
+    private void connectOutcome(RangeLink link, boolean success, Throwable cause, SocketAddress local) {
+        if (link != current || retired.get()) {
+            link.close();
+            return;
+        }
+        if (!success) { //refused, timed out, or never registered: no close is awaited
+            current = null;
+            link.close();
+            log.warn("Connection attempt {} to {} failed: {}", link.generation, link.remote(), String.valueOf(cause));
+            if (local != null && policy.fallsBackToEphemeral(cause))
+                tryCandidate(link.addresses(), link.index(), true, cause);
+            else
+                tryCandidate(link.addresses(), link.index() + 1, false, cause);
+            return;
+        }
+        link.closeFuture().addListener(closed -> closed(link));
+        if (!started.isDone())
+            startingThreadTasks.add(() -> connectionMade(link)); //today's start-up notification thread
+        else
+            connectionMade(link);
     }
 
     private void cycleFailed(Throwable failure) {
@@ -316,7 +375,8 @@ final class StartConnection {
      */
     private void connectionMade(RangeLink link) {
         try {
-            report(link);
+            if (replacement == null && !retired.get())
+                owner.disconnected(Disconnect.CONNECTION_MADE);
         } finally {
             execute(() -> {
                 if (link != current || retired.get())
@@ -344,27 +404,18 @@ final class StartConnection {
         try {
             if (wasAccepted)
                 owner.linkLost(link);
-            report(link); //genuine, as today; also a retired start's close (I-Stop)
+            if (replacement == null)
+                owner.disconnected(Disconnect.CLOSE); //genuine, as today; also a retired start's close (I-Stop)
         } finally {
             if (!retired.get()) {
-                if (!wasAccepted)
-                    cycleFailed(new IllegalStateException("The connection closed without an accepted handshake"));
+                if (!wasAccepted) //refused or silent: the cycle goes on with its next candidate
+                    tryCandidate(link.addresses(), link.index() + 1, false,
+                            new IllegalStateException("The connection closed without an accepted handshake"));
                 else if (replacement != null || policy.config().isAutoReconnect())
                     connectCycle();
                 else
                     end(new IllegalStateException("The connection closed, and autoReconnect is off"));
             }
-        }
-    }
-
-    /** {@code onDisconnect} for the listener, unless a private replacement is in progress. */
-    private void report(RangeLink link) {
-        if (replacement != null)
-            return;
-        try {
-            owner.disconnected();
-        } catch (Exception e) {
-            link.fireExceptionCaught(e); //a marker's exception: the connection's channel error handling (D1)
         }
     }
 
@@ -375,15 +426,7 @@ final class StartConnection {
         replacement = null;
         log.warn("The private replacement of a range connection did not complete within {} ms",
                 timings.promotionMillis());
-        try {
-            owner.disconnected();
-        } catch (Exception e) {
-            RangeLink link = current;
-            if (link != null && link.isRegistered())
-                link.fireExceptionCaught(e);
-            else
-                log.error("onDisconnect failed between connections", e);
-        }
+        owner.disconnected(Disconnect.PROMOTED_LOSS);
     }
 
     private void cancelPromotion() {

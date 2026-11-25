@@ -8,9 +8,9 @@ import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
  * Where a range's published blocks and markers go (ADR 0018 D4 callbacks). The range decides what is published and
  * when; this decides how it reaches the listener.
  * <p>
- * Phase 2 delivers {@link #synchronous synchronously}, as today: on the calling thread, into the start's listener
- * chain ({@code CompleteBlockAssembler} and the application). Phase 3 replaces it with the in-order delivery queue
- * (D2) without changing the range.
+ * {@link #synchronous} hands each call to the start's listener chain on the calling thread: the transaction mapping,
+ * {@code CompleteBlockAssembler}, then the start's {@link DeliveryQueue}, which delivers to the application in order,
+ * off the protocol loop (D2).
  */
 interface RangeDelivery {
     void batchStarted();

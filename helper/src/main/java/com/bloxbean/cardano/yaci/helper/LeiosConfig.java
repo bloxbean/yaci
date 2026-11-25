@@ -61,7 +61,12 @@ public class LeiosConfig {
      * after a verification fault, use the single request of today. A block that fails to parse is such a fault: the
      * rest of that range uses today's request, which reports it in place. Listener callbacks are unchanged; endorser
      * blocks still come over the side connection, and {@link #endorserBlockReadAhead} is ignored. {@code fetch}
-     * throws while a range is in progress. False: everything works as before.
+     * throws while a range is in progress.
+     * <p>
+     * It also changes {@link BlockSync} and every other start, until BlockSync moves to one connection (ADR 0018 D10):
+     * each start's callbacks go through its in-order delivery queue (D2), delivered on a delivery thread, never on a
+     * connection's event loop; starts that share a listener take turns there (the gate, D1); and once a start is
+     * stopped, no new callback begins (I-Stop). False: everything works as before.
      */
     @Builder.Default
     private boolean oneConnection = Boolean.getBoolean(ONE_CONNECTION_PROPERTY);
@@ -115,6 +120,14 @@ public class LeiosConfig {
      */
     @Builder.Default
     private int headersInFlight = 2_000;
+
+    /**
+     * The block bytes a start's delivery queue holds before it pushes back (ADR 0018 D2, D5 in its simple form,
+     * {@link #oneConnection}): no further BlockFetch window is requested at this many, and today's path is held at
+     * twice as many. Default 32 MB.
+     */
+    @Builder.Default
+    private long deliveryBudgetBytes = 32L * 1024 * 1024;
 
     /**
      * @return the default settings: inline EB transactions, and halt when they cannot be had

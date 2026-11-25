@@ -40,9 +40,9 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     private final BooleanSupplier halted;
     private final StartConnection lifecycle;
     private final PeerAddress.Tracker peer;
-    private final AtomicReference<WindowedRange> range = new AtomicReference<>();
-    /** A fetch from another thread while the range's last callback runs: started when that callback returns. */
-    private final AtomicReference<WindowedRange> pending = new AtomicReference<>();
+    private final DeliveryQueue queue;
+    /** Which range is admitted, and its phase: every admission is one transition of this. */
+    private final AtomicReference<Slot> slot = new AtomicReference<>(Slot.IDLE);
     private final AtomicLong d4cRanges = new AtomicLong();
     private volatile AcceptVersion acceptedVersion;
     private volatile int lastKeepAliveResponseCookie;
@@ -52,19 +52,46 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
      * @param listener the start's listener chain, as {@code BlockfetchAgent} would call it
      * @param halted   true once that chain halted the start (a Leios halt): no more requests from then on
      */
+    /**
+     * The admitted range and its phase. {@code IDLE}: none; {@code ACTIVE}: {@code range} runs; {@code FINISHING}: its
+     * last callback is queued or running, and {@code held} is a fetch from another thread made meanwhile.
+     */
+    private record Slot(Phase phase, WindowedRange range, WindowedRange held) {
+        static final Slot IDLE = new Slot(Phase.IDLE, null, null);
+    }
+
+    private enum Phase {IDLE, ACTIVE, FINISHING}
+
+    /**
+     * @param listener the start's listener chain, as {@code BlockfetchAgent} would call it
+     * @param queue    the start's delivery queue, at the chain's end ({@link SyncControl})
+     * @param halted   true once that chain halted the start (a Leios halt): no more requests from then on
+     */
     WindowedRangeClient(String host, int port, long protocolMagic, RangeSettings settings, NodeClientConfig config,
-                        BlockfetchAgentListener listener, BooleanSupplier halted) {
-        this(host, port, protocolMagic, settings, config, listener, halted, StartConnection.Timings.DEFAULT);
+                        BlockfetchAgentListener listener, DeliveryQueue queue, BooleanSupplier halted) {
+        this(host, port, protocolMagic, settings, config, listener, queue, halted, StartConnection.Timings.DEFAULT);
     }
 
     WindowedRangeClient(String host, int port, long protocolMagic, RangeSettings settings, NodeClientConfig config,
-                        BlockfetchAgentListener listener, BooleanSupplier halted, StartConnection.Timings timings) {
+                        BlockfetchAgentListener listener, DeliveryQueue queue, BooleanSupplier halted,
+                        StartConnection.Timings timings) {
+        this(host, port, new ConnectionPolicy(host, port, config), protocolMagic, settings, listener, queue, halted,
+                timings);
+    }
+
+    WindowedRangeClient(String host, int port, ConnectionPolicy policy, long protocolMagic, RangeSettings settings,
+                        BlockfetchAgentListener listener, DeliveryQueue queue, BooleanSupplier halted,
+                        StartConnection.Timings timings) {
+        policy.validate(); //a configuration that can never connect fails the start now
         this.versionTable = N2NVersionTableConstant.v4AndAbove(protocolMagic);
         this.settings = settings;
         this.delivery = RangeDelivery.synchronous(listener);
+        this.queue = queue;
         this.halted = halted;
         this.peer = new PeerAddress.Tracker(host, port);
-        this.lifecycle = new StartConnection(new ConnectionPolicy(host, port, config), this, timings);
+        this.lifecycle = new StartConnection(policy, this, timings);
+        queue.afterTerminal(this::terminalDelivered);
+        queue.markerFailure(this::markerFailed);
     }
 
     // ---- RangeClient ----
@@ -77,36 +104,40 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     }
 
     /**
-     * Starts a range on the start's loop. Fails fast if the start is retired, or a range is still in progress. While
-     * the range's last callback ({@code batchDone} or {@code noBlockFound}) runs, a fetch from inside it starts the
-     * next range at once; one from another thread is held and starts when that callback returns, unless the
-     * callback fetched one itself (the delivering listener's fetch wins), as today's fetch there would be served.
+     * Starts a range on the start's loop, or fails fast: when the start is retired, or a range is still in progress.
+     * While the range's last callback ({@code batchDone} or {@code noBlockFound}) is queued or running, a fetch from
+     * inside that callback starts the next range at once (it wins); one from another thread is held, and starts
+     * when the callback returns, unless the callback fetched first. A second such fetch is refused.
      */
     @Override
     public void fetch(Point from, Point to) {
         if (lifecycle.isRetired())
             throw new IllegalStateException("fetch() should be called after start()");
-        WindowedRange previous = range.get();
         WindowedRange next = new WindowedRange(from, to, settings,
                 new RangePublisher(delivery, this::stopped, this::markerFailed), this);
-        if (previous == null || previous.isOver() || (previous.isFinishing() && lifecycle.inLoop())) {
-            admit(previous, next);
-        } else if (previous.isFinishing()) {
-            if (!pending.compareAndSet(null, next))
-                throw new IllegalStateException("A range is in progress: " + previous.state());
-            if (previous.isOver() && pending.compareAndSet(next, null)) //its callback returned meanwhile
-                admit(previous, next);
-        } else {
-            throw new IllegalStateException("A range is in progress: " + previous.state());
+        while (true) {
+            Slot now = slot.get();
+            boolean own = now.phase() == Phase.FINISHING && queue.inTerminalCallback();
+            if (now.phase() == Phase.IDLE || own) {
+                if (slot.compareAndSet(now, new Slot(Phase.ACTIVE, next, null))) {
+                    if (now.held() != null)
+                        log.warn("A fetch made while the last range ended is dropped: the listener fetched first");
+                    begin(next);
+                    return;
+                }
+            } else if (now.phase() == Phase.FINISHING && now.held() == null) {
+                if (slot.compareAndSet(now, new Slot(Phase.FINISHING, now.range(), next)))
+                    return; //started by terminalDelivered
+            } else {
+                throw new IllegalStateException("A range is in progress");
+            }
         }
     }
 
-    /** Makes {@code next} the range and starts it on the loop. */
-    private void admit(WindowedRange previous, WindowedRange next) {
-        if (!range.compareAndSet(previous, next))
-            throw new IllegalStateException("A range is in progress");
+    /** Starts an admitted range on the loop. */
+    private void begin(WindowedRange next) {
         if (!lifecycle.execute(() -> drive(next))) {
-            range.compareAndSet(next, previous);
+            slot.compareAndSet(slot.get(), Slot.IDLE);
             throw new IllegalStateException("fetch() should be called after start()");
         }
     }
@@ -114,8 +145,23 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     /** On the loop: start {@code next} now if a connection is up; else the next accepted handshake starts it. */
     private void drive(WindowedRange next) {
         RangeLink link = lifecycle.current();
-        if (range.get() == next && link != null && link.accepted && active() == next)
+        if (link != null && link.accepted && active() == next)
             next.connected(link);
+    }
+
+    /** The delivery thread, after a range's last callback returned: the range is over, or a held fetch starts. */
+    private void terminalDelivered() {
+        while (true) {
+            Slot now = slot.get();
+            if (now.phase() != Phase.FINISHING)
+                return; //the callback fetched the next range itself
+            Slot after = now.held() != null ? new Slot(Phase.ACTIVE, now.held(), null) : Slot.IDLE;
+            if (slot.compareAndSet(now, after)) {
+                if (now.held() != null && !lifecycle.execute(() -> drive(now.held())))
+                    slot.compareAndSet(after, Slot.IDLE);
+                return;
+            }
+        }
     }
 
     /** Retires the start at once; its connection closes on the start's loop (D1, I-Stop). Never waits. */
@@ -208,21 +254,33 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     }
 
     @Override
-    public void disconnected() {
-        delivery.disconnected();
+    public void disconnected(StartConnection.Disconnect kind) {
+        if (kind == StartConnection.Disconnect.CLOSE)
+            delivery.disconnected(); //a close passes retirement (I-Stop)
+        else
+            DeliveryQueue.notAClose(delivery::disconnected);
     }
 
     // ---- WindowedRange.Connection ----
 
     @Override
-    public void finished(WindowedRange ended) {
-        WindowedRange held = pending.getAndSet(null);
-        if (held == null)
-            return;
-        if (range.get() == ended && !lifecycle.isRetired())
-            admit(ended, held);
-        else
-            log.warn("A fetch made while the last range ended is dropped: the listener started another range");
+    public void finishing(WindowedRange ended) {
+        Slot now = slot.get();
+        if (now.phase() == Phase.ACTIVE && now.range() == ended)
+            slot.compareAndSet(now, new Slot(Phase.FINISHING, ended, null));
+    }
+
+    @Override
+    public boolean hasRoom() {
+        return queue.hasRoom();
+    }
+
+    @Override
+    public void whenRoom(WindowedRange waiting) {
+        queue.whenRoom(() -> lifecycle.execute(() -> {
+            if (active() == waiting)
+                waiting.roomAgain();
+        }));
     }
 
     @Override
@@ -250,7 +308,7 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
 
     /** The range to drive, or null: none, or the start is stopped (then the range is frozen here). */
     private WindowedRange active() {
-        WindowedRange current = range.get();
+        WindowedRange current = slot.get().range();
         if (current != null && stopped()) {
             current.stop();
             return null;

@@ -55,8 +55,6 @@ final class WindowedRange {
         /** Waiting for the fresh connection of D4c. */
         D4C_ENTRY,
         D4C,
-        /** Its last callback ({@code batchDone} or {@code noBlockFound}) is running: only it may fetch the next. */
-        FINISHING,
         DONE,
         STOPPED
     }
@@ -66,8 +64,14 @@ final class WindowedRange {
         /** D4c entry: retire the connection privately; {@link #connected(RangeLink)} follows on the fresh one. */
         void replaceForD4c();
 
-        /** The range's last callback returned: a fetch held meanwhile may start. */
-        void finished(WindowedRange range);
+        /** The range is about to queue its last callback ({@code batchDone} or {@code noBlockFound}). */
+        void finishing(WindowedRange range);
+
+        /** True while the start's delivery queue has room for another window (D5, C6). */
+        boolean hasRoom();
+
+        /** Calls {@link #roomAgain()} on the loop once the delivery queue has room again. */
+        void whenRoom(WindowedRange range);
     }
 
     private final Point from;
@@ -112,21 +116,16 @@ final class WindowedRange {
         return state;
     }
 
-    /** True once the range ended: delivered, answered {@code NoBlocks}, or stopped. */
+    /** True once the range ended: its last callback queued, or stopped. */
     boolean isFinished() {
-        State now = state;
-        return now == State.FINISHING || now == State.DONE || now == State.STOPPED;
-    }
-
-    /** True once the range ended and its last callback returned. */
-    boolean isOver() {
         State now = state;
         return now == State.DONE || now == State.STOPPED;
     }
 
-    /** True while the range's last callback runs. */
-    boolean isFinishing() {
-        return state == State.FINISHING;
+    /** The delivery queue has room again: request the windows that waited for it. On the loop. */
+    void roomAgain() {
+        if (state == State.STREAM && live())
+            pumpWindows();
     }
 
     // ---- connection events ----
@@ -394,12 +393,17 @@ final class WindowedRange {
     }
 
     /**
-     * Requests windows while fewer than {@link RangeSettings#windowsInFlight()} are. With none in flight, any window
+     * Requests windows while fewer than {@link RangeSettings#windowsInFlight()} are, and the delivery queue has room
+     * (a slow or gated listener stops windows; reads, keep-alive and the rest go on). With none in flight, any window
      * the headers allow goes at once; behind one in flight, only a full window, so that the peer always has a full
      * window of work queued behind the one it is sending (a small one would leave it idle for a round trip).
      */
     private void pumpWindows() {
         while (windowsInFlight < settings.windowsInFlight()) {
+            if (!connection.hasRoom()) {
+                connection.whenRoom(this);
+                return;
+            }
             List<RangeHeader> headers = path.takeWindow(byronBlockBytes(), windowsInFlight > 0);
             if (headers.isEmpty())
                 return;
@@ -531,13 +535,9 @@ final class WindowedRange {
             public void noBlocks() {
                 if (!live(gen))
                     return;
-                state = State.FINISHING;
-                try {
-                    publisher.noBlockFound(d4cFrom, to);
-                } finally {
-                    state = State.DONE;
-                    connection.finished(WindowedRange.this);
-                }
+                state = State.DONE;
+                connection.finishing(WindowedRange.this);
+                publisher.noBlockFound(d4cFrom, to);
             }
         });
     }
@@ -545,16 +545,12 @@ final class WindowedRange {
     // ---- common ----
 
     private void finish() {
-        state = State.FINISHING;
+        state = State.DONE;
         if (log.isDebugEnabled())
             log.debug("Range {} .. {} done: {} windows, {} blocks of {} bytes, {} header bytes", from, to, windows,
                     blocksReceived, blockBytesReceived, headerBytesReceived);
-        try {
-            publisher.batchDone(); //last: the listener may fetch the next range from inside it
-        } finally {
-            state = State.DONE;
-            connection.finished(this);
-        }
+        connection.finishing(this);
+        publisher.batchDone(); //queued: the listener may fetch the next range from inside it
     }
 
     /** Abandons everything in flight: later replies of this generation are ignored. */

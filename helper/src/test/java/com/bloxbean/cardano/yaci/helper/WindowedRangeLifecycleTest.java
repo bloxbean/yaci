@@ -43,19 +43,32 @@ class WindowedRangeLifecycleTest {
         peer.close();
     }
 
+    /**
+     * A windowed client as SyncControl builds one, without CompleteBlockAssembler: its delivery queue in front of
+     * {@code app}, retired with the client.
+     */
+    static WindowedRangeClient windowedClient(String host, int port,
+                                              com.bloxbean.cardano.yaci.core.network.NodeClientConfig config,
+                                              com.bloxbean.cardano.yaci.helper.listener.BlockChainDataListener app,
+                                              StartConnection.Timings timings, long budget) {
+        WindowedRangeClient[] self = new WindowedRangeClient[1];
+        DeliveryQueue queue = new DeliveryQueue(app, () -> self[0] != null && !self[0].isRunning(), budget);
+        self[0] = new WindowedRangeClient(host, port, FakeRangePeer.MAGIC, RangeSettings.of(3, 4, 2L * 1024 * 1024),
+                config, new BlockFetchAgentListenerAdapter(queue), queue, () -> false, timings);
+        return self[0];
+    }
+
     /** A windowed client with short reconnect and promotion delays (no CompleteBlockAssembler in front). */
     private void startClient(long promotionMillis) {
         newClient(promotionMillis, HANDSHAKE_TIMEOUT_MILLIS);
-        client.start();
+        DeliveryQueue.startingOnThisThread(client::start); //as SyncControl starts it
     }
 
     private void newClient(long promotionMillis, long handshakeTimeoutMillis) {
-        client = new WindowedRangeClient("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
-                RangeSettings.of(3, 4, 2L * 1024 * 1024),
+        client = windowedClient("127.0.0.1", peer.port(),
                 com.bloxbean.cardano.yaci.core.network.NodeClientConfig.builder()
                         .initialRetryDelayMs((int) RECONNECT_MILLIS).build(),
-                new BlockFetchAgentListenerAdapter(listener), () -> false,
-                new StartConnection.Timings(promotionMillis, handshakeTimeoutMillis));
+                listener, new StartConnection.Timings(promotionMillis, handshakeTimeoutMillis), 32L << 20);
     }
 
     /** The window holding block 9 gets block 10 in its place: a verification fault, so D4c. */
@@ -320,9 +333,8 @@ class WindowedRangeLifecycleTest {
 
     private WindowedRangeClient client(com.bloxbean.cardano.yaci.core.network.NodeClientConfig config,
                                        long handshakeTimeoutMillis) {
-        return new WindowedRangeClient("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
-                RangeSettings.of(3, 4, 2L * 1024 * 1024), config, new BlockFetchAgentListenerAdapter(listener),
-                () -> false, new StartConnection.Timings(15_000, handshakeTimeoutMillis));
+        return windowedClient("127.0.0.1", peer.port(), config, listener,
+                new StartConnection.Timings(15_000, handshakeTimeoutMillis), 32L << 20);
     }
 
     @Test
@@ -366,7 +378,7 @@ class WindowedRangeLifecycleTest {
             }
         };
         client = client(com.bloxbean.cardano.yaci.core.network.NodeClientConfig.defaultConfig(), 300);
-        client.start();
+        DeliveryQueue.startingOnThisThread(client::start);
         assertThat(client.isRunning()).isTrue();
         assertThat(peer.connections.get()).as("no timeout was charged for the callback").isEqualTo(1);
         client.shutdown();
@@ -380,11 +392,10 @@ class WindowedRangeLifecycleTest {
                 if (call.equals("disconnect"))
                     holder[0].shutdown(); //stopped from inside the start-up notification
             };
-            holder[0] = new WindowedRangeClient("127.0.0.1", quiet.port(), FakeRangePeer.MAGIC,
-                    RangeSettings.of(3, 4, 2L * 1024 * 1024),
-                    com.bloxbean.cardano.yaci.core.network.NodeClientConfig.defaultConfig(),
-                    new BlockFetchAgentListenerAdapter(stopping), () -> false, StartConnection.Timings.DEFAULT);
-            holder[0].start();
+            holder[0] = windowedClient("127.0.0.1", quiet.port(),
+                    com.bloxbean.cardano.yaci.core.network.NodeClientConfig.defaultConfig(), stopping,
+                    StartConnection.Timings.DEFAULT, 32L << 20);
+            DeliveryQueue.startingOnThisThread(holder[0]::start); //as SyncControl starts it
             waitUntil(() -> holder[0].lifecycle().isTerminated(), 10_000);
             assertThat(quiet.received(0, 0)).as("no version proposal after the stop").isEmpty();
         } finally {
@@ -417,9 +428,8 @@ class WindowedRangeLifecycleTest {
     void whenThePolicyGivesUpTheStartEndsAndTheFailureIsThrown() {
         var config = com.bloxbean.cardano.yaci.core.network.NodeClientConfig.builder()
                 .maxRetryAttempts(1).initialRetryDelayMs(100).propagateStartupFailure(true).build();
-        client = new WindowedRangeClient("no-such-host.invalid", 3001, FakeRangePeer.MAGIC,
-                RangeSettings.of(3, 4, 2L * 1024 * 1024), config, new BlockFetchAgentListenerAdapter(listener),
-                () -> false, StartConnection.Timings.DEFAULT);
+        client = windowedClient("no-such-host.invalid", 3001, config, listener, StartConnection.Timings.DEFAULT,
+                32L << 20);
 
         org.assertj.core.api.Assertions.assertThatThrownBy(client::start)
                 .isInstanceOf(com.bloxbean.cardano.yaci.core.network.NodeClientException.class);

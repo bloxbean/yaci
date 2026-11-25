@@ -81,7 +81,7 @@ final class RangePublisher {
         if (retired.getAsBoolean())
             return; //stopped from inside batchStarted
         try {
-            delivery.block(block);
+            DeliveryQueue.withBlockBytes(block.bytes(), () -> delivery.block(block)); //kept for its onParsingError
         } catch (Exception e) { //checked too: a listener may throw one undeclared
             log.error("Error in delivering block {}", block.header().point(), e);
             try {

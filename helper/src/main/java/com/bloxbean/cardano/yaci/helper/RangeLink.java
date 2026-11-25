@@ -38,12 +38,32 @@ final class RangeLink {
     private final Agent<?>[] agents = {keepAlive, blockfetch, chainSync};
     private Channel channel;
     private ScheduledFuture<?> handshakeTimeout;
+    /** The connection cycle this link belongs to, and its candidate: a pre-accept close moves on to the next. */
+    private StartConnection.Addresses addresses;
+    private int index;
     /** True from this connection's accepted handshake until it closes. */
     volatile boolean accepted;
 
     RangeLink(int generation, VersionTable versionTable) {
         this.generation = generation;
         this.handshake = new HandshakeAgent(versionTable);
+    }
+
+    void placeInCycle(StartConnection.Addresses addresses, int index) {
+        this.addresses = addresses;
+        this.index = index;
+    }
+
+    StartConnection.Addresses addresses() {
+        return addresses;
+    }
+
+    int index() {
+        return index;
+    }
+
+    SocketAddress remote() {
+        return addresses.candidates().get(index);
     }
 
     /** Starts connecting to {@code remote}, from {@code local} if not null, on {@code loop}. */

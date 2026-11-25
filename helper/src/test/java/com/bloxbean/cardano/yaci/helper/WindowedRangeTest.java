@@ -932,7 +932,7 @@ class WindowedRangeTest {
     }
 
     @Test
-    void aListenerExceptionOnFromThenAConnectionLossDeliversFromAgainAsToday() throws Exception {
+    void aListenerExceptionOnFromThenAConnectionLossDoesNotDeliverItAgain() throws Exception {
         List<RangeTestBlock> c = chain(12);
         peer.select(c);
         listener.throwOnBlock = c.get(0).hash();
@@ -947,8 +947,10 @@ class WindowedRangeTest {
         fetch(c.get(0), c.get(11));
         awaitEnd();
 
+        //from was queued before the loss: it is not fetched or delivered again (the resume position is the last
+        //queued block); its listener exception is its onParsingError, in its place
         List<String> expected = new ArrayList<>(List.of("batchStarted", "block " + c.get(0).hash(), "parsingError"));
-        expected.addAll(blocks(c));
+        expected.addAll(blocks(c.subList(1, c.size())));
         expected.add("batchDone");
         assertThat(listener.withoutDisconnects()).isEqualTo(expected);
         assertThat(d4c()).isZero();
@@ -1016,33 +1018,22 @@ class WindowedRangeTest {
     }
 
     @Test
-    void aStopInsideTheOnBlockOfAFinalZoneFromWritesNothingMore() throws Exception {
-        List<RangeTestBlock> c = chain(20);
+    void aStopInsideOnBlockEndsTheRangeNothingNewIsWrittenOrDelivered() throws Exception {
+        List<RangeTestBlock> c = chain(400);
         peer.select(c);
-        stopOnBlock(c.get(0));
-        start(3, 4); //from (1) is in the final zone: published by its anchor, before the headers are asked for
+        stopOnBlock(c.get(9));
+        start(3, 4);
 
-        fetch(c.get(0), c.get(19));
-        waitUntil(() -> listener.calls.contains("block " + c.get(0).hash()), 20_000);
-        Thread.sleep(500);
+        fetch(c.get(0), c.get(399));
+        waitUntil(() -> listener.calls.contains("block " + c.get(9).hash()), 20_000);
+        Thread.sleep(300); //requests the loop wrote before it saw the stop may still be on the wire
+        long written = peer.received.stream().filter(r -> r.protocol() == 2 || r.protocol() == 3).count();
+        Thread.sleep(700);
 
-        assertThat(peer.received(2, 0)).as("no RequestNext after the stop").isEmpty();
-        assertThat(ranges(1)).as("the two anchors only").hasSize(2);
-    }
-
-    @Test
-    void aStopInsideTheOnBlockOfAHeldFromWritesNoWindow() throws Exception {
-        List<RangeTestBlock> c = chain(10);
-        peer.select(c);
-        stopOnBlock(c.get(0));
-        start(2160, 100); //from is in the mutable zone: published when the headers reach to
-
-        fetch(c.get(0), c.get(9));
-        waitUntil(() -> listener.calls.contains("block " + c.get(0).hash()), 20_000);
-        Thread.sleep(500);
-
-        assertThat(ranges(1)).as("the two anchors only: no window after the stop").hasSize(2);
-        assertThat(listener.withoutDisconnects()).containsExactly("batchStarted", "block " + c.get(0).hash());
+        assertThat(peer.received.stream().filter(r -> r.protocol() == 2 || r.protocol() == 3).count())
+                .as("nothing written after the stop").isEqualTo(written);
+        assertThat(listener.withoutDisconnects()).last().isEqualTo("block " + c.get(9).hash());
+        assertThat(sync.isRunning()).isFalse();
     }
 
     private void stopOnBlock(RangeTestBlock block) {

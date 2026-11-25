@@ -1,0 +1,269 @@
+package com.bloxbean.cardano.yaci.helper;
+
+import com.bloxbean.cardano.yaci.core.network.ConnectionPolicy;
+import com.bloxbean.cardano.yaci.core.network.NodeClientConfig;
+import com.bloxbean.cardano.yaci.helper.listener.BlockFetchAgentListenerAdapter;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static com.bloxbean.cardano.yaci.helper.EndorserBlockResolverTest.waitUntil;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * The per-start delivery queue, its gate as deferral, admission, and the lifecycle fixes that go with them
+ * (ADR 0018 D1, D2; review round 4).
+ */
+class DeliveryQueueTest {
+    private FakeRangePeer peer;
+    private RangeRecorder listener;
+    private BlockRangeSync sync;
+    private final List<AutoCloseable> closing = new ArrayList<>();
+
+    @BeforeEach
+    void setUp() throws Exception {
+        peer = new FakeRangePeer();
+        listener = new RangeRecorder();
+    }
+
+    @AfterEach
+    void tearDown() throws Exception {
+        if (sync != null)
+            sync.stop();
+        for (AutoCloseable c : closing)
+            c.close();
+        peer.close();
+    }
+
+    private BlockRangeSync windowed(LeiosConfig.LeiosConfigBuilder config) {
+        return new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC, config.oneConnection(true).build());
+    }
+
+    private static List<String> batch(List<RangeTestBlock> blocks) {
+        List<String> calls = new ArrayList<>(List.of("batchStarted"));
+        blocks.forEach(b -> calls.add("block " + b.hash()));
+        calls.add("batchDone");
+        return calls;
+    }
+
+    @Test
+    void aPreAcceptCloseDuringTheBatchDoneToStartSyncHandoffDoesNotDeadlock() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(10);
+        peer.select(c);
+        peer.closeBeforeHandshake.add(2); //BlockSync's first connection closes before its handshake
+        BlockSync[] tip = new BlockSync[1];
+        CountDownLatch handedOver = new CountDownLatch(1);
+        AtomicBoolean once = new AtomicBoolean();
+        listener.onCall = call -> {
+            if (call.equals("batchDone") && once.compareAndSet(false, true)) {
+                sync.stop();
+                tip[0] = new BlockSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC, c.get(5).point(),
+                        LeiosConfig.builder().oneConnection(true).build());
+                tip[0].startSync(c.get(5).point(), listener); //waits here for the new handshake, holding the gate
+                listener.calls.add("exit batchDone");
+                handedOver.countDown();
+            }
+        };
+        sync = windowed(LeiosConfig.builder().securityParameter(3).windowBlocks(4));
+        sync.start(listener);
+        closing.add(() -> {
+            if (tip[0] != null)
+                tip[0].stop();
+        });
+
+        sync.fetch(c.get(0).point(), c.get(9).point());
+
+        assertThat(handedOver.await(30, TimeUnit.SECONDS)).as("startSync returned inside batchDone").isTrue();
+        waitUntil(() -> listener.calls.contains("intersactFound"), 20_000);
+        assertThat(listener.calls.indexOf("intersactFound")).isGreaterThan(listener.calls.indexOf("exit batchDone"));
+    }
+
+    @Test
+    void aReconnectRightAfterTheFirstHandshakeIsReportedOnTheLoopNotToTheReturnedStarter() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(5);
+        peer.select(c);
+        peer.closeAfterHandshake.add(1);
+        sync = windowed(LeiosConfig.builder().securityParameter(3).windowBlocks(4));
+        sync.start(listener);
+
+        waitUntil(() -> peer.connections.get() == 2 && listener.count("disconnect") == 3, 20_000);
+        sync.fetch(c.get(0).point(), c.get(4).point());
+        waitUntil(listener::ended, 20_000);
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        assertThat(listener.count("disconnect")).as("start-up, close, the reconnect's").isEqualTo(3);
+    }
+
+    @Test
+    void aReplacementDuringAThrowingBlockKeepsTheBlocksParsingErrorInItsPlace() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(10);
+        peer.select(c);
+        RangeTestBlock failing = c.get(4);
+        listener.throwOnBlock = failing.hash();
+        listener.throwOnce = true;
+        AtomicBoolean once = new AtomicBoolean();
+        listener.onCall = call -> {
+            if (call.equals("block " + failing.hash()) && once.compareAndSet(false, true))
+                sync.restart(listener); //replaced from inside the block's callback, which then throws
+        };
+        sync = windowed(LeiosConfig.builder().securityParameter(3).windowBlocks(4));
+        sync.start(listener);
+
+        sync.fetch(c.get(0).point(), c.get(9).point());
+        waitUntil(() -> listener.calls.contains("parsingError"), 20_000);
+
+        List<String> after = listener.calls.subList(listener.calls.indexOf("block " + failing.hash()) + 1,
+                listener.calls.size());
+        assertThat(after.stream().filter(call -> !call.equals("disconnect")).findFirst())
+                .as("the block's error comes next; only the new start's nested start-up notification may precede it")
+                .contains("parsingError");
+        assertThat(listener.parsingErrors.get(0).getBlockCbor()).isEqualTo(failing.blockBytes());
+    }
+
+    @Test
+    void ofTwoExternalFetchesWhileBatchDoneRunsTheFirstIsHeldAndServedTheSecondRefused() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(10);
+        peer.select(c);
+        CountDownLatch inBatchDone = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean once = new AtomicBoolean();
+        listener.onCall = call -> {
+            if (call.equals("batchDone") && once.compareAndSet(false, true)) {
+                inBatchDone.countDown();
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        sync = windowed(LeiosConfig.builder().securityParameter(3).windowBlocks(4));
+        sync.start(listener);
+        sync.fetch(c.get(0).point(), c.get(9).point());
+        assertThat(inBatchDone.await(20, TimeUnit.SECONDS)).isTrue();
+
+        sync.fetch(c.get(9).point(), c.get(9).point()); //held: no exception
+        assertThatThrownBy(() -> sync.fetch(c.get(8).point(), c.get(8).point()))
+                .isInstanceOf(IllegalStateException.class);
+        release.countDown();
+        waitUntil(() -> listener.count("batchDone") == 2, 20_000);
+
+        List<String> expected = new ArrayList<>(batch(c));
+        expected.addAll(batch(List.of(c.get(9))));
+        assertThat(listener.withoutDisconnects()).isEqualTo(expected);
+    }
+
+    @Test
+    void aPromotedDisconnectsExceptionReachesTheConnectionsPipeline() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(20);
+        peer.select(c);
+        AtomicBoolean wrong = new AtomicBoolean();
+        peer.rangeHook = (connection, number, path) -> {
+            if (path.contains(c.get(8)) && wrong.compareAndSet(false, true)) //a wrong block: D4c
+                return new FakeRangePeer.Reply(List.of(c.get(9)), FakeRangePeer.Ending.BATCH_DONE);
+            return new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
+        };
+        CountDownLatch handshake = new CountDownLatch(1);
+        peer.holdHandshake = handshake;
+        WindowedRangeClient client = WindowedRangeLifecycleTest.windowedClient("127.0.0.1", peer.port(),
+                NodeClientConfig.defaultConfig(), listener, new StartConnection.Timings(1_000, 30_000), 32L << 20);
+        closing.add(client::shutdown);
+        DeliveryQueue.startingOnThisThread(client::start);
+        List<Throwable> caught = new CopyOnWriteArrayList<>();
+        listener.onCall = call -> {
+            if (call.equals("disconnect"))
+                throw new IllegalStateException("onDisconnect failed");
+        };
+
+        client.fetch(c.get(0).point(), c.get(19).point());
+        waitUntil(() -> peer.connections.get() == 2 && client.lifecycle().current() != null
+                && client.lifecycle().current().isRegistered(), 10_000);
+        client.lifecycle().current().channel().pipeline().addLast(new ChannelInboundHandlerAdapter() {
+            @Override
+            public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+                caught.add(cause);
+            }
+        });
+        waitUntil(() -> !caught.isEmpty(), 10_000); //the promotion, after 1 s
+        handshake.countDown();
+        waitUntil(listener::ended, 20_000);
+
+        assertThat(caught.get(0)).hasMessage("onDisconnect failed");
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+    }
+
+    @Test
+    void aLocalBindPortOutOfRangeFailsTheStartAtOnce() {
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
+                LeiosConfig.builder().oneConnection(true).build(),
+                NodeClientConfig.builder().localBindPort(70_000).build());
+        long began = System.nanoTime();
+
+        assertThatThrownBy(() -> sync.start(listener)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(System.nanoTime() - began).isLessThan(TimeUnit.SECONDS.toNanos(5));
+    }
+
+    @Test
+    void aRefusedHandshakeMovesOnToTheNextCandidateOfTheCycle() throws Exception {
+        FakeRangePeer refusing = new FakeRangePeer();
+        closing.add(refusing);
+        refusing.refuseHandshake.add(1);
+        peer.select(WindowedRangeTest.chain(3));
+        List<SocketAddress> candidates = List.of(new InetSocketAddress("127.0.0.1", refusing.port()),
+                new InetSocketAddress("127.0.0.1", peer.port()));
+        DeliveryQueue queue = new DeliveryQueue(listener, () -> false, 32L << 20);
+        WindowedRangeClient client = new WindowedRangeClient("127.0.0.1", peer.port(),
+                new ConnectionPolicy(() -> candidates, NodeClientConfig.defaultConfig()), FakeRangePeer.MAGIC,
+                RangeSettings.of(3, 4, 2L << 20), new BlockFetchAgentListenerAdapter(queue), queue, () -> false,
+                StartConnection.Timings.DEFAULT);
+        closing.add(client::shutdown);
+        long began = System.nanoTime();
+
+        client.start();
+
+        assertThat(System.nanoTime() - began).as("no 8 s retry delay between candidates")
+                .isLessThan(TimeUnit.SECONDS.toNanos(5));
+        assertThat(refusing.connections.get()).isEqualTo(1);
+        assertThat(peer.connections.get()).isEqualTo(1);
+    }
+
+    @Test
+    void aSlowListenerStopsWindowsWhileKeepAlivesAreStillAnswered() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(400);
+        peer.select(c);
+        listener.onCall = call -> {
+            if (call.startsWith("block")) {
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        sync = windowed(LeiosConfig.builder().securityParameter(3).windowBlocks(4).deliveryBudgetBytes(8_000));
+        sync.start(listener);
+
+        sync.fetch(c.get(0).point(), c.get(399).point());
+        Thread.sleep(1_500);
+        sync.sendKeepAliveMessage(77);
+        waitUntil(() -> sync.getLastKeepAliveResponseCookie() == 77, 2_000);
+
+        assertThat(sync.getLastKeepAliveResponseCookie()).as("answered while the listener is slow").isEqualTo(77);
+        long windows = peer.received(3, 0).size();
+        assertThat(windows).as("windows stopped at the budget").isLessThan(20);
+        assertThat(listener.calls.stream().filter(call -> call.startsWith("block")).count()).isLessThan(30);
+    }
+}

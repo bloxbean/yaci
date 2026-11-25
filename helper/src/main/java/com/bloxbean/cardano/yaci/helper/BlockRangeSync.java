@@ -111,11 +111,11 @@ public class BlockRangeSync {
      * @param blockChainDataListener
      */
     public void start(BlockChainDataListener blockChainDataListener) {
-        control.startNew(blockChainDataListener, listener -> {
+        control.startNew(blockChainDataListener, (listener, queue) -> {
             BlockFetchAgentListenerAdapter blockfetchAgentListener = new BlockFetchAgentListenerAdapter(listener);
-            if (rangeSettings != null) //a halt stops the range's requests at once (ADR 0018 D4)
+            if (rangeSettings != null && queue != null) //a halt stops the range's requests at once (ADR 0018 D4)
                 return new WindowedRangeClient(host, port, protocolMagic, rangeSettings, nodeClientConfig,
-                        blockfetchAgentListener,
+                        blockfetchAgentListener, queue,
                         listener instanceof CompleteBlockAssembler delegate ? delegate::isHalted : () -> false);
 
             BlockFetcher fetcher = new BlockFetcher(host, port, N2NVersionTableConstant.v4AndAbove(protocolMagic),

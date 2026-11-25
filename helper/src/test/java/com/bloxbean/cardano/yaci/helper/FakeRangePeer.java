@@ -94,6 +94,9 @@ final class FakeRangePeer implements AutoCloseable {
     volatile Consumer<Received> onMessage;
     volatile java.util.function.Predicate<Received> holdRange;
     final AtomicInteger pipelined = new AtomicInteger();
+    /** Connections closed by the peer when their handshake arrives, or right after accepting it. */
+    final Set<Integer> closeBeforeHandshake = ConcurrentHashMap.newKeySet();
+    final Set<Integer> closeAfterHandshake = ConcurrentHashMap.newKeySet();
     /** Connections whose handshake gets no reply at all. */
     final Set<Integer> silentHandshake = ConcurrentHashMap.newKeySet();
     /** Connections whose handshake is refused (by connection number, from 1). */
@@ -202,12 +205,16 @@ final class FakeRangePeer implements AutoCloseable {
                     hold.await();
                 if (silentHandshake.contains(message.connection()))
                     return true;
+                if (closeBeforeHandshake.contains(message.connection()))
+                    return false;
                 if (refuseHandshake.contains(message.connection()))
                     send(out, 0, new com.bloxbean.cardano.yaci.core.protocol.handshake.messages.Refuse(
                             new com.bloxbean.cardano.yaci.core.protocol.handshake.messages.ReasonVersionMismatch(
                                     List.of(14L))).serialize());
                 else
                     send(out, 0, new AcceptVersion(15, new N2NVersionData(MAGIC, false, 0, false)).serialize());
+                if (closeAfterHandshake.contains(message.connection()))
+                    return false;
             }
             case 2 -> {
                 var unreadable = unreadableChainSync;

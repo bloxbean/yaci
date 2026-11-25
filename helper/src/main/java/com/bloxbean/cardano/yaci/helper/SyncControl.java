@@ -88,6 +88,11 @@ final class SyncControl<C extends Fetcher<Block>> {
      * {@link Swap#displaced()} and {@link #start} on {@link Swap#created()}, outside the lock.
      */
     Swap<C> replace(BlockChainDataListener listener, Function<BlockChainDataListener, C> clientFactory) {
+        return replace(listener, (delegate, queue) -> clientFactory.apply(delegate));
+    }
+
+    /** As {@link #replace(BlockChainDataListener, Function)}; the factory also gets the start's queue, or null. */
+    Swap<C> replace(BlockChainDataListener listener, ClientFactory<C> clientFactory) {
         synchronized (lock) {
             Start<C> old = current;
             markRetired(old);
@@ -97,15 +102,18 @@ final class SyncControl<C extends Fetcher<Block>> {
             CompleteBlockAssembler.EndorserBlockSource source = null;
             AtomicReference<C> owner = new AtomicReference<>();
             AtomicBoolean retired = new AtomicBoolean();
-            if (config.isOneConnection() && listener != null) //ADR 0018 D1: the gate, and admission at the listener
-                listener = new GatedListener(listener, retired);
+            DeliveryQueue queue = null;
+            if (config.isOneConnection() && listener != null) { //ADR 0018 D2: the start's queue, its gate, admission
+                queue = new DeliveryQueue(listener, retired::get, config.getDeliveryBudgetBytes());
+                listener = queue;
+            }
             if (config.isInlineEndorserBlockTxs() && listener != null) {
                 source = readAhead > 0 ? pooledSource(owner) : sourceFactory.apply(owner::get);
                 delegate = new CompleteBlockAssembler(listener, cache, source,
                         config.isSkipUnavailableEndorserBlocks(), retired, this::halted, budgetMillis, pauseMillis,
                         readAhead);
             }
-            C client = clientFactory.apply(delegate != null ? delegate : listener);
+            C client = clientFactory.create(delegate != null ? delegate : listener, queue);
             owner.set(client);
             Start<C> created = new Start<>(client, delegate, source, retired);
             current = created;
@@ -128,6 +136,15 @@ final class SyncControl<C extends Fetcher<Block>> {
      * @return the new start's client
      */
     C startNew(BlockChainDataListener listener, Function<BlockChainDataListener, C> clientFactory) {
+        return startNew(listener, (delegate, queue) -> clientFactory.apply(delegate));
+    }
+
+    /** Builds a start's client from its listener chain and its delivery queue (null with oneConnection off). */
+    interface ClientFactory<C> {
+        C create(BlockChainDataListener listener, DeliveryQueue queue);
+    }
+
+    C startNew(BlockChainDataListener listener, ClientFactory<C> clientFactory) {
         Swap<C> swap = replace(listener, clientFactory);
         retire(swap.displaced()); //always: a client that is not running may still be starting or reconnecting
         start(swap.created()); //only while current; shut down again if retired while starting
@@ -161,7 +178,7 @@ final class SyncControl<C extends Fetcher<Block>> {
             start.starting = true;
         }
         try {
-            GatedListener.startingOnThisThread(start.client::start); //start-up notifications pass the gate (D1)
+            DeliveryQueue.startingOnThisThread(start.client::start); //start-up notifications: at once, as today (D1)
         } catch (RuntimeException e) {
             if (isCurrent(start))
                 throw e;
