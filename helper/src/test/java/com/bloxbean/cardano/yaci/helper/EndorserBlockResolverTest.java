@@ -81,6 +81,17 @@ class EndorserBlockResolverTest {
     }
 
     @Test
+    void theResolverReportsTheEndorserBlockTransactionsBytesAsReceivedWithTheCborFlagsOff() throws Exception {
+        Block complete = completeBlock(announcement, deadline(5_000));
+
+        long received = transactions.stream().mapToLong(tx -> tx.length).sum();
+        assertThat(complete.getTransactionBodies()).allMatch(body -> body.getCbor() == null); //the flags are off
+        assertThat(received).isPositive();
+        assertThat(resolver.transactionBytes(complete)).isEqualTo(received);
+        assertThat(resolver.transactionBytes(certifying)).as("not the block it completed").isZero();
+    }
+
+    @Test
     void transactionsAreRequestedInBatchesARelayEnforcingTheLimitAccepts() throws Exception {
         long limit = 20_000; //the fixture's 237 transactions need several batches
         peer.ebTransactions = transactions;

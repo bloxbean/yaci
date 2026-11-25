@@ -144,8 +144,6 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
 
     /** On the loop: start {@code next} now if a connection is up; else the next accepted handshake starts it. */
     private void drive(WindowedRange next) {
-        if (active() == next)
-            queue.direct(false); //a range delivers through the queue; only D4c delivers directly
         RangeLink link = lifecycle.current();
         if (link != null && link.accepted && active() == next)
             next.connected(link);
@@ -273,8 +271,11 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     }
 
     @Override
-    public boolean reserve(long bytes) {
-        return queue.reserve(bytes);
+    public boolean reserve(long bytes, WindowedRange waiting) {
+        return queue.reserve(bytes, () -> lifecycle.execute(() -> {
+            if (active() == waiting)
+                waiting.roomAgain();
+        }));
     }
 
     @Override
@@ -283,21 +284,26 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     }
 
     @Override
-    public void whenDrainedForD4c(WindowedRange waiting, int generation) {
+    public void whenDrained(WindowedRange waiting, int generation) {
         queue.whenDrained(() -> lifecycle.execute(() -> {
-            if (active() == waiting) {
-                queue.direct(true); //D4c delivers as today's path: synchronously, on this loop
+            if (active() == waiting)
                 waiting.drainedForD4c(generation);
-            }
         }));
     }
 
     @Override
-    public void whenRoom(WindowedRange waiting) {
-        queue.whenRoom(() -> lifecycle.execute(() -> {
-            if (active() == waiting)
-                waiting.roomAgain();
-        }));
+    public boolean deliverDirectlyIfDrained() {
+        return queue.deliverDirectlyIfDrained();
+    }
+
+    @Override
+    public void deliverThroughQueue() {
+        queue.deliverThroughQueue();
+    }
+
+    @Override
+    public boolean isCurrent(RangeLink link) {
+        return link == lifecycle.current() && link.accepted;
     }
 
     @Override

@@ -45,17 +45,15 @@ class WindowedRangeLifecycleTest {
 
     /**
      * A windowed client as SyncControl builds one, without CompleteBlockAssembler: its delivery queue in front of
-     * {@code app}, retired with the client.
+     * {@code app}. (SyncControl closes the queue on stop; these tests stop the client alone.)
      */
     static WindowedRangeClient windowedClient(String host, int port,
                                               com.bloxbean.cardano.yaci.core.network.NodeClientConfig config,
                                               com.bloxbean.cardano.yaci.helper.listener.BlockChainDataListener app,
                                               StartConnection.Timings timings, long budget) {
-        WindowedRangeClient[] self = new WindowedRangeClient[1];
-        DeliveryQueue queue = new DeliveryQueue(app, () -> self[0] != null && !self[0].isRunning(), budget);
-        self[0] = new WindowedRangeClient(host, port, FakeRangePeer.MAGIC, RangeSettings.of(3, 4, 2L * 1024 * 1024),
+        DeliveryQueue queue = new DeliveryQueue(app, budget);
+        return new WindowedRangeClient(host, port, FakeRangePeer.MAGIC, RangeSettings.of(3, 4, 2L * 1024 * 1024),
                 config, new BlockFetchAgentListenerAdapter(queue), queue, () -> false, timings);
-        return self[0];
     }
 
     /** A windowed client with short reconnect and promotion delays (no CompleteBlockAssembler in front). */

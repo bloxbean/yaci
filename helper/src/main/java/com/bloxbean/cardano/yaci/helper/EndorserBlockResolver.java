@@ -91,6 +91,9 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
     private final long maxIdleMillis;
     private final long stallMillis;
     private final long maxTxsRequestBytes;
+    /** The last block completed, and its EB transactions' bytes on the wire ({@link #transactionBytes}). */
+    private Block lastComplete;
+    private long lastTransactionBytes;
     /** The current side connection; detached by compare-and-set, so a late close cannot clear its replacement. */
     private final AtomicReference<Side> side = new AtomicReference<>();
     /** Runs at the start of each keep-alive tick, before its decision: a test seam, a no-op otherwise. */
@@ -157,6 +160,8 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
                     .build();
             Block complete = BlockSerializer.withEndorserBlockTxs(certifying, ref, transactions);
             deadline.check("while mapping the endorser block transactions");
+            lastComplete = complete;
+            lastTransactionBytes = timings.txBytes;
             current.lastUsedNanos = System.nanoTime();
             timings.mapNanos = current.lastUsedNanos - mapping;
             if (log.isDebugEnabled())
@@ -172,6 +177,12 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
             retire(current, e); //a failed attempt, a mapping failure included, never leaves its connection open
             throw e;
         }
+    }
+
+    /** The EB transactions' bytes, as received, of {@code complete} if it is the block this resolver completed last. */
+    @Override
+    public synchronized long transactionBytes(Block complete) {
+        return complete != null && complete == lastComplete ? lastTransactionBytes : 0;
     }
 
     private List<byte[]> fetch(Side current, LeiosPoint point, EbAnnouncement announcement, AttemptDeadline deadline,

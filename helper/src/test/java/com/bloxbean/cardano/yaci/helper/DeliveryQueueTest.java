@@ -224,7 +224,7 @@ class DeliveryQueueTest {
         peer.select(WindowedRangeTest.chain(3));
         List<SocketAddress> candidates = List.of(new InetSocketAddress("127.0.0.1", refusing.port()),
                 new InetSocketAddress("127.0.0.1", peer.port()));
-        DeliveryQueue queue = new DeliveryQueue(listener, () -> false, 32L << 20);
+        DeliveryQueue queue = new DeliveryQueue(listener, 32L << 20);
         WindowedRangeClient client = new WindowedRangeClient("127.0.0.1", peer.port(),
                 new ConnectionPolicy(() -> candidates, NodeClientConfig.defaultConfig()), FakeRangePeer.MAGIC,
                 RangeSettings.of(3, 4, 2L << 20), new BlockFetchAgentListenerAdapter(queue), queue, () -> false,
@@ -343,5 +343,129 @@ class DeliveryQueueTest {
 
         assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
         assertThat(sync.d4cRanges()).isEqualTo(1);
+    }
+
+    // ---- review round 6 ----
+
+    @Test
+    void aFreshD4cConnectionLostWhileTheQueueDrainsIsReplacedAndD4cGoesOnTheNextOne() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(20);
+        peer.select(c);
+        AtomicBoolean wrong = new AtomicBoolean();
+        peer.rangeHook = (connection, number, path) -> {
+            if (path.contains(c.get(8)) && wrong.compareAndSet(false, true)) { //10 in 9's place: D4c from 8
+                List<RangeTestBlock> served = new ArrayList<>(path.subList(0, path.indexOf(c.get(8))));
+                served.add(c.get(9));
+                return new FakeRangePeer.Reply(served, FakeRangePeer.Ending.BATCH_DONE);
+            }
+            return new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
+        };
+        CountDownLatch inBlock3 = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        listener.onCall = call -> {
+            if (call.equals("block " + c.get(2).hash())) {
+                inBlock3.countDown();
+                try {
+                    release.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
+                LeiosConfig.builder().oneConnection(true).securityParameter(3).windowBlocks(4).build(),
+                NodeClientConfig.builder().initialRetryDelayMs(100).build(), 1_500, 200);
+        sync.start(listener);
+
+        sync.fetch(c.get(0).point(), c.get(19).point());
+        assertThat(inBlock3.await(20, TimeUnit.SECONDS)).isTrue();
+        waitUntil(() -> peer.connections.get() == 2, 10_000); //D4c's fresh connection is up; the queue is not drained
+        Thread.sleep(300);
+        CountDownLatch nextHandshake = new CountDownLatch(1);
+        peer.holdHandshake = nextHandshake;
+        peer.dropConnections(); //lost before the drain completes
+        waitUntil(() -> peer.connections.get() == 3, 10_000); //its handshake is held: no connection is up
+        release.countDown();
+        waitUntil(() -> listener.calls.contains("block " + c.get(7).hash()), 10_000); //the queue drained meanwhile
+        Thread.sleep(300);
+        nextHandshake.countDown();
+        waitUntil(() -> listener.ended(), 20_000);
+
+        assertThat(peer.received(3, 0).stream().filter(r -> r.connection() == 2)).as("nothing sent on the lost link")
+                .isEmpty();
+        assertThat(peer.received(3, 0).stream().filter(r -> r.connection() == 3)).hasSize(1);
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+    }
+
+    @Test
+    void aStopAfterAHaltWasReportedDeliversNothingMore() throws Exception {
+        List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-10026.hex")),
+                RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-10027.hex")));
+        peer.select(c); //no LeiosFetch reply: 10026's endorser block cannot be had
+        CountDownLatch inBatchStarted = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        listener.onCall = call -> {
+            if (call.equals("batchStarted")) {
+                inBatchStarted.countDown();
+                try {
+                    release.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
+                LeiosConfig.builder().oneConnection(true).build(), 1_500, 200);
+        sync.start(listener);
+        sync.fetch(c.get(0).point(), c.get(1).point());
+        assertThat(inBatchStarted.await(20, TimeUnit.SECONDS)).isTrue();
+        waitUntil(() -> !sync.isRunning(), 20_000); //halted: its report and the RETRYINGs are queued behind
+
+        sync.stop(); //explicit: wins over the halt's position
+        release.countDown();
+        Thread.sleep(500);
+
+        assertThat(listener.withoutDisconnects()).containsExactly("batchStarted");
+    }
+
+    @Test
+    void eachRangeSetsItsOwnDeliveryModeOnceAQueuedRangeFollowsADirectD4c() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(30);
+        peer.select(c);
+        AtomicBoolean wrong = new AtomicBoolean();
+        peer.rangeHook = (connection, number, path) -> {
+            if (path.contains(c.get(8)) && wrong.compareAndSet(false, true)) { //range A: D4c from 8
+                List<RangeTestBlock> served = new ArrayList<>(path.subList(0, path.indexOf(c.get(8))));
+                served.add(c.get(9));
+                return new FakeRangePeer.Reply(served, FakeRangePeer.Ending.BATCH_DONE);
+            }
+            return new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
+        };
+        java.util.Map<String, String> threadOf = new java.util.concurrent.ConcurrentHashMap<>();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        listener.onCall = call -> {
+            threadOf.put(call, Thread.currentThread().getName());
+            if (call.equals("batchDone") && listener.count("batchDone") == 1) {
+                try {
+                    sync.fetch(c.get(14).point(), c.get(29).point()); //B, from inside A's direct batchDone
+                } catch (Throwable t) {
+                    failure.set(t);
+                }
+            }
+        };
+        sync = windowed(LeiosConfig.builder().securityParameter(3).windowBlocks(4));
+        sync.start(listener);
+
+        sync.fetch(c.get(0).point(), c.get(14).point());
+        waitUntil(() -> listener.count("batchDone") == 2, 20_000);
+
+        assertThat(failure.get()).isNull();
+        assertThat(sync.d4cRanges()).isEqualTo(1);
+        assertThat(threadOf.get("block " + c.get(2).hash())).as("A before the seam: queued")
+                .startsWith("yaci-delivery");
+        assertThat(threadOf.get("block " + c.get(12).hash())).as("A's D4c: direct, on the loop").doesNotStartWith(
+                "yaci-delivery");
+        assertThat(threadOf.get("block " + c.get(20).hash())).as("B: queued again").startsWith("yaci-delivery");
+        assertThat(threadOf.get("block " + c.get(29).hash())).startsWith("yaci-delivery");
     }
 }

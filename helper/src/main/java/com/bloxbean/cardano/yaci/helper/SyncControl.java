@@ -120,7 +120,7 @@ final class SyncControl<C extends Fetcher<Block>> {
             AtomicBoolean retired = new AtomicBoolean();
             DeliveryQueue queue = null;
             if (deliveryQueue && listener != null) { //ADR 0018 D2: the start's queue, its gate, admission
-                queue = new DeliveryQueue(listener, retired::get, config.getDeliveryBudgetBytes());
+                queue = new DeliveryQueue(listener, config.getDeliveryBudgetBytes());
                 listener = queue;
             }
             if (config.isInlineEndorserBlockTxs() && listener != null) {
@@ -257,7 +257,7 @@ final class SyncControl<C extends Fetcher<Block>> {
             return;
         start.retired.set(true);
         if (start.queue != null)
-            start.queue.prune(); //nothing more is admitted: the backlog goes now (I-Stop)
+            start.queue.close(); //explicit stop or replacement: nothing more is admitted, even after a halt
         if (start.delegate != null)
             start.delegate.cancelCall(); //a certifying block's call in progress; does not block
     }
@@ -269,16 +269,14 @@ final class SyncControl<C extends Fetcher<Block>> {
     private void halted(CompleteBlockAssembler delegate) {
         Start<C> reporting = current;
         if (reporting != null && reporting.delegate == delegate && reporting.queue != null)
-            reporting.queue.closeAtCurrentPosition(); //up to its SYNC_HALTED report, everything is still delivered
+            reporting.queue.haltAtCurrentPosition(); //up to its SYNC_HALTED report, everything is still delivered
         haltRunner.accept(() -> {
             Start<C> halted;
             synchronized (lock) {
                 halted = current;
                 if (halted == null || halted.delegate != delegate || halted.retired.get())
                     return;
-                halted.retired.set(true);
-                if (halted.queue != null)
-                    halted.queue.prune(); //what followed the SYNC_HALTED report goes now
+                halted.retired.set(true); //its queue keeps the halt's position; a later stop() closes it
             }
             retire(halted);
         });

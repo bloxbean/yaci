@@ -68,20 +68,26 @@ final class WindowedRange {
         /** The range is about to queue its last callback ({@code batchDone} or {@code noBlockFound}). */
         void finishing(WindowedRange range);
 
-        /** Reserves credit for a window's bytes before it is requested (D5); false: none now. Never waits. */
-        boolean reserve(long bytes);
+        /**
+         * Reserves credit for a window's bytes before it is requested (D5), or, in the same step, arranges a call of
+         * {@link #roomAgain()} on the loop once that much credit can be had. Never waits.
+         */
+        boolean reserve(long bytes, WindowedRange range);
 
         /** Returns credit: the reserved bytes arrived, or were abandoned. */
         void release(long bytes);
 
-        /** Calls {@link #roomAgain()} on the loop once credit may be had again. */
-        void whenRoom(WindowedRange range);
+        /** Calls {@link #drainedForD4c(int)} on the loop once the delivery queue delivered everything. */
+        void whenDrained(WindowedRange range, int generation);
 
-        /**
-         * D4c entry: calls {@link #drainedForD4c(int)} on the loop once the delivery queue delivered everything, with
-         * delivery switched to direct (synchronous, as today's path).
-         */
-        void whenDrainedForD4c(WindowedRange range, int generation);
+        /** If the delivery queue is drained, delivery becomes direct (D4c, as today's path), in the same step. */
+        boolean deliverDirectlyIfDrained();
+
+        /** A range starts: its callbacks go through the delivery queue. */
+        void deliverThroughQueue();
+
+        /** True while {@code link} is the start's current connection, with its handshake accepted. */
+        boolean isCurrent(RangeLink link);
     }
 
     private final Point from;
@@ -106,6 +112,8 @@ final class WindowedRange {
     /** Windows requested and not yet fully received. */
     private int windowsInFlight;
     private boolean awaitingFirstReply;
+    /** Set by the first connection the range drives: the transition that sets its delivery mode. */
+    private boolean begun;
     /** A window taken from the path that waits for credit. */
     private List<RangeHeader> heldWindow;
     /** Credit reserved for windows in flight and not yet returned. */
@@ -144,10 +152,17 @@ final class WindowedRange {
 
     // ---- connection events ----
 
-    /** A connection is up (the first one, a reconnect, or D4c's fresh one). */
+    /**
+     * A connection is up (the first one, a reconnect, or D4c's fresh one). Whoever reports it (the handshake, or the
+     * fetch that admitted this range), the range starts here, once: its callbacks go through the delivery queue.
+     */
     void connected(RangeLink link) {
         switch (state) {
             case AWAIT_CONNECTION -> {
+                if (!begun) {
+                    begun = true;
+                    connection.deliverThroughQueue(); //the previous range may have ended in D4c's direct mode
+                }
                 this.link = link;
                 classify();
             }
@@ -169,7 +184,12 @@ final class WindowedRange {
             }
             case D4C -> {
                 freeze();
+                link = null;
                 state = State.D4C_ENTRY; //continued on the next connection
+            }
+            case D4C_ENTRY -> {
+                generation++; //a drain awaited for the lost link no longer starts D4c on it
+                link = null; //the next connection's connected() enters D4c again
             }
             default -> {
             }
@@ -426,9 +446,8 @@ final class WindowedRange {
                 sizes[i] = header.bodySize() > 0 ? header.bodySize() : byronBlockBytes();
                 bytes += sizes[i];
             }
-            if (!connection.reserve(bytes)) { //credit first (D5): the request waits, no thread does
+            if (!connection.reserve(bytes, this)) { //credit first (D5): the request waits for it, no thread does
                 heldWindow = headers;
-                connection.whenRoom(this);
                 return;
             }
             reserved += bytes;
@@ -532,15 +551,24 @@ final class WindowedRange {
         connection.replaceForD4c();
     }
 
-    /** D4c starts on the fresh connection once the delivery queue drained (ADR 0018 D4c entry). */
+    /** D4c starts on the fresh connection once the delivery queue drained (ADR 0018 D4c entry, steps 4 to 6). */
     private void beginD4c() {
-        connection.whenDrainedForD4c(this, ++generation);
+        connection.whenDrained(this, ++generation);
     }
 
-    /** The queue drained and delivery is direct: D4c's request goes out now, unless the range moved on. */
+    /**
+     * On the loop, the queue drained: D4c starts on this range's connection, if it is still the start's current one
+     * and the wait was not invalidated by a loss. Switching delivery to direct and sending the request are one step;
+     * if the queue is no longer drained, the range waits again. Otherwise it stays in {@code D4C_ENTRY}, and the
+     * next connection enters D4c.
+     */
     void drainedForD4c(int gen) {
-        if (gen != generation || state != State.D4C_ENTRY || !live())
+        if (gen != generation || state != State.D4C_ENTRY || !live() || link == null || !connection.isCurrent(link))
             return;
+        if (!connection.deliverDirectlyIfDrained()) {
+            connection.whenDrained(this, generation);
+            return;
+        }
         startD4c();
     }
 

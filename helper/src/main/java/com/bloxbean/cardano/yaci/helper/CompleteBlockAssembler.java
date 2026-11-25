@@ -63,6 +63,14 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
     interface EndorserBlockSource {
         Block complete(Block certifying, Point knownParent, AttemptDeadline deadline) throws Exception;
 
+        /**
+         * The bytes, as received, of the EB transactions {@code complete} carries, if this source completed it last;
+         * else 0. A delivery queue charges them to the block's entry (ADR 0018 D5).
+         */
+        default long transactionBytes(Block complete) {
+            return 0;
+        }
+
         /** Closes the side connections, without waiting. */
         default void close() {
         }
@@ -443,7 +451,11 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
                 return;
             }
             current = null; //committed: from here on this is an ordinary delivery
-            deliver(era, complete, completeTransactions); //a listener exception propagates, as on next
+            long ebBytes = ahead != null ? 0 : source.transactionBytes(complete); //read-ahead is today's path only
+            Block delivered = complete;
+            List<Transaction> deliveredTransactions = completeTransactions;
+            DeliveryQueue.withEndorserBlockBytes(ebBytes, //a listener exception propagates, as on next
+                    () -> deliver(era, delivered, deliveredTransactions));
             return;
         }
 
