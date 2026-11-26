@@ -47,6 +47,8 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     private final RangeDelivery delivery;
     private final BooleanSupplier halted;
     private final StartConnection lifecycle;
+    /** fetch() admits a range, and the loop publishes that the start ends for good, under it. */
+    private final Object admission = new Object();
     private final PeerAddress.Tracker peer;
     private final DeliveryQueue queue;
     /** The certifying blocks waiting in the queue for their EBs (ADR 0018 D2); null without inline EB txs. */
@@ -138,10 +140,6 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
         queue.markerFailure(this::markerFailed);
     }
 
-    /** Tests only: runs in fetch() between its first admission check and the install. */
-    static volatile Runnable beforeFetchInstalls = () -> {
-    };
-
     // ---- RangeClient ----
 
     @Override
@@ -209,44 +207,33 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
      */
     @Override
     public void fetch(Point from, Point to) {
+        synchronized (admission) { //against endingForGood: admitted before the start ends for good, or refused
+            admit(from, to);
+        }
+    }
+
+    private void admit(Point from, Point to) {
         if (lifecycle.isRetired() || lifecycle.isEnding()) //ending: no connection will come for a new range
             throw new IllegalStateException("fetch() should be called after start()");
         WindowedRange next = new WindowedRange(from, to, settings,
                 new RangePublisher(delivery, this::stopped, this::markerFailed), this);
-        beforeFetchInstalls.run(); //tests pause here: past the first check, before the install
         while (true) {
             Slot now = slot.get();
             boolean own = now.phase() == Phase.FINISHING && queue.inTerminalCallbackOf(now.range());
             if (now.phase() == Phase.IDLE || own) {
-                Slot installed = new Slot(Phase.ACTIVE, next, null);
-                if (slot.compareAndSet(now, installed)) {
-                    refuseIfEnding(installed, now); //a permanent loss published meanwhile: no connection will come
+                if (slot.compareAndSet(now, new Slot(Phase.ACTIVE, next, null))) {
                     if (now.held() != null)
                         log.warn("A fetch made while the last range ended is dropped: the listener fetched first");
                     begin(next);
                     return;
                 }
             } else if (now.phase() == Phase.FINISHING && now.held() == null) {
-                Slot installed = new Slot(Phase.FINISHING, now.range(), next);
-                if (slot.compareAndSet(now, installed)) {
-                    refuseIfEnding(installed, now);
+                if (slot.compareAndSet(now, new Slot(Phase.FINISHING, now.range(), next)))
                     return; //started by terminalDelivered
-                }
             } else {
                 throw new IllegalStateException("A range is in progress");
             }
         }
-    }
-
-    /**
-     * Check, install, check again: if the start began ending for good while {@code installed} went in, it is taken
-     * out again (back to {@code before}) and the fetch fails fast, as on a stopped start.
-     */
-    private void refuseIfEnding(Slot installed, Slot before) {
-        if (!lifecycle.isEnding())
-            return;
-        slot.compareAndSet(installed, before);
-        throw new IllegalStateException("fetch() should be called after start()");
     }
 
     /** Starts an admitted range on the loop. */
@@ -418,6 +405,14 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
             waiting.policyGaveUp(end);
         else
             end.run();
+    }
+
+    /** Published under the admission lock: a fetch() is admitted before it, or refused after it (no rollback). */
+    @Override
+    public void endingForGood(Runnable publish) {
+        synchronized (admission) {
+            publish.run();
+        }
     }
 
     /** S4: side attempts are cancelled by stop() itself, before anything is posted. */

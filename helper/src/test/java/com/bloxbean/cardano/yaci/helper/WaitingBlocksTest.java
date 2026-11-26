@@ -13,6 +13,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.bloxbean.cardano.yaci.helper.EndorserBlockResolverTest.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * ADR 0018 phase 3: certifying blocks wait in the delivery queue, their EBs over LeiosFetch on the main connection
@@ -345,47 +346,54 @@ class WaitingBlocksTest {
     }
 
     @Test
-    void anExternalFetchPausedAcrossAPermanentLossIsRefused() throws Exception {
+    void aFetchAdmittedBeforeAPermanentLossRunsAndReturnsNormally() throws Exception {
         List<RangeTestBlock> chain = WindowedRangeTest.chain(10);
         peer.select(chain);
-        closeAfterTheLastWindowOnce(chain);
+        peer.rangeHook = (connection, number, path) -> path.size() > 1 && path.contains(chain.get(9))
+                ? new FakeRangePeer.Reply(path, FakeRangePeer.Ending.CLOSE) //the second range's last window, then a loss
+                : new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
+        java.util.concurrent.CountDownLatch inFirstBatchDone = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch externalReturned = new java.util.concurrent.CountDownLatch(1);
+        listener.onCall = call -> {
+            if (call.equals("batchDone") && inFirstBatchDone.getCount() > 0) { //the first range's terminal held open
+                inFirstBatchDone.countDown();
+                try {
+                    externalReturned.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
         sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
                 LeiosConfig.builder().oneConnection(true).securityParameter(3).windowBlocks(4).build(),
                 NodeClientConfig.builder().autoReconnect(false).build(), 1_500, 200);
         sync.start(listener);
-        java.util.concurrent.CountDownLatch paused = new java.util.concurrent.CountDownLatch(1);
-        java.util.concurrent.CountDownLatch resume = new java.util.concurrent.CountDownLatch(1);
         java.util.concurrent.atomic.AtomicReference<Object> outcome = new java.util.concurrent.atomic.AtomicReference<>();
-        try {
-            sync.fetch(chain.get(0).point(), chain.get(8).point());
-            WindowedRangeClient.beforeFetchInstalls = () -> {
-                paused.countDown();
-                try {
-                    resume.await(20, java.util.concurrent.TimeUnit.SECONDS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            };
-            Thread external = new Thread(() -> {
-                try {
-                    sync.fetch(chain.get(8).point(), chain.get(9).point()); //passes the first check: not ending yet
-                    outcome.set("admitted");
-                } catch (Throwable t) {
-                    outcome.set(t);
-                }
-            });
-            external.start();
-            assertThat(paused.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
-            waitUntil(() -> listener.calls.contains("batchDone"), 20_000); //the loss, published as ending
-            resume.countDown();
-            external.join(10_000);
-        } finally {
-            WindowedRangeClient.beforeFetchInstalls = () -> {
-            };
-        }
 
-        assertThat(outcome.get()).as("Codex F53: check, install, check again").isInstanceOf(
-                IllegalStateException.class);
+        sync.fetch(chain.get(0).point(), chain.get(4).point());
+        assertThat(inFirstBatchDone.await(20, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        Thread external = new Thread(() -> {
+            try {
+                sync.fetch(chain.get(5).point(), chain.get(9).point()); //held behind the running terminal
+                outcome.set("admitted");
+            } catch (Throwable t) {
+                outcome.set(t);
+            }
+            externalReturned.countDown();
+        });
+        external.start();
+        external.join(10_000);
+        waitUntil(() -> !sync.isRunning(), 20_000); //the second range ran, then the loss ended the start
+        Thread.sleep(500);
+
+        assertThat(outcome.get()).as("Codex F59: once admitted, the start's range; no refusal after").isEqualTo(
+                "admitted");
+        for (RangeTestBlock block : chain)
+            assertThat(listener.count("block " + block.hash())).as("each block once").isEqualTo(1);
+        assertThat(listener.calls.subList(listener.calls.size() - 2, listener.calls.size()))
+                .containsExactly("batchDone", "disconnect");
+        assertThatThrownBy(() -> sync.fetch(chain.get(0).point(), chain.get(1).point()))
+                .as("after the loss: refused").isInstanceOf(IllegalStateException.class);
     }
 
     @Test

@@ -292,6 +292,11 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
             retire(current, new IllegalStateException("The side connection was closed"));
     }
 
+    /** Tests: the last side created (only once admitted), and a pause before a connector's guard. */
+    volatile Side lastOpened;
+    volatile Runnable beforeConnectorGuard = () -> {
+    };
+
     /** The current side connection, for tests. */
     Side currentSide() {
         return side.get();
@@ -320,7 +325,8 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
             deadline.admitDial("before opening a side connection", () -> {
                 opened[0] = new Side(address, magic, deadline.remainingMillis()); //its event loop: only once admitted
                 side.set(opened[0]);
-                opened[0].start(); //only starts the connecting thread
+                lastOpened = opened[0];
+                opened[0].start(deadline::isCancelled); //only starts the connecting thread
             });
             current = opened[0];
             timings.newSide = true;
@@ -486,12 +492,15 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
             return null;
         }
 
-        private void start() {
+        /** @param startupCancelled the admitting attempt's cancellation: set before the connect, nothing connects */
+        private void start(java.util.function.BooleanSupplier startupCancelled) {
             starting = true;
-            Thread thread = new Thread(() -> {
-                if (closed.isDone()) { //closed (a stop) between admission and here: connect nothing, free the client
+            //no inheritable thread-locals: the dialing thread may hold the start's dial lock (Codex F65)
+            Thread thread = new Thread(null, () -> {
+                beforeConnectorGuard.run();
+                if (closed.isDone() || startupCancelled.getAsBoolean()) { //stopped or given up since its admission
                     starting = false;
-                    ClientRetirement.shutdownNow(client, client::shutdown);
+                    retire(this, new CancellationException("Cancelled before it connected")); //this one only
                     return;
                 }
                 try {
@@ -503,7 +512,7 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
                 }
                 if (closed.isDone()) //connected after its close: shut down once; close() scheduled the rechecks
                     ClientRetirement.shutdownNow(client, client::shutdown);
-            }, "yaci-leios-eb-connect");
+            }, "yaci-leios-eb-connect", 0, false);
             thread.setDaemon(true);
             thread.start();
         }

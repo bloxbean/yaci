@@ -52,6 +52,11 @@ final class AttemptDeadline {
         return System.nanoTime() - deadlineNanos >= 0;
     }
 
+    /** True once the call was cancelled (its start stopped, or its attempt given up). Any thread. */
+    boolean isCancelled() {
+        return cancelled.isDone();
+    }
+
     /** @throws CancellationException if the call was cancelled (its start was stopped) */
     void checkLive(String what) {
         if (cancelled.isDone())

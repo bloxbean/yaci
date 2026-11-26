@@ -172,7 +172,7 @@ final class DeliveryQueue implements BlockChainDataListener {
     /** Runs between a direct entry's admission and its delivery; tests put a barrier there. */
     volatile Runnable afterDirectAdmission = () -> {
     };
-        /** Runs the gate's idle notification of an ended drain; tests put a barrier before it. */
+    /** Runs the gate's idle notification of an ended drain; tests put a barrier before it. */
     volatile Consumer<Runnable> idleHook = Runnable::run;
 
     /**

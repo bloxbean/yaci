@@ -454,7 +454,7 @@ class WaitingBlocksUnitTest {
 
     @Test
     void aPendingRetryHandedToD4cIsTheNextNumberedAttempt() throws Exception {
-        start(false, 45_000, 200, 50);
+        start(false, 45_000, 5_000, 50); //the retry stays pending until the hand-off
         sideSource = (block, parent, deadline) -> {
             throw new IllegalStateException("the side connection failed too");
         };
@@ -470,6 +470,7 @@ class WaitingBlocksUnitTest {
         waitUntil(() -> listener.calls.contains("RETRYING"), 10_000);
 
         onLoop(() -> waiting.sideConnectionOnly(true)); //during the pause
+        assertThat(main.fetches).as("Codex F63: the ahead fetch and front attempt 1, no retry yet").hasSize(2);
         waitUntil(() -> listener.reports.stream().anyMatch(r -> r.contains("side connection failed")), 10_000);
 
         assertThat(listener.reports.get(0)).isEqualTo("1 closed");

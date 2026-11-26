@@ -101,6 +101,14 @@ final class StartConnection {
         }
 
         /**
+         * No connection will come (autoReconnect off, or the policy gave up): {@code publish} records it. An owner runs
+         * it under its range-admission lock, so a range is either admitted before it or refused after it.
+         */
+        default void endingForGood(Runnable publish) {
+            publish.run();
+        }
+
+        /**
          * The start is retiring: called synchronously by every retiring caller, before anything is posted; it must be
          * idempotent.
          */
@@ -292,7 +300,7 @@ final class StartConnection {
      */
     private void end(Throwable failure) {
         log.error("The range connection gives up: the start ends", failure);
-        ending = true;
+        owner.endingForGood(() -> ending = true);
         if (replacement != null) {
             replacement = null;
             cancelPromotion();
@@ -488,7 +496,7 @@ final class StartConnection {
                 promotion = loop.schedule(() -> promote(token), timings.promotionMillis(), TimeUnit.MILLISECONDS);
             }
             if (wasAccepted && replacement == null && !retired.get() && !policy.config().isAutoReconnect())
-                ending = true; //no connection will come: published before the loss can expose a range's end
+                owner.endingForGood(() -> ending = true); //published before the loss can expose a range's end
             if (wasAccepted)
                 owner.linkLost(link);
             if (replacement == null)

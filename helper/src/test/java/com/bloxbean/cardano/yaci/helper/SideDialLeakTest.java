@@ -11,15 +11,26 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static com.bloxbean.cardano.yaci.helper.EndorserBlockResolverTest.waitUntil;
 
 /**
  * A side connection's dial refused or cancelled leaks nothing: no event loop group, no descriptor (ADR 0018 r20,
  * Fable F29, Codex F50). Lifted from Fable's round 5 probe.
  */
 class SideDialLeakTest {
+    /** Open descriptors where the platform tells (Unix), else -1: a supplemental check only (Codex F64). */
     private static long fds() {
-        return ((com.sun.management.UnixOperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean())
-                .getOpenFileDescriptorCount();
+        return ManagementFactory.getOperatingSystemMXBean() instanceof com.sun.management.UnixOperatingSystemMXBean
+                unix ? unix.getOpenFileDescriptorCount() : -1;
+    }
+
+    /** The client's event loop group is shut down (or was never created): portable. */
+    private static boolean groupShutDown(Object client) throws Exception {
+        java.lang.reflect.Field field = com.bloxbean.cardano.yaci.core.network.NodeClient.class
+                .getDeclaredField("workerGroup");
+        field.setAccessible(true);
+        io.netty.channel.EventLoopGroup group = (io.netty.channel.EventLoopGroup) field.get(client);
+        return group == null || group.isShuttingDown();
     }
 
     private static Block certifying(EbAnnouncementCache cache) throws Exception {
@@ -58,42 +69,62 @@ class SideDialLeakTest {
 
         assertThat(refused).isEqualTo(20);
         assertThat(resolver.currentSide()).isNull();
-        assertThat(fds() - before).as("no event loop group per refused dial").isLessThan(20);
+        assertThat(resolver.sidesOpened()).as("Fable F29: nothing created for a refused dial").isZero();
+        if (before >= 0)
+            assertThat(fds() - before).as("no event loop group per refused dial").isLessThan(20);
         resolver.close();
     }
 
     @Test
-    void aDialStoppedRightAfterItsAdmissionLeaksNothing() throws Exception {
+    void aDialStoppedBetweenItsAdmissionAndItsConnectConnectsNothingAndLeaksNothing() throws Exception {
         EbAnnouncementCache cache = new EbAnnouncementCache();
         Block certifying = certifying(cache);
-        settle();
-        long before = fds();
-        for (int i = 0; i < 20; i++) {
-            EndorserBlockResolver resolver = new EndorserBlockResolver(() -> new PeerAddress("127.0.0.1", 1),
-                    () -> 42L, cache, null);
-            CompletableFuture<Void> stop = new CompletableFuture<>();
-            Object lock = new Object();
-            AttemptDeadline deadline = new AttemptDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(10), stop,
-                    lock);
-            Thread worker = new Thread(() -> {
-                try {
-                    resolver.completeCounted(certifying, null, deadline);
-                } catch (Exception e) {
-                    //refused, cancelled or failed: all fine here
-                }
-            });
-            worker.start();
-            if (i % 2 == 0)
-                Thread.sleep(1); //vary where the stop lands: before, during or after admission
-            synchronized (lock) { //stop(): cancel under the admission lock, then close the source
-                stop.complete(null);
+        EndorserBlockResolver resolver = new EndorserBlockResolver(() -> new PeerAddress("127.0.0.1", 1), () -> 42L,
+                cache, null);
+        java.util.concurrent.CountDownLatch atGuard = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<Thread> connector = new java.util.concurrent.atomic.AtomicReference<>();
+        resolver.beforeConnectorGuard = () -> { //the stock connector, admitted, before its guard
+            connector.set(Thread.currentThread());
+            atGuard.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
-            resolver.close();
-            worker.join(15_000);
-        }
-        settle();
+        };
+        CompletableFuture<Void> stop = new CompletableFuture<>();
+        Object lock = new Object();
+        AttemptDeadline deadline = new AttemptDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(10), stop, lock);
+        Thread worker = new Thread(() -> {
+            try {
+                resolver.completeCounted(certifying, null, deadline);
+            } catch (Exception e) {
+                //cancelled: expected
+            }
+        });
+        worker.start();
+        assertThat(atGuard.await(10, TimeUnit.SECONDS)).as("the dial was admitted").isTrue();
 
-        assertThat(fds() - before).as("Codex F50: a connect admitted before a stop is closed, nothing leaks")
-                .isLessThan(20);
+        synchronized (lock) { //stop(): cancel under the admission lock
+            stop.complete(null);
+        }
+        release.countDown();
+        worker.join(10_000);
+        connector.get().join(10_000);
+
+        assertThat(worker.isAlive()).isFalse();
+        assertThat(connector.get().isAlive()).as("Codex F60/F61: the connector ended").isFalse();
+        assertThat(resolver.sidesOpened()).isEqualTo(1L);
+        assertThat(resolver.lastOpened.client.isRunning()).as("it connected nothing").isFalse();
+        waitUntil(() -> {
+            try {
+                return groupShutDown(resolver.lastOpened.client);
+            } catch (Exception e) {
+                return false;
+            }
+        }, 10_000);
+        assertThat(resolver.currentSide()).as("retired: this side only").isNull();
+        resolver.close();
     }
 }
