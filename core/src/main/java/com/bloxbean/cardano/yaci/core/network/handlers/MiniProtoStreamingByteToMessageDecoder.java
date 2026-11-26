@@ -30,13 +30,29 @@ public class MiniProtoStreamingByteToMessageDecoder
     private final int maxIncompleteLeiosBytes;
     /** The connection's LeiosFetch agent, told of each LeiosFetch segment received; null on other connections. */
     private final LeiosFetchSegmentObserver leiosFetchObserver;
+    /** Told the protocol of each non-empty segment received from a responder; may be null. */
+    private final java.util.function.IntConsumer responderSegments;
 
     public MiniProtoStreamingByteToMessageDecoder(Agent... agents) {
-        this(MAX_INCOMPLETE_LEIOS_BYTES, agents);
+        this(MAX_INCOMPLETE_LEIOS_BYTES, null, agents);
+    }
+
+    /**
+     * @param responderSegments told the protocol id of each non-empty segment a responder sends, before it completes a
+     *                          message: a stall watchdog sees a large reply arriving (ADR 0018 D3)
+     */
+    public MiniProtoStreamingByteToMessageDecoder(java.util.function.IntConsumer responderSegments, Agent... agents) {
+        this(MAX_INCOMPLETE_LEIOS_BYTES, responderSegments, agents);
     }
 
     MiniProtoStreamingByteToMessageDecoder(int maxIncompleteLeiosBytes, Agent... agents) {
+        this(maxIncompleteLeiosBytes, null, agents);
+    }
+
+    MiniProtoStreamingByteToMessageDecoder(int maxIncompleteLeiosBytes, java.util.function.IntConsumer responderSegments,
+                                           Agent... agents) {
         this.maxIncompleteLeiosBytes = maxIncompleteLeiosBytes;
+        this.responderSegments = responderSegments;
         registeredProtocols.add(0); //handshake
         LeiosFetchSegmentObserver observer = null;
         for (Agent agent: agents) {
@@ -81,6 +97,8 @@ public class MiniProtoStreamingByteToMessageDecoder
             if (protocol == LeiosProtocolConstants.LEIOS_FETCH_PROTOCOL_ID && responder && payloadLen > 0
                     && leiosFetchObserver != null)
                 leiosFetchObserver.segmentReceived(ctx.channel()); //progress of a reply that may span many segments
+            if (responder && payloadLen > 0 && responderSegments != null)
+                responderSegments.accept(protocol);
             stream.frame(protocol, timestamp, out);
             if (stream.remaining() == 0 && !registeredProtocols.contains(protocol))
                 streams.remove(streamKey); //no agent handles it: keep nothing for it

@@ -258,6 +258,12 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
         return null;
     }
 
+    /** True if this agent closed the current connection itself (an abort), not the peer. Any thread. */
+    public boolean abortedLocally() {
+        LeiosFetchGeneration generation = current;
+        return generation != null && generation.abortedLocally;
+    }
+
     /** True once the current connection's handshake allowed LeiosFetch, until its generation ends. Any thread. */
     public boolean isReady() {
         LeiosFetchGeneration generation = current;

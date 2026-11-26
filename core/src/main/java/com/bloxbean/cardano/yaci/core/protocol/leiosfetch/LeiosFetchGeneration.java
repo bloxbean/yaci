@@ -49,6 +49,8 @@ final class LeiosFetchGeneration {
     private long fifoBytes;
     /** Written on the loop; volatile so {@link #isReady()} can be read from any thread. */
     private volatile Phase phase = Phase.AWAITING_HANDSHAKE;
+    /** True once this side aborted the generation and closed its connection. */
+    volatile boolean abortedLocally;
     /** Why the generation ended; set just before {@code phase} becomes {@code ENDED}. */
     private String endReason;
 
@@ -135,6 +137,7 @@ final class LeiosFetchGeneration {
     void abort(String reason) {
         if (phase == Phase.ENDED)
             return;
+        abortedLocally = true; //this side closes the connection: not a peer's close (ADR 0018 D3, V6)
         log.warn("LeiosFetch aborted, closing the connection: {}", reason);
         end("LeiosFetch aborted: " + reason, true);
     }

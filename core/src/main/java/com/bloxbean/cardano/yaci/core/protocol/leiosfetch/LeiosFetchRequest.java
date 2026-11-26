@@ -32,8 +32,13 @@ record LeiosFetchRequest(Message message, long expectedBytes, CompletableFuture<
 
     /** The request no longer holds anything on the connection: tells {@code settled}, once. */
     void settle() {
-        if (settled != null && done.compareAndSet(false, true))
+        if (settled == null || !done.compareAndSet(false, true))
+            return;
+        try {
             settled.accept(expectedBytes);
+        } catch (RuntimeException e) { //a caller's hook never stops replies, writes or other settlements
+            org.slf4j.LoggerFactory.getLogger(LeiosFetchRequest.class).warn("A LeiosFetch settle hook failed", e);
+        }
     }
 
     /** The payload of {@code reply} if it answers this request, else null. */
