@@ -50,6 +50,8 @@ final class LeiosFetchGeneration {
     private final ArrayDeque<LeiosFetchRequest> waiting = new ArrayDeque<>();
     private final ArrayDeque<LeiosFetchRequest> fifo = new ArrayDeque<>();
     private long fifoBytes;
+    /** True while {@link #writeWhileCapsAllow()} runs. */
+    private boolean writing;
     /** Written on the loop; volatile so {@link #isReady()} can be read from any thread. */
     private volatile Phase phase = Phase.AWAITING_HANDSHAKE;
     /** Why the generation ended; set just before {@code phase} becomes {@code ENDED}. */
@@ -196,24 +198,47 @@ final class LeiosFetchGeneration {
         return waiting.size();
     }
 
+    /**
+     * The writer. Not reentrant: a call from inside it (a {@code wanted} check or a failure callback that submits,
+     * replies or ends) returns at once, and the outer pass goes on with what that call changed.
+     */
     private void writeWhileCapsAllow() {
-        while (phase == Phase.READY && !waiting.isEmpty()) {
-            LeiosFetchRequest next = waiting.peek();
-            if (next.reply().isDone() || !next.stillWanted()) { //given up before it was written: nothing to send
+        if (writing)
+            return;
+        writing = true;
+        try {
+            while (phase == Phase.READY && !waiting.isEmpty()) {
+                LeiosFetchRequest next = waiting.peek();
+                if (next.reply().isDone()) { //given up before it was written: nothing to send
+                    dropUnwritten(next);
+                    continue;
+                }
+                if (!fitsCaps(next))
+                    return;
+                if (!channel.isActive()) { //closing; nothing more can be written on it
+                    end("The connection is not active", false);
+                    return;
+                }
+                boolean wanted = next.stillWanted(); //the caller's code: it may have changed anything here
+                if (phase != Phase.READY || waiting.peek() != next || next.reply().isDone())
+                    continue; //looked at again as it now is
+                if (!wanted) {
+                    dropUnwritten(next);
+                    continue;
+                }
                 waiting.poll();
-                next.reply().completeExceptionally(new CancellationException("Not wanted any more: not written"));
-                next.settle();
-                continue;
+                write(next);
             }
-            if (!fitsCaps(next))
-                return;
-            if (!channel.isActive()) { //closing; nothing more can be written on it
-                end("The connection is not active", false);
-                return;
-            }
-            waiting.poll();
-            write(next);
+        } finally {
+            writing = false;
         }
+    }
+
+    /** The waiting head is not written: it fails if it has not, and settles once as unwritten. */
+    private void dropUnwritten(LeiosFetchRequest request) {
+        waiting.poll();
+        request.reply().completeExceptionally(new CancellationException("Not wanted any more: not written"));
+        request.settle();
     }
 
     private boolean fitsCaps(LeiosFetchRequest next) {

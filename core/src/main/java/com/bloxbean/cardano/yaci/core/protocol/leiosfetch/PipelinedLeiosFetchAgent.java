@@ -105,7 +105,8 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
     /**
      * As {@link #fetchBlock(LeiosPoint, long, LongConsumer)}; {@code wanted} (null: always) is asked on the
      * connection's event loop right before the request is written: false, and it is not written; it fails with a
-     * {@link java.util.concurrent.CancellationException} and is settled as unwritten.
+     * {@link java.util.concurrent.CancellationException} and is settled as unwritten. It must return at once: no
+     * blocking, no call back into this agent. A throw, of any kind, counts as false.
      */
     public CompletableFuture<LeiosRawCbor> fetchBlock(LeiosPoint point, long expectedBytes, LongConsumer settled,
                                                       BooleanSupplier wanted) {

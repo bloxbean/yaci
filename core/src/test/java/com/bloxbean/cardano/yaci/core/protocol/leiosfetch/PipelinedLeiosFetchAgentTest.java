@@ -482,6 +482,40 @@ class PipelinedLeiosFetchAgentTest {
     }
 
     @Test
+    void aWantedCheckThatEndsTheGenerationDoesNotGetItsRequestWritten() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent(1, 1_000);
+        Connection connection = connected(agent);
+        agent.fetchBlock(point(1), 10);
+        connection.requestsWritten();
+        var second = agent.fetchBlock(point(2), 10, null, () -> {
+            agent.shutdown(); //re-entrant: ends the generation, which settles this request as unwritten
+            return true;
+        });
+
+        connection.reply(blockReply(1));
+
+        assertEquals(0, connection.requestsWritten().size(), "Codex F35: not written after it was settled");
+        assertTrue(second.isCompletedExceptionally());
+    }
+
+    @Test
+    void aWantedCheckThrowingAnErrorCountsAsUnwantedAndTheNextRequestGoesOut() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent(1, 1_000);
+        Connection connection = connected(agent);
+        java.util.concurrent.atomic.AtomicInteger settled = new java.util.concurrent.atomic.AtomicInteger();
+        var first = agent.fetchBlock(point(1), 10, bytes -> settled.incrementAndGet(), () -> {
+            throw new AssertionError("a check that fails");
+        });
+        agent.fetchBlock(point(2), 10);
+
+        List<Message> written = connection.requestsWritten();
+        assertEquals(1, written.size(), "Codex F38: the FIFO does not wedge");
+        assertEquals(point(2), ((MsgLeiosBlockRequest) written.get(0)).getPoint());
+        assertTrue(first.isCompletedExceptionally());
+        assertEquals(1, settled.get());
+    }
+
+    @Test
     void aSettleHookThrowingAnErrorStopsNeitherTheReplyNorTheNextWrite() {
         PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent(1, 1_000);
         Connection connection = connected(agent);

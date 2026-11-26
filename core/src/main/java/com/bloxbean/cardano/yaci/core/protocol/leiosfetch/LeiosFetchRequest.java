@@ -21,7 +21,8 @@ import java.util.function.LongConsumer;
  * caller's own budget releases a written request's credit there, also when it gave up the request (ADR 0018 D5).
  * <p>
  * {@code wanted} is asked by the generation right before the request is written: false, and it is never written; it
- * fails with a {@link java.util.concurrent.CancellationException} and is settled as unwritten (ADR 0018 S5).
+ * fails with a {@link java.util.concurrent.CancellationException} and is settled as unwritten (ADR 0018 S5). It is an
+ * internal check: it must return at once, without blocking or calling back into the agent; a throw counts as false.
  */
 record LeiosFetchRequest(Message message, long expectedBytes, CompletableFuture<LeiosRawCbor> reply,
                          LongConsumer settled, BooleanSupplier wanted, AtomicBoolean done) {
@@ -36,11 +37,11 @@ record LeiosFetchRequest(Message message, long expectedBytes, CompletableFuture<
                 wanted != null ? wanted : ALWAYS, new AtomicBoolean());
     }
 
-    /** True while its caller still wants it written; a failing check counts as not wanted. */
+    /** True while its caller still wants it written; a failing check (any Throwable) counts as not wanted. */
     boolean stillWanted() {
         try {
             return wanted.getAsBoolean();
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
             return false;
         }
     }

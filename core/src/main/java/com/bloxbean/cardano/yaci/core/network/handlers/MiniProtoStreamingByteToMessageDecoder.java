@@ -1,5 +1,6 @@
 package com.bloxbean.cardano.yaci.core.network.handlers;
 
+import com.bloxbean.cardano.yaci.core.protocol.LocalClose;
 import com.bloxbean.cardano.client.common.cbor.CborSpan;
 import com.bloxbean.cardano.client.exception.CborRuntimeException;
 import com.bloxbean.cardano.yaci.core.protocol.Agent;
@@ -85,8 +86,13 @@ public class MiniProtoStreamingByteToMessageDecoder
                 protocol = protocol + 32768;
             int payloadLen = in.readUnsignedShort();
 
-            if (responder && payloadLen > 0)
+            if (responder && payloadLen > 0) {
+                boolean firstLook = arrivingResponderProtocol < 0; //a replay of this header reports nothing again
                 arrivingResponderProtocol = protocol; //until the payload is all in (a replay waits for it)
+                int present = internalBuffer().readableBytes();
+                if (firstLook && present > 0 && present < payloadLen)
+                    progress(ctx, protocol); //the first fragment, read with the header
+            }
             byte[] payload = new byte[payloadLen];
             in.readBytes(payload);
             arrivingResponderProtocol = -1;
@@ -115,6 +121,8 @@ public class MiniProtoStreamingByteToMessageDecoder
                         protocol, incomplete);
                 streams.remove(streamKey);
                 in.markReaderIndex();
+                LocalClose.mark(ctx.channel(), "protocol " + protocol + ": no complete CBOR item in " + incomplete
+                        + " bytes"); //this side closes it: not a peer's close
                 ctx.fireExceptionCaught(new DecoderException("Protocol " + protocol + ": " + incomplete
                         + " bytes without a complete CBOR item"));
                 ctx.close();
