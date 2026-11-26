@@ -444,6 +444,27 @@ class DeliveryQueueUnitTest {
         assertThat(listener.slots).containsExactly(10L, 11L, 21L);
     }
 
+    @Test
+    void aHaltDropsARegisteredDrainWait() throws Exception {
+        Slots listener = new Slots();
+        listener.blockAt = 1;
+        DeliveryQueue queue = new DeliveryQueue(listener, BUDGET);
+        queue.onRollback(slot(1));
+        assertThat(listener.blocked.await(10, TimeUnit.SECONDS)).isTrue();
+        AtomicInteger drained = new AtomicInteger();
+        queue.whenDrained(drained::incrementAndGet); //D4c waiting for the drain
+        AtomicInteger room = new AtomicInteger();
+        queue.reserve(BUDGET + 1, room::incrementAndGet); //a window waiting for credit
+
+        queue.haltAtCurrentPosition();
+        listener.release.countDown();
+        waitUntil(() -> queue.deliverDirectlyIfDrained() == CLOSED, 10_000);
+        Thread.sleep(200);
+
+        assertThat(drained.get()).as("D4c does not start after a halt").isZero();
+        assertThat(room.get()).isZero();
+    }
+
     private static void waitUntilQuietly(java.util.function.BooleanSupplier condition) {
         try {
             waitUntil(condition, 10_000);

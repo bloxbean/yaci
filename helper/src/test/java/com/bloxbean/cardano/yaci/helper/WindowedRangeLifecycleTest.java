@@ -187,6 +187,75 @@ class WindowedRangeLifecycleTest {
     }
 
     @Test
+    void aStopAfterAWindowsGrantAndBeforeItsRequestLeavesItUnsent() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(20);
+        peer.select(c);
+        assertNothingSubmittedAfterAStopAt("window", c, 1);
+    }
+
+    @Test
+    void aStopAfterD4csDirectGrantAndBeforeItsRequestLeavesItUnsent() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(20);
+        peer.select(c);
+        wrongBlockAt9(c, FakeRangePeer.Ending.BATCH_DONE);
+        assertNothingSubmittedAfterAStopAt("d4c", c, 2);
+    }
+
+    /**
+     * Pauses the loop where a {@code what} request was granted and is about to be submitted; another thread stops
+     * the start meanwhile (closes its queue, retires its client) and returns. Then the loop goes on.
+     */
+    private void assertNothingSubmittedAfterAStopAt(String what, List<RangeTestBlock> c, int connection)
+            throws Exception {
+        DeliveryQueue queue = new DeliveryQueue(listener, 32L << 20);
+        client = new WindowedRangeClient("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
+                RangeSettings.of(3, 4, 2L * 1024 * 1024),
+                com.bloxbean.cardano.yaci.core.network.NodeClientConfig.builder()
+                        .initialRetryDelayMs((int) RECONNECT_MILLIS).build(),
+                new BlockFetchAgentListenerAdapter(queue), queue, () -> false,
+                new StartConnection.Timings(StartConnection.Timings.DEFAULT.promotionMillis(),
+                        HANDSHAKE_TIMEOUT_MILLIS));
+        AtomicBoolean fired = new AtomicBoolean();
+        AtomicBoolean submitted = new AtomicBoolean();
+        java.util.concurrent.atomic.AtomicInteger sentBefore = new java.util.concurrent.atomic.AtomicInteger(-1);
+        CountDownLatch stopped = new CountDownLatch(1);
+        client.writeHook = (request, write) -> {
+            if (!request.equals(what) || !fired.compareAndSet(false, true))
+                return write;
+            sentBefore.set(blockFetchRequests(connection));
+            Thread stopper = new Thread(() -> {
+                queue.close(); //stop(), as SyncControl does it
+                client.shutdown();
+            });
+            stopper.start();
+            try {
+                stopper.join(5_000); //stop() returned before the loop goes on
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (!stopper.isAlive())
+                stopped.countDown();
+            return () -> { //the granted request, now after stop() returned
+                submitted.set(true);
+                write.run();
+            };
+        };
+        DeliveryQueue.startingOnThisThread(client::start);
+
+        client.fetch(c.get(0).point(), c.get(19).point());
+        assertThat(stopped.await(20, TimeUnit.SECONDS)).as("stop() returned while the loop was paused").isTrue();
+        waitUntil(() -> client.lifecycle().isTerminated(), 10_000);
+        Thread.sleep(200);
+
+        assertThat(submitted.get()).as("the " + what + " request is not submitted after stop()").isFalse();
+        assertThat(blockFetchRequests(connection)).as("nor seen on the wire").isEqualTo(sentBefore.get());
+    }
+
+    private int blockFetchRequests(int connection) {
+        return (int) peer.received.stream().filter(r -> r.connection() == connection && r.protocol() == 3).count();
+    }
+
+    @Test
     void aStopDuringTheReplacementGapLeavesNoConnection() throws Exception {
         List<RangeTestBlock> c = WindowedRangeTest.chain(20);
         peer.select(c);

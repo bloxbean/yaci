@@ -92,6 +92,12 @@ final class WindowedRange {
 
         /** True while {@code link} is the start's current connection, with its handshake accepted. */
         boolean isCurrent(RangeLink link);
+
+        /**
+         * Submits a request ({@code write}, labelled {@code what}) unless the start is retired, atomically with its
+         * retirement: once {@code stop()} returns, nothing more is sent. False: retired, nothing sent.
+         */
+        boolean send(String what, Runnable write);
     }
 
     private final Point from;
@@ -234,7 +240,7 @@ final class WindowedRange {
         resuming = resume != null;
         start = resuming ? resume.point() : from;
         state = State.CLASSIFY_TO;
-        link.chainSync.findIntersect(to);
+        send("intersect", () -> link.chainSync.findIntersect(to));
     }
 
     void intersectFound(Point point) {
@@ -244,7 +250,7 @@ final class WindowedRange {
                 return;
             }
             state = State.CLASSIFY_FROM;
-            link.chainSync.findIntersect(start);
+            send("intersect", () -> link.chainSync.findIntersect(start));
         } else if (state == State.CLASSIFY_FROM) {
             if (!same(point, start)) {
                 d4c("from is not on the peer's selected chain");
@@ -273,7 +279,7 @@ final class WindowedRange {
     // ---- step 2: anchor ----
 
     private void anchorTo() {
-        link.blockFetch.begin(BlockFetchOwnership.Purpose.ANCHOR, to, to, new Anchor(generation, to) {
+        Anchor anchor = new Anchor(generation, to) {
             @Override
             void anchored(RangeBlock block) {
                 toHeader = block.header();
@@ -288,11 +294,12 @@ final class WindowedRange {
                     anchorFrom();
                 }
             }
-        });
+        };
+        send("anchor", () -> link.blockFetch.begin(BlockFetchOwnership.Purpose.ANCHOR, to, to, anchor));
     }
 
     private void anchorFrom() {
-        link.blockFetch.begin(BlockFetchOwnership.Purpose.ANCHOR, from, from, new Anchor(generation, from) {
+        Anchor anchor = new Anchor(generation, from) {
             @Override
             void anchored(RangeBlock block) {
                 RangeHeader fromHeader = block.header();
@@ -307,7 +314,8 @@ final class WindowedRange {
                     stream(fromHeader, true);
                 }
             }
-        });
+        };
+        send("anchor", () -> link.blockFetch.begin(BlockFetchOwnership.Purpose.ANCHOR, from, from, anchor));
     }
 
     /**
@@ -367,7 +375,7 @@ final class WindowedRange {
         path = new RangeHeaderPath(startHeader, held, toHeader, settings);
         state = State.STREAM;
         awaitingFirstReply = true;
-        link.chainSync.requestNext(1); //answered by the roll back to the start; then pipelined
+        send("headers", () -> link.chainSync.requestNext(1)); //answered by the roll back to the start; then pipelined
     }
 
     void rollBackward(Point point) {
@@ -427,7 +435,7 @@ final class WindowedRange {
             return;
         int more = path.headersWanted() - link.chainSync.getOutstanding();
         if (more > 0)
-            link.chainSync.requestNext(more);
+            send("headers", () -> link.chainSync.requestNext(more));
     }
 
     /**
@@ -459,8 +467,10 @@ final class WindowedRange {
             RangeWindow window = new RangeWindow(headers);
             windowsInFlight++;
             windows++;
-            link.blockFetch.begin(BlockFetchOwnership.Purpose.WINDOW, window.first().point(),
-                    window.last().point(), new WindowOperation(generation, window, sizes));
+            WindowOperation operation = new WindowOperation(generation, window, sizes);
+            if (!send("window", () -> link.blockFetch.begin(BlockFetchOwnership.Purpose.WINDOW,
+                    window.first().point(), window.last().point(), operation)))
+                return;
         }
     }
 
@@ -590,7 +600,7 @@ final class WindowedRange {
         Point d4cFrom = resume != null ? resume.point() : from;
         publisher.armSeam();
         int gen = generation;
-        link.blockFetch.begin(BlockFetchOwnership.Purpose.D4C, d4cFrom, to, new BlockFetchOwnership.Operation() {
+        BlockFetchOwnership.Operation operation = new BlockFetchOwnership.Operation() {
             @Override
             public void batchStarted() {
                 if (live(gen))
@@ -623,7 +633,16 @@ final class WindowedRange {
                 connection.finishing(WindowedRange.this);
                 publisher.noBlockFound(WindowedRange.this, d4cFrom, to);
             }
-        });
+        };
+        send("d4c", () -> link.blockFetch.begin(BlockFetchOwnership.Purpose.D4C, d4cFrom, to, operation));
+    }
+
+    /** Sends a request unless the start was retired meanwhile, atomically with that; then the range stops here. */
+    private boolean send(String what, Runnable write) {
+        if (connection.send(what, write))
+            return true;
+        stop();
+        return false;
     }
 
     // ---- common ----

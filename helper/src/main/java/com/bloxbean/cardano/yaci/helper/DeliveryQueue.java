@@ -287,7 +287,8 @@ final class DeliveryQueue implements BlockChainDataListener {
             return;
         closure = Closure.HALTED;
         haltedAfter = nextSeq - 1;
-        onRoom = null; //halted: no window is requested any more
+        onRoom = null; //halted: no window is requested any more, and D4c does not start
+        onDrained = null;
     }
 
     /**

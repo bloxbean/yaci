@@ -50,6 +50,11 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     /** Runs on the loop just before D4c asks for direct delivery; tests put a barrier there. */
     volatile Runnable beforeDirectGrant = () -> {
     };
+    /**
+     * Applied on the loop to a request ("window", "d4c", ...) before it is submitted; tests put a barrier there and
+     * see whether the write runs.
+     */
+    volatile java.util.function.BiFunction<String, Runnable, Runnable> writeHook = (what, write) -> write;
 
     /**
      * @param listener the start's listener chain, as {@code BlockfetchAgent} would call it
@@ -303,6 +308,11 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     @Override
     public void deliverThroughQueue() {
         queue.deliverThroughQueue();
+    }
+
+    @Override
+    public boolean send(String what, Runnable write) {
+        return lifecycle.submit(writeHook.apply(what, write));
     }
 
     @Override

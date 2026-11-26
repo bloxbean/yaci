@@ -99,6 +99,11 @@ final class StartConnection {
     private final EventLoop loop = group.next();
     private final AtomicBoolean retired = new AtomicBoolean();
     /**
+     * Held only around "not retired, then hand a request to Netty" ({@link #submit}) and around retirement's flag:
+     * once {@link #retire()} returns, no request of this start is submitted. Netty's write does not wait.
+     */
+    private final Object submissions = new Object();
+    /**
      * The start's first outcome: null once a handshake was accepted (or the start retired), else the failure that
      * ended it. Until it is done, a connection's start-up notification goes to the starting thread; once it is done,
      * to the loop: one transition, so a fast reconnect never hands work to a starter that has returned.
@@ -184,11 +189,28 @@ final class StartConnection {
 
     /** Retires the start (D1 stop): sets the flag and posts the rest to the loop; never locks, never waits. */
     void retire() {
-        if (!retired.compareAndSet(false, true))
-            return;
+        synchronized (submissions) {
+            if (!retired.compareAndSet(false, true))
+                return;
+        }
         started.complete(null);
         if (!execute(this::retireOnLoop))
             shutdownLoop();
+    }
+
+    /**
+     * Submits a request ({@code write}: an agent call that hands a message to Netty, never waits) unless the start is
+     * retired, atomically with {@link #retire()}. On the loop.
+     *
+     * @return false if retired: nothing was submitted
+     */
+    boolean submit(Runnable write) {
+        synchronized (submissions) {
+            if (retired.get())
+                return false;
+            write.run();
+            return true;
+        }
     }
 
     private void retireOnLoop() {
