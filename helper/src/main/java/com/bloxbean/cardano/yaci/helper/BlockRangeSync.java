@@ -214,6 +214,11 @@ public class BlockRangeSync {
         return control.client() instanceof WindowedRangeClient windowed ? windowed.d4cRanges() : 0;
     }
 
+    /** The current start's client (tests). */
+    RangeClient client() {
+        return control.client();
+    }
+
     private long mainMagic(RangeClient fetcher) {
         AcceptVersion accepted = fetcher != null ? fetcher.getAcceptedVersion() : null;
         return accepted != null && accepted.getVersionData() != null

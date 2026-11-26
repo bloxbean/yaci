@@ -46,10 +46,19 @@ class WaitingBlocksUnitTest {
 
         @Override
         public Runnable schedule(Runnable task, long millis) {
+            java.util.function.LongPredicate held = heldTimers;
+            if (held != null && held.test(millis)) { //held by the test: never runs; its cancellation is recorded
+                java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+                heldTimerCancels.add(cancelled);
+                return () -> cancelled.set(true);
+            }
             ScheduledFuture<?> timer = loopThread.schedule(task, millis, TimeUnit.MILLISECONDS);
             return () -> timer.cancel(false);
         }
     };
+    /** Timers of these delays are held: they never fire, and their cancellation is recorded. */
+    private volatile java.util.function.LongPredicate heldTimers;
+    private final List<java.util.concurrent.atomic.AtomicBoolean> heldTimerCancels = new CopyOnWriteArrayList<>();
     private final Calls listener = new Calls();
     private final Scripted main = new Scripted();
     private final AtomicInteger sideAttempts = new AtomicInteger();
@@ -454,7 +463,8 @@ class WaitingBlocksUnitTest {
 
     @Test
     void aPendingRetryHandedToD4cIsTheNextNumberedAttempt() throws Exception {
-        start(false, 45_000, 5_000, 50); //the retry stays pending until the hand-off
+        start(false, 45_000, 5_000, 50);
+        heldTimers = millis -> millis == 5_000; //the retry stays pending until the hand-off cancels it (Codex F69)
         sideSource = (block, parent, deadline) -> {
             throw new IllegalStateException("the side connection failed too");
         };
@@ -471,6 +481,8 @@ class WaitingBlocksUnitTest {
 
         onLoop(() -> waiting.sideConnectionOnly(true)); //during the pause
         assertThat(main.fetches).as("Codex F63: the ahead fetch and front attempt 1, no retry yet").hasSize(2);
+        assertThat(heldTimerCancels).as("the pending retry was cancelled by the hand-off").hasSize(1)
+                .allMatch(java.util.concurrent.atomic.AtomicBoolean::get);
         waitUntil(() -> listener.reports.stream().anyMatch(r -> r.contains("side connection failed")), 10_000);
 
         assertThat(listener.reports.get(0)).isEqualTo("1 closed");

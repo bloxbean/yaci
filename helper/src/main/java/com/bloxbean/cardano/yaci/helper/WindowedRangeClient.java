@@ -49,6 +49,9 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     private final StartConnection lifecycle;
     /** fetch() admits a range, and the loop publishes that the start ends for good, under it. */
     private final Object admission = new Object();
+    /** Tests only: runs right after a fetch's range was installed, under the admission lock. A no-op otherwise. */
+    volatile Runnable afterInstall = () -> {
+    };
     private final PeerAddress.Tracker peer;
     private final DeliveryQueue queue;
     /** The certifying blocks waiting in the queue for their EBs (ADR 0018 D2); null without inline EB txs. */
@@ -207,12 +210,16 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
      */
     @Override
     public void fetch(Point from, Point to) {
+        boolean displacedAHeldFetch;
         synchronized (admission) { //against endingForGood: admitted before the start ends for good, or refused
-            admit(from, to);
+            displacedAHeldFetch = admit(from, to);
         }
+        if (displacedAHeldFetch) //logged outside the lock: an appender never runs under it
+            log.warn("A fetch made while the last range ended is dropped: the listener fetched first");
     }
 
-    private void admit(Point from, Point to) {
+    /** @return true if this fetch displaced one held behind the running terminal */
+    private boolean admit(Point from, Point to) {
         if (lifecycle.isRetired() || lifecycle.isEnding()) //ending: no connection will come for a new range
             throw new IllegalStateException("fetch() should be called after start()");
         WindowedRange next = new WindowedRange(from, to, settings,
@@ -221,27 +228,29 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
             Slot now = slot.get();
             boolean own = now.phase() == Phase.FINISHING && queue.inTerminalCallbackOf(now.range());
             if (now.phase() == Phase.IDLE || own) {
-                if (slot.compareAndSet(now, new Slot(Phase.ACTIVE, next, null))) {
-                    if (now.held() != null)
-                        log.warn("A fetch made while the last range ended is dropped: the listener fetched first");
+                if (slot.compareAndSet(now, new Slot(Phase.ACTIVE, next, null))) { //admitted: nothing throws now
+                    afterInstall.run();
                     begin(next);
-                    return;
+                    return now.held() != null;
                 }
             } else if (now.phase() == Phase.FINISHING && now.held() == null) {
-                if (slot.compareAndSet(now, new Slot(Phase.FINISHING, now.range(), next)))
-                    return; //started by terminalDelivered
+                if (slot.compareAndSet(now, new Slot(Phase.FINISHING, now.range(), next))) {
+                    afterInstall.run();
+                    return false; //started by terminalDelivered
+                }
             } else {
                 throw new IllegalStateException("A range is in progress");
             }
         }
     }
 
-    /** Starts an admitted range on the loop. */
+    /**
+     * Starts an admitted range on the loop. If the loop is already gone, the start was stopped, and the stop ends this
+     * range as any other: the admitted fetch still returns normally.
+     */
     private void begin(WindowedRange next) {
-        if (!lifecycle.execute(() -> drive(next))) {
+        if (!lifecycle.execute(() -> drive(next)))
             slot.compareAndSet(slot.get(), Slot.IDLE);
-            throw new IllegalStateException("fetch() should be called after start()");
-        }
     }
 
     /** On the loop: start {@code next} now if a connection is up; else the next accepted handshake starts it. */

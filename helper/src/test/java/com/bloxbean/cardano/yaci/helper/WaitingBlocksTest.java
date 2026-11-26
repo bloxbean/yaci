@@ -346,19 +346,20 @@ class WaitingBlocksTest {
     }
 
     @Test
-    void aFetchAdmittedBeforeAPermanentLossRunsAndReturnsNormally() throws Exception {
+    void aFetchHeldAtItsInstallWhileTheLossIsPublishedStillReturnsNormally() throws Exception {
         List<RangeTestBlock> chain = WindowedRangeTest.chain(10);
         peer.select(chain);
         peer.rangeHook = (connection, number, path) -> path.size() > 1 && path.contains(chain.get(9))
                 ? new FakeRangePeer.Reply(path, FakeRangePeer.Ending.CLOSE) //the second range's last window, then a loss
                 : new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
         java.util.concurrent.CountDownLatch inFirstBatchDone = new java.util.concurrent.CountDownLatch(1);
-        java.util.concurrent.CountDownLatch externalReturned = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch installed = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseCaller = new java.util.concurrent.CountDownLatch(1);
         listener.onCall = call -> {
-            if (call.equals("batchDone") && inFirstBatchDone.getCount() > 0) { //the first range's terminal held open
+            if (call.equals("batchDone") && inFirstBatchDone.getCount() > 0) { //held until B is installed
                 inFirstBatchDone.countDown();
                 try {
-                    externalReturned.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                    installed.await(10, java.util.concurrent.TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
@@ -368,32 +369,99 @@ class WaitingBlocksTest {
                 LeiosConfig.builder().oneConnection(true).securityParameter(3).windowBlocks(4).build(),
                 NodeClientConfig.builder().autoReconnect(false).build(), 1_500, 200);
         sync.start(listener);
+        WindowedRangeClient client = (WindowedRangeClient) sync.client();
         java.util.concurrent.atomic.AtomicReference<Object> outcome = new java.util.concurrent.atomic.AtomicReference<>();
 
         sync.fetch(chain.get(0).point(), chain.get(4).point());
         assertThat(inFirstBatchDone.await(20, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        client.afterInstall = () -> { //right after B's held-slot install, under the admission lock
+            installed.countDown();
+            try {
+                releaseCaller.await(20, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
         Thread external = new Thread(() -> {
             try {
-                sync.fetch(chain.get(5).point(), chain.get(9).point()); //held behind the running terminal
+                sync.fetch(chain.get(5).point(), chain.get(9).point());
                 outcome.set("admitted");
             } catch (Throwable t) {
                 outcome.set(t);
             }
-            externalReturned.countDown();
         });
         external.start();
-        external.join(10_000);
-        waitUntil(() -> !sync.isRunning(), 20_000); //the second range ran, then the loss ended the start
+        //A returns, B is promoted and delivers its blocks; the peer then closes, and the loss publisher waits at the
+        //admission lock the caller still holds
+        waitUntil(() -> listener.calls.contains("block " + chain.get(9).hash()), 20_000);
         Thread.sleep(500);
+        assertThat(client.lifecycle().isEnding()).as("not published while the caller holds the lock").isFalse();
+        releaseCaller.countDown();
+        external.join(10_000);
+        client.afterInstall = () -> {
+        };
+        waitUntil(() -> !sync.isRunning(), 20_000);
 
-        assertThat(outcome.get()).as("Codex F59: once admitted, the start's range; no refusal after").isEqualTo(
-                "admitted");
+        assertThat(outcome.get()).as("Codex F59/F67: admitted, so it returns normally").isEqualTo("admitted");
         for (RangeTestBlock block : chain)
             assertThat(listener.count("block " + block.hash())).as("each block once").isEqualTo(1);
-        assertThat(listener.calls.subList(listener.calls.size() - 2, listener.calls.size()))
-                .containsExactly("batchDone", "disconnect");
-        assertThatThrownBy(() -> sync.fetch(chain.get(0).point(), chain.get(1).point()))
-                .as("after the loss: refused").isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void aFetchAfterTheLossIsPublishedButBeforeRetirementIsRefused() throws Exception {
+        List<RangeTestBlock> chain = WindowedRangeTest.chain(10);
+        peer.select(chain);
+        start(LeiosConfig.builder().securityParameter(3).windowBlocks(4), StartConnection.Timings.DEFAULT);
+        WindowedRangeClient client = (WindowedRangeClient) sync.client();
+        java.lang.reflect.Field ending = StartConnection.class.getDeclaredField("ending");
+        ending.setAccessible(true);
+        client.endingForGood(() -> { //what the loop publishes on a permanent loss, under the same lock
+            try {
+                ending.setBoolean(client.lifecycle(), true);
+            } catch (IllegalAccessException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+
+        assertThat(client.lifecycle().isRetired()).isFalse();
+        assertThatThrownBy(() -> sync.fetch(chain.get(0).point(), chain.get(9).point()))
+                .as("Codex F67: refused by `ending` alone").isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void aFetchAdmittedJustBeforeTheLoopShutsDownReturnsNormally() throws Exception {
+        List<RangeTestBlock> chain = WindowedRangeTest.chain(10);
+        peer.select(chain);
+        start(LeiosConfig.builder().securityParameter(3).windowBlocks(4), StartConnection.Timings.DEFAULT);
+        WindowedRangeClient client = (WindowedRangeClient) sync.client();
+        java.util.concurrent.CountDownLatch installed = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        client.afterInstall = () -> { //right after the slot CAS
+            installed.countDown();
+            try {
+                release.await(20, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        java.util.concurrent.atomic.AtomicReference<Object> outcome = new java.util.concurrent.atomic.AtomicReference<>();
+        Thread caller = new Thread(() -> {
+            try {
+                sync.fetch(chain.get(0).point(), chain.get(9).point());
+                outcome.set("returned");
+            } catch (Throwable t) {
+                outcome.set(t);
+            }
+        });
+        caller.start();
+        assertThat(installed.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+
+        sync.stop();
+        waitUntil(() -> client.lifecycle().isTerminated(), 10_000); //the loop is gone
+        release.countDown();
+        caller.join(10_000);
+
+        assertThat(outcome.get()).as("F59 remainder: admitted, so no exception").isEqualTo("returned");
     }
 
     @Test

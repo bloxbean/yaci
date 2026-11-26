@@ -292,8 +292,7 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
             retire(current, new IllegalStateException("The side connection was closed"));
     }
 
-    /** Tests: the last side created (only once admitted), and a pause before a connector's guard. */
-    volatile Side lastOpened;
+    /** Tests: a pause before a connector's guard; a no-op otherwise. */
     volatile Runnable beforeConnectorGuard = () -> {
     };
 
@@ -325,7 +324,6 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
             deadline.admitDial("before opening a side connection", () -> {
                 opened[0] = new Side(address, magic, deadline.remainingMillis()); //its event loop: only once admitted
                 side.set(opened[0]);
-                lastOpened = opened[0];
                 opened[0].start(deadline::isCancelled); //only starts the connecting thread
             });
             current = opened[0];
