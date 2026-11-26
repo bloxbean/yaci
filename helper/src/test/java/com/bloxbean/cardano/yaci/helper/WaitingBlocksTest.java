@@ -355,11 +355,13 @@ class WaitingBlocksTest {
         java.util.concurrent.CountDownLatch inFirstBatchDone = new java.util.concurrent.CountDownLatch(1);
         java.util.concurrent.CountDownLatch installed = new java.util.concurrent.CountDownLatch(1);
         java.util.concurrent.CountDownLatch releaseCaller = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean barrierTimedOut = new java.util.concurrent.atomic.AtomicBoolean();
         listener.onCall = call -> {
             if (call.equals("batchDone") && inFirstBatchDone.getCount() > 0) { //held until B is installed
                 inFirstBatchDone.countDown();
                 try {
-                    installed.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                    if (!installed.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                        barrierTimedOut.set(true);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
@@ -377,7 +379,8 @@ class WaitingBlocksTest {
         client.afterInstall = () -> { //right after B's held-slot install, under the admission lock
             installed.countDown();
             try {
-                releaseCaller.await(20, java.util.concurrent.TimeUnit.SECONDS);
+                if (!releaseCaller.await(20, java.util.concurrent.TimeUnit.SECONDS))
+                    barrierTimedOut.set(true);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
@@ -394,7 +397,7 @@ class WaitingBlocksTest {
         //A returns, B is promoted and delivers its blocks; the peer then closes, and the loss publisher waits at the
         //admission lock the caller still holds
         waitUntil(() -> listener.calls.contains("block " + chain.get(9).hash()), 20_000);
-        Thread.sleep(500);
+        waitUntil(WaitingBlocksTest::lossPublisherBlockedAtTheAdmissionLock, 20_000); //Codex F72
         assertThat(client.lifecycle().isEnding()).as("not published while the caller holds the lock").isFalse();
         releaseCaller.countDown();
         external.join(10_000);
@@ -402,9 +405,23 @@ class WaitingBlocksTest {
         };
         waitUntil(() -> !sync.isRunning(), 20_000);
 
+        assertThat(barrierTimedOut.get()).as("no barrier timed out").isFalse();
         assertThat(outcome.get()).as("Codex F59/F67: admitted, so it returns normally").isEqualTo("admitted");
         for (RangeTestBlock block : chain)
             assertThat(listener.count("block " + block.hash())).as("each block once").isEqualTo(1);
+    }
+
+    /** True while a thread waits for the admission lock inside WindowedRangeClient.endingForGood. */
+    private static boolean lossPublisherBlockedAtTheAdmissionLock() {
+        for (var entry : Thread.getAllStackTraces().entrySet()) {
+            if (entry.getKey().getState() != Thread.State.BLOCKED)
+                continue;
+            for (StackTraceElement frame : entry.getValue())
+                if (frame.getClassName().equals(WindowedRangeClient.class.getName())
+                        && frame.getMethodName().equals("endingForGood"))
+                    return true;
+        }
+        return false;
     }
 
     @Test

@@ -238,6 +238,11 @@ final class StartConnection {
         return current;
     }
 
+    /** True once the start's loop is shutting down or gone (its start retired). */
+    boolean isLoopShutDown() {
+        return group.isShuttingDown();
+    }
+
     /** True once the start's loop has terminated (tests). */
     boolean isTerminated() {
         return group.isTerminated();

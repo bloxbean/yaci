@@ -479,10 +479,11 @@ class WaitingBlocksUnitTest {
         main.fetches.get(1).result().completeExceptionally(new IllegalStateException("closed")); //attempt 1
         waitUntil(() -> listener.calls.contains("RETRYING"), 10_000);
 
+        assertThat(heldTimerCancels).hasSize(1);
+        java.util.concurrent.atomic.AtomicBoolean retry = heldTimerCancels.get(0); //the main retry's own timer
         onLoop(() -> waiting.sideConnectionOnly(true)); //during the pause
         assertThat(main.fetches).as("Codex F63: the ahead fetch and front attempt 1, no retry yet").hasSize(2);
-        assertThat(heldTimerCancels).as("the pending retry was cancelled by the hand-off").hasSize(1)
-                .allMatch(java.util.concurrent.atomic.AtomicBoolean::get);
+        assertThat(retry.get()).as("Codex F74: that retry was cancelled by the hand-off").isTrue();
         waitUntil(() -> listener.reports.stream().anyMatch(r -> r.contains("side connection failed")), 10_000);
 
         assertThat(listener.reports.get(0)).isEqualTo("1 closed");

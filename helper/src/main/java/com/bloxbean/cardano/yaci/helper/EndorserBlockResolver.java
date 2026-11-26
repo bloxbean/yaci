@@ -178,6 +178,7 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
                         millis(timings.mapNanos));
             return new CompleteBlockAssembler.Completed(complete, timings.txBytes);
         } catch (Exception e) {
+            beforeWorkerRetiresSide.run();
             retire(current, e); //a failed attempt, a mapping failure included, never leaves its connection open
             throw e;
         }
@@ -292,7 +293,9 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
             retire(current, new IllegalStateException("The side connection was closed"));
     }
 
-    /** Tests: a pause before a connector's guard; a no-op otherwise. */
+    /** Tests: a pause before a connector's guard, and before a failed attempt retires its side; no-ops otherwise. */
+    volatile Runnable beforeWorkerRetiresSide = () -> {
+    };
     volatile Runnable beforeConnectorGuard = () -> {
     };
 

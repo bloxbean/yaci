@@ -245,12 +245,16 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     }
 
     /**
-     * Starts an admitted range on the loop. If the loop is already gone, the start was stopped, and the stop ends this
-     * range as any other: the admitted fetch still returns normally.
+     * Starts an admitted range on the loop. If the loop is already shut down, the start was stopped, and the stop ends
+     * this range as any other: the admitted fetch still returns normally. Any other refusal (a full task queue on a
+     * live loop) is surfaced: a live start never returns success for a range that will not run.
      */
     private void begin(WindowedRange next) {
-        if (!lifecycle.execute(() -> drive(next)))
-            slot.compareAndSet(slot.get(), Slot.IDLE);
+        if (lifecycle.execute(() -> drive(next)))
+            return;
+        slot.compareAndSet(slot.get(), Slot.IDLE);
+        if (!lifecycle.isLoopShutDown())
+            throw new IllegalStateException("The start's loop refused the range");
     }
 
     /** On the loop: start {@code next} now if a connection is up; else the next accepted handshake starts it. */

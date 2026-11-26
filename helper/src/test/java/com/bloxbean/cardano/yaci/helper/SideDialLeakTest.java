@@ -106,6 +106,16 @@ class SideDialLeakTest {
                     Thread.currentThread().interrupt();
                 }
             };
+            java.util.concurrent.CountDownLatch workerAtRetire = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch releaseWorker = new java.util.concurrent.CountDownLatch(1);
+            resolver.beforeWorkerRetiresSide = () -> { //the handshake worker, held before it retires the side
+                workerAtRetire.countDown();
+                try {
+                    releaseWorker.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            };
             CompletableFuture<Void> stop = new CompletableFuture<>();
             Object lock = new Object();
             AttemptDeadline deadline = new AttemptDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(10), stop,
@@ -123,14 +133,16 @@ class SideDialLeakTest {
             synchronized (lock) { //stop(): cancel under the admission lock
                 stop.complete(null);
             }
-            release.countDown();
-            worker.join(10_000);
+            assertThat(workerAtRetire.await(10, TimeUnit.SECONDS)).as("the worker holds the side open").isTrue();
+            release.countDown(); //the connector decides by its own guard, the side not yet retired by the worker
             connector.get().join(10_000);
             Thread.sleep(300);
+            assertThat(connector.get().isAlive()).as("Codex F60/F61: the connector ended").isFalse();
+            assertThat(accepted.get()).as("Codex F68/F73: it never entered client.start()").isZero();
+            releaseWorker.countDown();
+            worker.join(10_000);
 
             assertThat(worker.isAlive()).isFalse();
-            assertThat(connector.get().isAlive()).as("Codex F60/F61: the connector ended").isFalse();
-            assertThat(accepted.get()).as("Codex F68: it never connected").isZero();
             assertThat(resolver.sidesOpened()).isEqualTo(1L);
             assertThat(group.get().awaitTermination(10, TimeUnit.SECONDS)).as("its event loop group terminated")
                     .isTrue();
