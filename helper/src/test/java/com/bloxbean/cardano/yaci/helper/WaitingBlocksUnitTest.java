@@ -84,11 +84,13 @@ class WaitingBlocksUnitTest {
         }
 
         final List<Integer> attempts = new CopyOnWriteArrayList<>();
+        final List<String> reports = new CopyOnWriteArrayList<>();
 
         @Override
         public void onEndorserBlockUnavailable(EndorserBlockUnavailableEvent event) {
             calls.add(event.getOutcome().name());
             attempts.add(event.getAttempt());
+            reports.add(event.getAttempt() + " " + event.getReason());
         }
 
         @Override
@@ -456,17 +458,23 @@ class WaitingBlocksUnitTest {
         sideSource = (block, parent, deadline) -> {
             throw new IllegalStateException("the side connection failed too");
         };
+        listener.blockFirst = true;
+        queue.block(Era.Babbage, chain(2).get(1), List.of(), new byte[10]); //held until the fetch ahead started
         read(chain(1));
-        waitUntil(() -> main.fetches.size() == 1, 10_000);
-        main.fetches.get(0).result().completeExceptionally(new IllegalStateException("closed")); //ahead: internal
+        waitUntil(() -> main.fetches.size() == 1, 10_000); //ahead: the predecessor is still in its callback
+        waitUntil(() -> listener.calls.size() == 1, 10_000);
+        listener.release.countDown();
+        main.fetches.get(0).result().completeExceptionally(new IllegalStateException("closed")); //internal
         waitUntil(() -> main.fetches.size() == 2, 10_000);
         main.fetches.get(1).result().completeExceptionally(new IllegalStateException("closed")); //attempt 1
         waitUntil(() -> listener.calls.contains("RETRYING"), 10_000);
 
         onLoop(() -> waiting.sideConnectionOnly(true)); //during the pause
-        waitUntil(() -> listener.attempts.size() >= 2, 10_000);
+        waitUntil(() -> listener.reports.stream().anyMatch(r -> r.contains("side connection failed")), 10_000);
 
-        assertThat(listener.attempts.subList(0, 2)).as("Codex F43: not attempt 1 twice").containsExactly(1, 2);
+        assertThat(listener.reports.get(0)).isEqualTo("1 closed");
+        assertThat(listener.reports.stream().filter(r -> r.contains("side connection failed")).findFirst())
+                .as("Codex F43/F58: the side attempt is attempt 2").hasValue("2 the side connection failed too");
     }
 
     @Test
@@ -523,6 +531,7 @@ class WaitingBlocksUnitTest {
         CountDownLatch inDial = new CountDownLatch(1);
         CountDownLatch finishDial = new CountDownLatch(1);
         List<String> events = new CopyOnWriteArrayList<>();
+        CountDownLatch cancelledLatch = new CountDownLatch(1);
         sideSource = (block, parent, deadline) -> {
             deadline.admitDial("test", () -> { //between the check and the start, as the resolver does
                 inDial.countDown();
@@ -533,6 +542,7 @@ class WaitingBlocksUnitTest {
                 }
                 events.add("dial started");
             });
+            cancelledLatch.await(10, TimeUnit.SECONDS); //only after the cancellation completed (Codex F56)
             deadline.admitDial("test", () -> events.add("second dial started"));
             return block;
         };
@@ -542,6 +552,7 @@ class WaitingBlocksUnitTest {
         Thread canceller = new Thread(() -> {
             waiting.cancel(); //stop(): waits for the admitted dial, which a close after it then finds
             events.add("cancelled");
+            cancelledLatch.countDown();
         });
         canceller.start();
         Thread.sleep(200);

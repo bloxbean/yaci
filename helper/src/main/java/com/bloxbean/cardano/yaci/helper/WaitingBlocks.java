@@ -325,11 +325,11 @@ final class WaitingBlocks {
             return;
         front = waiting;
         waiting.frontSinceNanos = System.nanoTime();
-        if (whenNoneLeft != null || remainingMillis(waiting) <= 0) { //no connection will come, or already due
+        if (whenNoneLeft != null || remainingNanos(waiting) <= 0) { //no connection will come, or already due
             expire(waiting); //before any attempt starts: nothing is requested after the deadline
             return;
         }
-        waiting.cancelDeadline = loop.schedule(() -> expire(waiting), remainingMillis(waiting));
+        waiting.cancelDeadline = loop.schedule(() -> deadlineDue(waiting), millisUntil(waiting));
         if (waiting.fetch == WaitingBlock.Fetch.FETCHING) { //fetched ahead: that fetch is its first attempt
             waiting.attempts = 1;
             grantTxs(); //a transaction stage waiting for prefetch credit is the front's now: always granted
@@ -385,8 +385,7 @@ final class WaitingBlocks {
             log.warn("Block {} (slot {}): attempt {} to get the endorser block failed: {}", header.getBlockNumber(),
                     header.getSlot(), waiting.attempts, reason, failure);
         lastLogged = reason;
-        long left = remainingMillis(waiting);
-        if (left <= 0 || !queue.retrying(waiting, assembler.event(header, reason, waiting.attempts,
+        if (remainingNanos(waiting) <= 0 || !queue.retrying(waiting, assembler.event(header, reason, waiting.attempts,
                 Outcome.RETRYING))) {
             expire(waiting); //its budget ran out (or its outcome is already decided)
             return;
@@ -395,7 +394,16 @@ final class WaitingBlocks {
         waiting.cancelPause = loop.schedule(() -> {
             waiting.cancelPause = null;
             attempt(waiting);
-        }, Math.min(assembler.pauseMillis(), left));
+        }, Math.min(assembler.pauseMillis(), millisUntil(waiting)));
+    }
+
+    /** The front's deadline timer: it expires the block once the deadline the queue's commit rule uses has passed. */
+    private void deadlineDue(WaitingBlock waiting) {
+        if (!retired && front == waiting && remainingNanos(waiting) > 0) { //not yet, to the nanosecond: once more
+            waiting.cancelDeadline = loop.schedule(() -> deadlineDue(waiting), millisUntil(waiting));
+            return;
+        }
+        expire(waiting);
     }
 
     /** The front's budget ran out, or no connection will come: exactly one terminal outcome, unless decided. */
@@ -526,10 +534,12 @@ final class WaitingBlocks {
 
     /**
      * Asked before each request of {@code attempt} is written, on the loop or the connection's thread: still wanted,
-     * the start not stopped, and no other block isolated at the front.
+     * the start not stopped, its front deadline not passed, and no other block isolated at the front.
      */
     private boolean wanted(Attempt attempt) {
-        return attempt.live && !cancelled.isDone() && (!isolated || attempt.block == front);
+        WaitingBlock block = attempt.block;
+        boolean due = block.atFront && System.nanoTime() - block.deadlineNanos >= 0; //atFront first: it publishes
+        return attempt.live && !cancelled.isDone() && !due && (!isolated || block == front);
     }
 
     /** The transactions' credit of {@code attempt}: the EB's referenced bytes and K for each transaction. */
@@ -660,8 +670,15 @@ final class WaitingBlocks {
                 ? parent : null;
     }
 
-    private static long remainingMillis(WaitingBlock waiting) {
-        return TimeUnit.NANOSECONDS.toMillis(waiting.deadlineNanos - System.nanoTime());
+    /** The time left before the front's deadline, as the queue's commit rule decides it. */
+    private static long remainingNanos(WaitingBlock waiting) {
+        return waiting.deadlineNanos - System.nanoTime();
+    }
+
+    /** {@link #remainingNanos} in milliseconds, a positive remainder rounded up: a timer never fires early. */
+    private static long millisUntil(WaitingBlock waiting) {
+        long nanos = remainingNanos(waiting);
+        return nanos <= 0 ? 0 : (nanos + 999_999) / 1_000_000;
     }
 
     private static String reasonOf(Throwable failure) {

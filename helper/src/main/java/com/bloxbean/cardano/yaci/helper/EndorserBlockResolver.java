@@ -314,14 +314,15 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
             }
         }
         if (current == null) {
-            Side opened = new Side(address, magic, deadline.remainingMillis());
-            //admitted with cancellation: a stopped start or a given-up attempt dials nothing, and a stop after this
-            //finds the connection registered and closes it
+            Side[] opened = new Side[1];
+            //admitted with cancellation: a stopped start or a given-up attempt creates and dials nothing, and a stop
+            //after this finds the connection registered and closes it
             deadline.admitDial("before opening a side connection", () -> {
-                side.set(opened);
-                opened.start(); //only starts the connecting thread
+                opened[0] = new Side(address, magic, deadline.remainingMillis()); //its event loop: only once admitted
+                side.set(opened[0]);
+                opened[0].start(); //only starts the connecting thread
             });
-            current = opened;
+            current = opened[0];
             timings.newSide = true;
             log.debug("Side connection #{} opened to {}", current.number, address);
         }
@@ -488,6 +489,11 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
         private void start() {
             starting = true;
             Thread thread = new Thread(() -> {
+                if (closed.isDone()) { //closed (a stop) between admission and here: connect nothing, free the client
+                    starting = false;
+                    ClientRetirement.shutdownNow(client, client::shutdown);
+                    return;
+                }
                 try {
                     client.start(); //connects, then waits for the handshake; ends when the client is shut down
                 } catch (Throwable e) {

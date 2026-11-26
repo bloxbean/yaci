@@ -138,6 +138,10 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
         queue.markerFailure(this::markerFailed);
     }
 
+    /** Tests only: runs in fetch() between its first admission check and the install. */
+    static volatile Runnable beforeFetchInstalls = () -> {
+    };
+
     // ---- RangeClient ----
 
     @Override
@@ -209,23 +213,40 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
             throw new IllegalStateException("fetch() should be called after start()");
         WindowedRange next = new WindowedRange(from, to, settings,
                 new RangePublisher(delivery, this::stopped, this::markerFailed), this);
+        beforeFetchInstalls.run(); //tests pause here: past the first check, before the install
         while (true) {
             Slot now = slot.get();
             boolean own = now.phase() == Phase.FINISHING && queue.inTerminalCallbackOf(now.range());
             if (now.phase() == Phase.IDLE || own) {
-                if (slot.compareAndSet(now, new Slot(Phase.ACTIVE, next, null))) {
+                Slot installed = new Slot(Phase.ACTIVE, next, null);
+                if (slot.compareAndSet(now, installed)) {
+                    refuseIfEnding(installed, now); //a permanent loss published meanwhile: no connection will come
                     if (now.held() != null)
                         log.warn("A fetch made while the last range ended is dropped: the listener fetched first");
                     begin(next);
                     return;
                 }
             } else if (now.phase() == Phase.FINISHING && now.held() == null) {
-                if (slot.compareAndSet(now, new Slot(Phase.FINISHING, now.range(), next)))
+                Slot installed = new Slot(Phase.FINISHING, now.range(), next);
+                if (slot.compareAndSet(now, installed)) {
+                    refuseIfEnding(installed, now);
                     return; //started by terminalDelivered
+                }
             } else {
                 throw new IllegalStateException("A range is in progress");
             }
         }
+    }
+
+    /**
+     * Check, install, check again: if the start began ending for good while {@code installed} went in, it is taken
+     * out again (back to {@code before}) and the fetch fails fast, as on a stopped start.
+     */
+    private void refuseIfEnding(Slot installed, Slot before) {
+        if (!lifecycle.isEnding())
+            return;
+        slot.compareAndSet(installed, before);
+        throw new IllegalStateException("fetch() should be called after start()");
     }
 
     /** Starts an admitted range on the loop. */

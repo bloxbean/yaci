@@ -180,6 +180,11 @@ class ParentBlockLookup {
         void start() {
             starting = true;
             Thread thread = new Thread(() -> {
+                if (closed.isDone()) { //the lookup ended (a stop) between admission and here: connect nothing
+                    starting = false;
+                    ClientRetirement.shutdownNow(client, client::shutdown);
+                    return;
+                }
                 try {
                     client.start();
                 } catch (Throwable e) {

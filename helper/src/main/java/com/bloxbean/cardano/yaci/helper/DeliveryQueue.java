@@ -169,7 +169,10 @@ final class DeliveryQueue implements BlockChainDataListener {
     };
     private volatile Consumer<Throwable> markerFailure = e -> log.warn("A listener callback failed", e);
     private final AtomicLong drainRuns = new AtomicLong();
-    /** Runs the gate's idle notification of an ended drain; tests put a barrier before it. */
+    /** Runs between a direct entry's admission and its delivery; tests put a barrier there. */
+    volatile Runnable afterDirectAdmission = () -> {
+    };
+        /** Runs the gate's idle notification of an ended drain; tests put a barrier before it. */
     volatile Consumer<Runnable> idleHook = Runnable::run;
 
     /**
@@ -643,8 +646,8 @@ final class DeliveryQueue implements BlockChainDataListener {
         if (waiting == null || waiting.state != WaitingBlock.State.WAITING)
             return true;
         if (!waiting.atFront && reached != null) {
-            waiting.atFront = true;
             waiting.deadlineNanos = System.nanoTime() + waiting.budgetNanos;
+            waiting.atFront = true; //volatile, written last: a reader that sees it sees the deadline (wanted)
             reached[0] = waiting;
         }
         return false;
@@ -697,10 +700,12 @@ final class DeliveryQueue implements BlockChainDataListener {
                 now = null;
             }
         }
-        if (now != null)
+        if (now != null) {
+            afterDirectAdmission.run(); //tests pause here: after admission (and a halt's record), before delivery
             deliver(now);
-        else
+        } else {
             schedule();
+        }
     }
 
     private void schedule() {

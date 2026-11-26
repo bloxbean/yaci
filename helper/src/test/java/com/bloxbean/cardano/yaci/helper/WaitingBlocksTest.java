@@ -345,6 +345,50 @@ class WaitingBlocksTest {
     }
 
     @Test
+    void anExternalFetchPausedAcrossAPermanentLossIsRefused() throws Exception {
+        List<RangeTestBlock> chain = WindowedRangeTest.chain(10);
+        peer.select(chain);
+        closeAfterTheLastWindowOnce(chain);
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
+                LeiosConfig.builder().oneConnection(true).securityParameter(3).windowBlocks(4).build(),
+                NodeClientConfig.builder().autoReconnect(false).build(), 1_500, 200);
+        sync.start(listener);
+        java.util.concurrent.CountDownLatch paused = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch resume = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<Object> outcome = new java.util.concurrent.atomic.AtomicReference<>();
+        try {
+            sync.fetch(chain.get(0).point(), chain.get(8).point());
+            WindowedRangeClient.beforeFetchInstalls = () -> {
+                paused.countDown();
+                try {
+                    resume.await(20, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            Thread external = new Thread(() -> {
+                try {
+                    sync.fetch(chain.get(8).point(), chain.get(9).point()); //passes the first check: not ending yet
+                    outcome.set("admitted");
+                } catch (Throwable t) {
+                    outcome.set(t);
+                }
+            });
+            external.start();
+            assertThat(paused.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            waitUntil(() -> listener.calls.contains("batchDone"), 20_000); //the loss, published as ending
+            resume.countDown();
+            external.join(10_000);
+        } finally {
+            WindowedRangeClient.beforeFetchInstalls = () -> {
+            };
+        }
+
+        assertThat(outcome.get()).as("Codex F53: check, install, check again").isInstanceOf(
+                IllegalStateException.class);
+    }
+
+    @Test
     void aFetchFromTheBatchDoneOfALossWithAReconnectPendingStillRuns() throws Exception {
         List<RangeTestBlock> chain = WindowedRangeTest.chain(10);
         peer.select(chain);

@@ -84,13 +84,22 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
     /** The state of one certifying block's call: it moves once, from ACTIVE. */
     private enum State {ACTIVE, COMMITTED, CANCELLED, HALTED}
 
-    private static final class Call {
+    /**
+     * Every cancellation of this start's calls completes under it, and its EB and parent connections are admitted
+     * under it ({@link AttemptDeadline#admitDial}): a dial admitted before a stop is registered for its close, and none
+     * is admitted after.
+     */
+    private final Object dialLock = new Object();
+
+    private final class Call {
         final AtomicReference<State> state = new AtomicReference<>(State.ACTIVE);
         final CompletableFuture<Void> cancelled = new CompletableFuture<>();
 
         void cancel() {
             state.compareAndSet(State.ACTIVE, State.CANCELLED);
-            cancelled.complete(null);
+            synchronized (dialLock) {
+                cancelled.complete(null);
+            }
         }
     }
 
@@ -265,7 +274,7 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
             return CompletableFuture.supplyAsync(() -> {
                 //no budget of its own: the block's budget starts at the front; the resolver's stall caps bound it
                 AttemptDeadline deadline = new AttemptDeadline(System.nanoTime() + TimeUnit.DAYS.toNanos(1),
-                        prefetchCancelled);
+                        prefetchCancelled, dialLock);
                 try {
                     return source.complete(block, parent, deadline);
                 } catch (RuntimeException e) {
@@ -382,7 +391,9 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
     private boolean stopReadAhead() {
         if (readAhead == 0)
             return false;
-        prefetchCancelled.complete(null);
+        synchronized (dialLock) {
+            prefetchCancelled.complete(null);
+        }
         prefetcher.shutdownNow();
         synchronized (pending) {
             boolean dropped = !pending.isEmpty();
@@ -400,7 +411,7 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
                                     CompletableFuture<Block> fetchedAhead) {
         HeaderBody header = block.getHeader().getHeaderBody();
         AttemptDeadline deadline = new AttemptDeadline(
-                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMillis), call.cancelled);
+                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMillis), call.cancelled, dialLock);
         String reason = "the budget ran out";
         String lastLogged = null;
         boolean interrupted = false;

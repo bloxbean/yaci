@@ -645,6 +645,49 @@ class DeliveryQueueUnitTest {
     }
 
     @Test
+    void aStopLandingBetweenADirectHaltsAdmissionAndItsDeliveryDropsTheReportAndTheClose() throws Exception {
+        List<String> calls = new CopyOnWriteArrayList<>();
+        DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
+            @Override
+            public void onEndorserBlockUnavailable(
+                    com.bloxbean.cardano.yaci.helper.model.leios.EndorserBlockUnavailableEvent event) {
+                calls.add(event.getOutcome().name());
+            }
+
+            @Override
+            public void onDisconnect() {
+                calls.add("disconnect");
+            }
+        }, 1_000, 50);
+        assertThat(queue.deliverDirectlyIfDrained()).isEqualTo(GRANTED);
+        CountDownLatch admitted = new CountDownLatch(1);
+        CountDownLatch stopped = new CountDownLatch(1);
+        queue.afterDirectAdmission = () -> { //the halt is recorded; delivery has not begun
+            admitted.countDown();
+            try {
+                stopped.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        Thread protocol = new Thread(() -> queue.onEndorserBlockUnavailable(event("SYNC_HALTED")));
+        protocol.start();
+        assertThat(admitted.await(10, TimeUnit.SECONDS)).isTrue();
+
+        Thread stopper = new Thread(() -> {
+            queue.close(); //stop() from another thread, between the halt's admission and its delivery
+            queue.disconnect(true, false); //the retired start's close
+            stopped.countDown();
+        });
+        stopper.start();
+        stopper.join(5_000);
+        protocol.join(5_000);
+
+        assertThat(protocol.isAlive() || stopper.isAlive()).as("both threads complete").isFalse();
+        assertThat(calls).as("Codex F45/F57: the stop won; nothing after it, not even the close").isEmpty();
+    }
+
+    @Test
     void thePartIsRoundedDownOnceNotBeforeMultiplying() {
         assertThat(DeliveryQueue.prefetchPart(10_099, 50)).as("Codex F44").isEqualTo(5_049);
         assertThat(DeliveryQueue.prefetchPart(Long.MAX_VALUE, 100)).isEqualTo(Long.MAX_VALUE);

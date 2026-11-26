@@ -100,7 +100,10 @@ final class StartConnection {
             end.run();
         }
 
-        /** The start is retiring: called once, synchronously, on the retiring thread, before anything is posted. */
+        /**
+         * The start is retiring: called synchronously by every retiring caller, before anything is posted; it must be
+         * idempotent.
+         */
         default void retiring() {
         }
 
@@ -239,9 +242,9 @@ final class StartConnection {
 
     /** Retires the start (D1 stop): sets the flag and posts the rest to the loop; never locks, never waits. */
     void retire() {
+        owner.retiring(); //every caller, synchronously (idempotent): a second stop() never returns before it
         if (!retired.compareAndSet(false, true))
-            return;
-        owner.retiring();
+            return; //only the posted cleanup is done once
         started.complete(null);
         if (!execute(this::retireOnLoop)) {
             owner.retired();
