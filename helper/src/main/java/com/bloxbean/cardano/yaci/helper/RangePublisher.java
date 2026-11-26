@@ -81,7 +81,7 @@ final class RangePublisher {
         if (retired.getAsBoolean())
             return; //stopped from inside batchStarted
         try {
-            DeliveryQueue.withBlockBytes(block.bytes(), () -> delivery.block(block)); //kept for its onParsingError
+            delivery.block(block); //with its bytes: kept for its onParsingError
         } catch (Exception e) { //checked too: a listener may throw one undeclared
             log.error("Error in delivering block {}", block.header().point(), e);
             try {
@@ -103,11 +103,11 @@ final class RangePublisher {
     /** The range's last callback; {@code range} is the range it ends (the start's next fetch is admitted by it). */
     void batchDone(Object range) {
         if (!retired.getAsBoolean())
-            DeliveryQueue.ending(range, delivery::batchDone);
+            delivery.batchDone(range);
     }
 
     void noBlockFound(Object range, Point from, Point to) {
         if (!retired.getAsBoolean())
-            DeliveryQueue.ending(range, () -> delivery.noBlockFound(from, to));
+            delivery.noBlockFound(range, from, to);
     }
 }

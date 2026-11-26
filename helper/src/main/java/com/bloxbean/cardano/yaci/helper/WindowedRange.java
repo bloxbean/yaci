@@ -45,6 +45,21 @@ import java.util.Objects;
  */
 @Slf4j
 final class WindowedRange {
+    /** The requests a range sends; ChainSync's arm its stall clock (D3). */
+    enum Request {
+        INTERSECT, HEADERS, ANCHOR, WINDOW, D4C;
+
+        boolean chainSync() {
+            return this == INTERSECT || this == HEADERS;
+        }
+    }
+
+    /**
+     * An anchor's body credit (D5, "singleton fetches"): one Shelley-era block body at most, mainnet's
+     * {@code maxBlockBodySize}. Held from its request until the body is published or dropped.
+     */
+    static final long ANCHOR_BYTES = 90_112;
+
     enum State {
         /** Waiting for a connection, to classify (again). */
         AWAIT_CONNECTION,
@@ -78,8 +93,13 @@ final class WindowedRange {
         /** Returns credit: the reserved bytes arrived, or were abandoned. */
         void release(long bytes);
 
-        /** Credit that is always granted while the start is open (the header stage's reservation, D5). */
+        /** Credit that is always granted while the start is open (an anchor body's, D5). */
         DeliveryQueue.Grant reserveAlways(long bytes);
+
+        /** The header stage's fixed reservation (D5): always granted, and never holding back a range's own window. */
+        DeliveryQueue.Grant reserveFixed(long bytes);
+
+        void releaseFixed(long bytes);
 
         /** Calls {@link #drainedForD4c(int)} on the loop once the delivery queue delivered everything. */
         void whenDrained(WindowedRange range, int generation);
@@ -101,7 +121,7 @@ final class WindowedRange {
          * ({@link StartConnection#submit}). A request already being handed to Netty when {@code stop()} runs may
          * still be written; its reply is discarded and no callback follows (I-Stop). False: retired, nothing sent.
          */
-        boolean send(String what, Runnable write);
+        boolean send(Request what, Runnable write);
     }
 
     private final Point from;
@@ -134,6 +154,8 @@ final class WindowedRange {
     private long reserved;
     /** The header stage's credit (D5), held while this range streams headers. */
     private long headerCredit;
+    /** An anchor body's credit (D5), held from its request until published or dropped. */
+    private long anchorCredit;
     private long windows;
     /** Byron blocks received by this range, and their bytes: their average sizes Byron windows. */
     private long byronBlocks;
@@ -246,7 +268,7 @@ final class WindowedRange {
         resuming = resume != null;
         start = resuming ? resume.point() : from;
         state = State.CLASSIFY_TO;
-        send("intersect", () -> link.chainSync.findIntersect(to));
+        send(Request.INTERSECT, () -> link.chainSync.findIntersect(to));
     }
 
     void intersectFound(Point point) {
@@ -256,7 +278,7 @@ final class WindowedRange {
                 return;
             }
             state = State.CLASSIFY_FROM;
-            send("intersect", () -> link.chainSync.findIntersect(start));
+            send(Request.INTERSECT, () -> link.chainSync.findIntersect(start));
         } else if (state == State.CLASSIFY_FROM) {
             if (!same(point, start)) {
                 d4c("from is not on the peer's selected chain");
@@ -289,6 +311,7 @@ final class WindowedRange {
             @Override
             void anchored(RangeBlock block) {
                 toHeader = block.header();
+                releaseAnchor(); //published (fetch(P, P)), or dropped: `to` is fetched again in its window
                 if (same(from, to)) {
                     publisher.publish(block); //fetch(P, P): the path is the block itself
                     if (live())
@@ -301,7 +324,8 @@ final class WindowedRange {
                 }
             }
         };
-        send("anchor", () -> link.blockFetch.begin(BlockFetchOwnership.Purpose.ANCHOR, to, to, anchor));
+        if (holdAnchor())
+            send(Request.ANCHOR, () -> link.blockFetch.begin(BlockFetchOwnership.Purpose.ANCHOR, to, to, anchor));
     }
 
     private void anchorFrom() {
@@ -312,6 +336,7 @@ final class WindowedRange {
                 if (fromHeader.blockNo() > toHeader.blockNo()) {
                     d4c("from is above to");
                 } else if (fromHeader.blockNo() <= toHeader.blockNo() - settings.securityParameter()) {
+                    releaseAnchor(); //its entry holds it from now on
                     publisher.publish(block); //step 3: in the final zone, published at once
                     if (live())
                         stream(fromHeader, false);
@@ -321,7 +346,8 @@ final class WindowedRange {
                 }
             }
         };
-        send("anchor", () -> link.blockFetch.begin(BlockFetchOwnership.Purpose.ANCHOR, from, from, anchor));
+        if (holdAnchor()) //kept, while held in the mutable zone, until published
+            send(Request.ANCHOR, () -> link.blockFetch.begin(BlockFetchOwnership.Purpose.ANCHOR, from, from, anchor));
     }
 
     /**
@@ -380,16 +406,17 @@ final class WindowedRange {
     private void stream(RangeHeader startHeader, boolean held) {
         path = new RangeHeaderPath(startHeader, held, toHeader, settings);
         state = State.STREAM;
-        if (headerCredit == 0) { //D5: the mutable zone's k + 2 headers are always reserved while headers stream
-            headerCredit = (long) settings.mutableZoneCapacity() * RangeSettings.MAX_HEADER_BYTES;
-            if (connection.reserveAlways(headerCredit) != DeliveryQueue.Grant.GRANTED) {
+        if (headerCredit == 0) { //D5: the header buffer, k + 2 at least, is reserved while headers stream
+            headerCredit = (long) settings.headerBuffer() * RangeSettings.MAX_HEADER_BYTES;
+            if (connection.reserveFixed(headerCredit) != DeliveryQueue.Grant.GRANTED) {
                 headerCredit = 0;
                 stop();
                 return;
             }
         }
         awaitingFirstReply = true;
-        send("headers", () -> link.chainSync.requestNext(1)); //answered by the roll back to the start; then pipelined
+        //answered by the roll back to the start; then pipelined
+        send(Request.HEADERS, () -> link.chainSync.requestNext(1));
     }
 
     void rollBackward(Point point) {
@@ -440,6 +467,7 @@ final class WindowedRange {
     private void publishHeldFrom() {
         RangeBlock held = heldFrom;
         heldFrom = null;
+        releaseAnchor();
         if (held != null)
             publisher.publish(held);
     }
@@ -450,7 +478,7 @@ final class WindowedRange {
             return true;
         int more = path.headersWanted() - link.chainSync.getOutstanding();
         for (int i = 0; i < more; i++) { //one RequestNext per submission: each checks retirement, each is counted
-            if (!send("headers", () -> link.chainSync.requestNext(1)))
+            if (!send(Request.HEADERS, () -> link.chainSync.requestNext(1)))
                 return false;
         }
         return true;
@@ -492,7 +520,7 @@ final class WindowedRange {
             windowsInFlight++;
             windows++;
             WindowOperation operation = new WindowOperation(generation, window, sizes);
-            if (!send("window", () -> link.blockFetch.begin(BlockFetchOwnership.Purpose.WINDOW,
+            if (!send(Request.WINDOW, () -> link.blockFetch.begin(BlockFetchOwnership.Purpose.WINDOW,
                     window.first().point(), window.last().point(), operation)))
                 return false;
         }
@@ -658,7 +686,7 @@ final class WindowedRange {
                 publisher.noBlockFound(WindowedRange.this, d4cFrom, to);
             }
         };
-        send("d4c", () -> link.blockFetch.begin(BlockFetchOwnership.Purpose.D4C, d4cFrom, to, operation));
+        send(Request.D4C, () -> link.blockFetch.begin(BlockFetchOwnership.Purpose.D4C, d4cFrom, to, operation));
     }
 
     /**
@@ -667,7 +695,7 @@ final class WindowedRange {
      * range stops here), or the write failed and closed the connection inline ({@link #connectionLost()} already
      * froze the range for its reconnect, which is kept). Either way the caller returns at once.
      */
-    private boolean send(String what, Runnable write) {
+    private boolean send(Request what, Runnable write) {
         int gen = generation;
         State before = state;
         if (!connection.send(what, write)) {
@@ -692,13 +720,32 @@ final class WindowedRange {
     /** Abandons everything in flight: later replies of this generation are ignored. */
     private void releaseHeaderCredit() {
         if (headerCredit > 0)
-            connection.release(headerCredit);
+            connection.releaseFixed(headerCredit);
         headerCredit = 0;
+    }
+
+    /** An anchor's body credit, before its request; false: the start is stopped (then the range stopped too). */
+    private boolean holdAnchor() {
+        releaseAnchor();
+        if (connection.reserveAlways(ANCHOR_BYTES) != DeliveryQueue.Grant.GRANTED) {
+            stop();
+            return false;
+        }
+        anchorCredit = ANCHOR_BYTES;
+        return true;
+    }
+
+    /** The anchor's body was published (its entry now holds it) or dropped. */
+    private void releaseAnchor() {
+        if (anchorCredit > 0)
+            connection.release(anchorCredit);
+        anchorCredit = 0;
     }
 
     private void freeze() {
         generation++;
         releaseHeaderCredit();
+        releaseAnchor();
         if (link != null)
             link.blockFetch.abandon();
         heldWindow = null;

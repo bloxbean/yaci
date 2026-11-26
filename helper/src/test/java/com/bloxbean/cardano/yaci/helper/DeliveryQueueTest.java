@@ -181,7 +181,7 @@ class DeliveryQueueTest {
         WindowedRangeClient client = WindowedRangeLifecycleTest.windowedClient("127.0.0.1", peer.port(),
                 NodeClientConfig.defaultConfig(), listener, new StartConnection.Timings(1_000, 30_000), 32L << 20);
         closing.add(client::shutdown);
-        DeliveryQueue.startingOnThisThread(client::start);
+        client.start();
         List<Throwable> caught = new CopyOnWriteArrayList<>();
         listener.onCall = call -> {
             if (call.equals("disconnect"))
@@ -254,7 +254,7 @@ class DeliveryQueueTest {
             }
         };
         sync = windowed(LeiosConfig.builder().securityParameter(3).windowBlocks(4).windowBytes(4_000)
-                .deliveryBudgetBytes(10_000)); //k + 2 headers and one window fit; four 1 KB blocks per window
+                .headersInFlight(4).deliveryBudgetBytes(14_000)); //8 headers and one window of four 1 KB blocks
         sync.start(listener);
 
         sync.fetch(c.get(0).point(), c.get(399).point());

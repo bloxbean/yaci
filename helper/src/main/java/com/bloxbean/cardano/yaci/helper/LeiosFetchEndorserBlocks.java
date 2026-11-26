@@ -15,12 +15,14 @@ import com.bloxbean.cardano.yaci.helper.model.Transaction;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 /**
  * One attempt to get a certifying block's endorser block over LeiosFetch on the start's main connection (ADR 0018
@@ -28,10 +30,13 @@ import java.util.concurrent.TimeUnit;
  * on the start's loop; checking (Blake2b) and mapping ({@code withEndorserBlockTxs}, {@code TransactionListBuilder})
  * run on a small CPU pool, and the result is posted back to the loop (D1). Nothing here waits.
  * <p>
- * Credit (D5, staged): the EB request holds its announced size (at most {@link #MAX_EB_REQUEST_BYTES}) until the EB is
- * checked; the transaction requests hold the EB's referenced bytes until the caller has moved the result into the
- * block's queue entry. A written request a caller gave up keeps its credit until its reply is drained or its
- * connection closes ({@link Credit}).
+ * Credit (D5, staged): the EB request holds its announced size (at most {@link #MAX_EB_REQUEST_BYTES}) while its
+ * references are kept, to the attempt's end; the transaction requests hold the EB's referenced bytes plus K per
+ * transaction until the caller has moved the result into the block's queue entry. A written request a caller gave
+ * up keeps its credit until its reply is drained or its connection closes ({@link Credit}).
+ * <p>
+ * {@code mayWrite} is asked immediately before each request is submitted: an attempt given up (its block skipped, the
+ * start stopped, or another block isolated at the front) submits nothing more.
  */
 final class LeiosFetchEndorserBlocks {
     /** The most an EB request is charged: the {@code MsgLeiosBlock} limit. */
@@ -46,13 +51,15 @@ final class LeiosFetchEndorserBlocks {
                 return thread;
             });
 
-    /** A complete block, its transactions, the EB transaction bytes received, and the credit they hold. */
-    record Resolved(Block block, List<Transaction> transactions, long transactionBytes, Credit credit) {
+    /** A complete block, its transactions, the EB transactions' bytes and count received, and their credit. */
+    record Resolved(Block block, List<Transaction> transactions, long transactionBytes, int transactionCount,
+                    Credit credit) {
     }
 
     /** Reserves the credit for a stage's requests; completes when granted, exceptionally if the start closed. */
     interface Credits {
-        CompletableFuture<Credit> reserve(long bytes, int requests);
+        /** @param transactions the EB's transaction count: K heap bytes each are reserved with {@code bytes} */
+        CompletableFuture<Credit> reserve(long bytes, int transactions);
     }
 
     private LeiosFetchEndorserBlocks() {
@@ -68,11 +75,12 @@ final class LeiosFetchEndorserBlocks {
      *
      * @param ebCredit   the credit already reserved for the EB request
      * @param oneAtATime front isolation (D3): the transaction batches are requested one after another
+     * @param mayWrite   asked on the loop before each request: false stops the attempt, nothing more is sent
      * @param loop       the start's loop: every stage after a reply continues there
      */
     static CompletableFuture<Resolved> fetch(PipelinedLeiosFetchAgent agent, Block certifying,
                                              EbAnnouncementCache.Announced parent, Credit ebCredit, Credits txsCredits,
-                                             boolean oneAtATime, Executor loop) {
+                                             boolean oneAtATime, BooleanSupplier mayWrite, Executor loop) {
         EbAnnouncement announcement = parent.announcement();
         LeiosPoint point = new LeiosPoint(parent.slot(), HexUtil.decodeHexString(announcement.getHash()));
         LeiosEndorserBlockRef ref = LeiosEndorserBlockRef.builder()
@@ -80,31 +88,58 @@ final class LeiosFetchEndorserBlocks {
                 .ebSlot(parent.slot())
                 .ebSize(announcement.getSize())
                 .build();
-        ebCredit.requests(1);
-        CompletableFuture<List<RawEbReferences.Entry>> checked = agent
-                .fetchBlock(point, announcement.getSize(), bytes -> ebCredit.settled())
-                .thenApplyAsync(raw -> check(raw, announcement), CPU)
-                .whenComplete((entries, failure) -> ebCredit.used()); //the references are not kept
-        return checked.thenComposeAsync(entries -> {
-            if (entries.isEmpty()) //an empty EB: the block is delivered with no EB transactions
-                return CompletableFuture.supplyAsync(() -> map(certifying, ref, List.of(), null), CPU);
-            long referenced = entries.stream().mapToLong(RawEbReferences.Entry::size).sum();
-            List<int[]> batches = EndorserBlockResolver.batches(entries, MAX_TXS_REQUEST_BYTES);
-            return txsCredits.reserve(referenced, batches.size()).thenComposeAsync(credit ->
-                    transactions(agent, point, entries, batches, credit, oneAtATime, loop)
-                            .thenApplyAsync(txs -> map(certifying, ref, txs, credit), CPU)
-                            .whenComplete((resolved, failure) -> {
-                                if (failure != null)
-                                    credit.used(); //dropped: released once its requests settle
-                            }), loop);
+        CompletableFuture<Resolved> result;
+        try {
+            result = submit(mayWrite, ebCredit, () -> agent.fetchBlock(point, announcement.getSize(),
+                    bytes -> ebCredit.settled()))
+                    .thenApplyAsync(raw -> check(raw, announcement), CPU)
+                    .thenComposeAsync(entries -> transactions(agent, certifying, ref, point, entries, txsCredits,
+                            oneAtATime, mayWrite, loop), loop);
+        } catch (RuntimeException e) { //thrown before any stage was attached
+            result = CompletableFuture.failedFuture(e);
+        }
+        return result.whenComplete((resolved, failure) -> ebCredit.used()); //the references go with the attempt
+    }
+
+    /** The EB's transactions, checked, then the block mapped: an empty EB requests nothing. */
+    private static CompletableFuture<Resolved> transactions(PipelinedLeiosFetchAgent agent, Block certifying,
+                                                            LeiosEndorserBlockRef ref, LeiosPoint point,
+                                                            List<RawEbReferences.Entry> entries, Credits txsCredits,
+                                                            boolean oneAtATime, BooleanSupplier mayWrite,
+                                                            Executor loop) {
+        if (entries.isEmpty())
+            return CompletableFuture.supplyAsync(() -> map(certifying, ref, List.of(), null), CPU);
+        long referenced = entries.stream().mapToLong(RawEbReferences.Entry::size).sum();
+        List<int[]> batches = EndorserBlockResolver.batches(entries, MAX_TXS_REQUEST_BYTES);
+        return txsCredits.reserve(referenced, entries.size()).thenComposeAsync(credit -> {
+            CompletableFuture<Resolved> mapped;
+            try {
+                mapped = batches(agent, point, entries, batches, credit, oneAtATime, mayWrite, loop)
+                        .thenApplyAsync(txs -> map(certifying, ref, txs, credit), CPU);
+            } catch (RuntimeException e) {
+                mapped = CompletableFuture.failedFuture(e);
+            }
+            return mapped.whenComplete((resolved, failure) -> {
+                if (failure != null)
+                    credit.used(); //dropped: released once its submitted requests settle
+            });
         }, loop);
     }
 
+    /** One request: submitted only if {@code mayWrite} still says so, and counted on its credit as it goes out. */
+    private static <T> CompletableFuture<T> submit(BooleanSupplier mayWrite, Credit credit,
+                                                   java.util.function.Supplier<CompletableFuture<T>> request) {
+        if (!mayWrite.getAsBoolean())
+            return CompletableFuture.failedFuture(new CancellationException("The attempt was given up"));
+        credit.requests(1);
+        return request.get();
+    }
+
     /** The transactions of every batch, checked against their entries, in EB order. */
-    private static CompletableFuture<List<byte[]>> transactions(PipelinedLeiosFetchAgent agent, LeiosPoint point,
-                                                                List<RawEbReferences.Entry> entries,
-                                                                List<int[]> batches, Credit credit,
-                                                                boolean oneAtATime, Executor loop) {
+    private static CompletableFuture<List<byte[]>> batches(PipelinedLeiosFetchAgent agent, LeiosPoint point,
+                                                           List<RawEbReferences.Entry> entries, List<int[]> batches,
+                                                           Credit credit, boolean oneAtATime, BooleanSupplier mayWrite,
+                                                           Executor loop) {
         List<PipelinedLeiosFetchAgent.TxsBatch> requests = new ArrayList<>(batches.size());
         for (int[] batch : batches) {
             long bytes = entries.subList(batch[0], batch[1]).stream().mapToLong(RawEbReferences.Entry::size).sum();
@@ -116,13 +151,17 @@ final class LeiosFetchEndorserBlocks {
             CompletableFuture<?> previous = CompletableFuture.completedFuture(null);
             for (int i = 0; i < batches.size(); i++) {
                 int index = i;
-                CompletableFuture<List<byte[]>> next = previous.thenComposeAsync(done -> agent.fetchBlockTxs(point,
-                                List.of(requests.get(index)), bytes -> credit.settled()).get(0), loop)
+                CompletableFuture<List<byte[]>> next = previous.thenComposeAsync(done -> submit(mayWrite, credit,
+                                () -> agent.fetchBlockTxs(point, List.of(requests.get(index)),
+                                        bytes -> credit.settled()).get(0)), loop)
                         .thenApplyAsync(raw -> checkBatch(raw, entries, batches.get(index)), CPU);
                 checked.add(next);
                 previous = next;
             }
         } else {
+            if (!mayWrite.getAsBoolean())
+                return CompletableFuture.failedFuture(new CancellationException("The attempt was given up"));
+            credit.requests(requests.size());
             List<CompletableFuture<LeiosRawCbor>> replies = agent.fetchBlockTxs(point, requests,
                     bytes -> credit.settled());
             for (int i = 0; i < batches.size(); i++) {
@@ -155,7 +194,7 @@ final class LeiosFetchEndorserBlocks {
         long bytes = 0;
         for (byte[] tx : txs)
             bytes += tx.length;
-        return new Resolved(complete, TransactionListBuilder.build(complete), bytes, credit);
+        return new Resolved(complete, TransactionListBuilder.build(complete), bytes, txs.size(), credit);
     }
 
     /** The checks' own deadline: none (the front's budget is the queue's commit rule). */
@@ -182,7 +221,7 @@ final class LeiosFetchEndorserBlocks {
             this.prefetch = prefetch;
         }
 
-        /** {@code count} requests will hold this credit. */
+        /** {@code count} more requests hold this credit: counted as each is submitted. */
         synchronized void requests(int count) {
             unsettled += count;
         }

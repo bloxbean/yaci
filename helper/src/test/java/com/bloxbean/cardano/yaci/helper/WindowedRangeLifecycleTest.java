@@ -59,7 +59,7 @@ class WindowedRangeLifecycleTest {
     /** A windowed client with short reconnect and promotion delays (no CompleteBlockAssembler in front). */
     private void startClient(long promotionMillis) {
         newClient(promotionMillis, HANDSHAKE_TIMEOUT_MILLIS);
-        DeliveryQueue.startingOnThisThread(client::start); //as SyncControl starts it
+        client.start(); //as SyncControl starts it
     }
 
     private void newClient(long promotionMillis, long handshakeTimeoutMillis) {
@@ -175,7 +175,7 @@ class WindowedRangeLifecycleTest {
             client.shutdown();
             atGrant.countDown();
         };
-        DeliveryQueue.startingOnThisThread(client::start);
+        client.start();
 
         client.fetch(c.get(0).point(), c.get(19).point());
         assertThat(atGrant.await(20, TimeUnit.SECONDS)).isTrue();
@@ -190,7 +190,7 @@ class WindowedRangeLifecycleTest {
     void aStopAfterAWindowsGrantEndsTheRangeWithNoCallbackAfterIt() throws Exception {
         List<RangeTestBlock> c = WindowedRangeTest.chain(20);
         peer.select(c);
-        assertNothingAfterAStopAt("window", stack -> true, c, RangeSettings.of(3, 4, 2L * 1024 * 1024));
+        assertNothingAfterAStopAt(WindowedRange.Request.WINDOW, stack -> true, c, RangeSettings.of(3, 4, 2L * 1024 * 1024));
     }
 
     @Test
@@ -198,14 +198,14 @@ class WindowedRangeLifecycleTest {
         List<RangeTestBlock> c = WindowedRangeTest.chain(20);
         peer.select(c);
         wrongBlockAt9(c, FakeRangePeer.Ending.BATCH_DONE);
-        assertNothingAfterAStopAt("d4c", stack -> true, c, RangeSettings.of(3, 4, 2L * 1024 * 1024));
+        assertNothingAfterAStopAt(WindowedRange.Request.D4C, stack -> true, c, RangeSettings.of(3, 4, 2L * 1024 * 1024));
     }
 
     @Test
     void aStopAtTheHeaderRefillOfARollForwardEndsItWithoutAnException() throws Exception {
         List<RangeTestBlock> c = WindowedRangeTest.chain(20);
         peer.select(c);
-        assertNothingAfterAStopAt("headers", //two headers in flight: rollForward refills the pipeline
+        assertNothingAfterAStopAt(WindowedRange.Request.HEADERS, //two headers in flight: rollForward refills the pipeline
                 stack -> stack.stream().anyMatch(frame -> frame.getMethodName().equals("rollForward")), c,
                 RangeSettings.of(3, 4, 2L * 1024 * 1024, 2, 2));
     }
@@ -216,7 +216,7 @@ class WindowedRangeLifecycleTest {
      * on. A request already handed to Netty may still be written (I-Stop); here the range is retired first, so: no
      * request is submitted from then on, no callback is delivered, and no exception reaches the channel.
      */
-    private void assertNothingAfterAStopAt(String what,
+    private void assertNothingAfterAStopAt(WindowedRange.Request what,
                                            java.util.function.Predicate<List<StackTraceElement>> where,
                                            List<RangeTestBlock> c, RangeSettings settings) throws Exception {
         DeliveryQueue queue = new DeliveryQueue(listener, 32L << 20);
@@ -238,7 +238,7 @@ class WindowedRangeLifecycleTest {
                     submittedAfterStop.incrementAndGet();
                 write.run();
             };
-            if (!request.equals(what) || !where.test(List.of(Thread.currentThread().getStackTrace()))
+            if (request != what || !where.test(List.of(Thread.currentThread().getStackTrace()))
                     || !fired.compareAndSet(false, true))
                 return counted;
             io.netty.channel.ChannelPipeline pipeline = client.lifecycle().current().channel().pipeline();
@@ -265,7 +265,7 @@ class WindowedRangeLifecycleTest {
             }
             return counted;
         };
-        DeliveryQueue.startingOnThisThread(client::start);
+        client.start();
 
         client.fetch(c.get(0).point(), c.get(19).point());
         assertThat(stopped.await(20, TimeUnit.SECONDS)).as("stop() returned while the loop was paused").isTrue();
@@ -288,7 +288,7 @@ class WindowedRangeLifecycleTest {
                 new java.util.concurrent.atomic.AtomicInteger(-1);
         CountDownLatch done = new CountDownLatch(1);
         client.writeHook = (request, write) -> {
-            boolean refill = request.equals("headers") && List.of(Thread.currentThread().getStackTrace()).stream()
+            boolean refill = request == WindowedRange.Request.HEADERS && List.of(Thread.currentThread().getStackTrace()).stream()
                     .anyMatch(frame -> frame.getMethodName().equals("rollBackward"));
             if (!refill)
                 return write;
@@ -305,7 +305,7 @@ class WindowedRangeLifecycleTest {
             }
             return write;
         };
-        DeliveryQueue.startingOnThisThread(client::start);
+        client.start();
 
         client.fetch(c.get(0).point(), c.get(19).point());
         assertThat(done.await(20, TimeUnit.SECONDS)).as("a second RequestNext of the batch was offered").isTrue();
@@ -324,7 +324,7 @@ class WindowedRangeLifecycleTest {
         AtomicBoolean fired = new AtomicBoolean();
         List<Throwable> channelErrors = new java.util.concurrent.CopyOnWriteArrayList<>();
         client.writeHook = (request, write) -> {
-            boolean refill = request.equals("headers") && List.of(Thread.currentThread().getStackTrace()).stream()
+            boolean refill = request == WindowedRange.Request.HEADERS && List.of(Thread.currentThread().getStackTrace()).stream()
                     .anyMatch(frame -> frame.getMethodName().equals("rollForward"));
             if (!refill || !fired.compareAndSet(false, true))
                 return write;
@@ -340,7 +340,7 @@ class WindowedRangeLifecycleTest {
                 link.channel().close();
             };
         };
-        DeliveryQueue.startingOnThisThread(client::start);
+        client.start();
 
         client.fetch(c.get(0).point(), c.get(19).point());
         waitUntil(listener::ended, 20_000);
@@ -595,7 +595,7 @@ class WindowedRangeLifecycleTest {
             }
         };
         client = client(com.bloxbean.cardano.yaci.core.network.NodeClientConfig.defaultConfig(), 300);
-        DeliveryQueue.startingOnThisThread(client::start);
+        client.start();
         assertThat(client.isRunning()).isTrue();
         assertThat(peer.connections.get()).as("no timeout was charged for the callback").isEqualTo(1);
         client.shutdown();
@@ -612,7 +612,7 @@ class WindowedRangeLifecycleTest {
             holder[0] = windowedClient("127.0.0.1", quiet.port(),
                     com.bloxbean.cardano.yaci.core.network.NodeClientConfig.defaultConfig(), stopping,
                     StartConnection.Timings.DEFAULT, 32L << 20);
-            DeliveryQueue.startingOnThisThread(holder[0]::start); //as SyncControl starts it
+            holder[0].start(); //as SyncControl starts it
             waitUntil(() -> holder[0].lifecycle().isTerminated(), 10_000);
             assertThat(quiet.received(0, 0)).as("no version proposal after the stop").isEmpty();
         } finally {

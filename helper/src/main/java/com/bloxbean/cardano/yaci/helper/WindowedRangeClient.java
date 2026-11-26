@@ -14,8 +14,12 @@ import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.Reason;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant;
+import com.bloxbean.cardano.yaci.core.exception.BlockParseRuntimeException;
+import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.PipelinedLeiosFetchAgent;
+import com.bloxbean.cardano.yaci.helper.listener.TransactionListBuilder;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -63,7 +67,10 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
      * Applied on the loop to a request ("window", "d4c", ...) before it is submitted; tests put a barrier there and
      * see whether the write runs.
      */
-    volatile java.util.function.BiFunction<String, Runnable, Runnable> writeHook = (what, write) -> write;
+    volatile java.util.function.BiFunction<WindowedRange.Request, Runnable, Runnable> writeHook =
+            (what, write) -> write;
+    /** The thread inside {@link #start}: its start-up {@code onDisconnect} is delivered at once, as today (D1). */
+    private volatile Thread startingThread;
 
     /**
      * @param listener the start's listener chain, as {@code BlockfetchAgent} would call it
@@ -109,7 +116,8 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
         policy.validate(); //a configuration that can never connect fails the start now
         this.versionTable = N2NVersionTableConstant.v4AndAbove(protocolMagic);
         this.settings = settings;
-        this.delivery = RangeDelivery.synchronous(listener);
+        this.delivery = new Deliveries(RangeDelivery.synchronous(listener),
+                assembler != null ? assembler.cache() : null);
         this.queue = queue;
         this.halted = halted;
         this.peer = new PeerAddress.Tracker(host, port);
@@ -124,9 +132,7 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
             public Runnable schedule(Runnable task, long millis) {
                 return lifecycle.schedule(task, millis);
             }
-        }, lifecycle::current, queue::isDirect, settings.endorserBlocksAhead());
-        if (assembler != null)
-            assembler.completeInQueue(waiting);
+        }, new MainLeiosFetch(), queue::isDirect, queue.heapPerTransaction());
         queue.afterTerminal(this::terminalDelivered);
         this.stallNanos = TimeUnit.MILLISECONDS.toNanos(timings.stallMillis());
         queue.markerFailure(this::markerFailed);
@@ -139,7 +145,12 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
         if (receiver != null)
             throw new IllegalArgumentException("A windowed range publishes to its listener only");
         lifecycle.schedule(this::watchStalls, WATCH_MILLIS);
-        lifecycle.start();
+        startingThread = Thread.currentThread();
+        try {
+            lifecycle.start();
+        } finally {
+            startingThread = null;
+        }
     }
 
     /**
@@ -165,7 +176,7 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
             }
         } finally {
             if (waiting != null && log.isDebugEnabled() && ++watches % 10 == 0)
-                log.debug("LeiosFetch {}", waiting.pipeline());
+                log.debug("LeiosFetch {}", waiting.pipeline(depth()));
             lifecycle.schedule(this::watchStalls, WATCH_MILLIS);
         }
     }
@@ -250,13 +261,21 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     /** Retires the start at once; its connection closes on the start's loop (D1, I-Stop). Never waits. */
     @Override
     public void shutdown() {
-        lifecycle.retire();
+        retireAtOnce();
     }
 
     /** As {@link #shutdown()}: retirement is a flag and a posted close, so every stop() publishes it now. */
     @Override
     public void retireAtOnce() {
+        if (waiting != null && !lifecycle.isRetired() && !lifecycle.execute(waiting::retire))
+            waiting.retire(); //the loop is gone: nothing else runs there
         lifecycle.retire();
+    }
+
+    /** The deepest LeiosFetch pipeline of the current connection (D3). */
+    private int depth() {
+        RangeLink link = lifecycle.current();
+        return link != null ? link.leiosFetch.getMaxDepthReached() : 0;
     }
 
     /** True until the start is retired: also while a connection is being replaced (C11). */
@@ -350,7 +369,7 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     @Override
     public void linkLost(RangeLink link) {
         if (waiting != null)
-            waiting.lost(link.leiosFetch.getInFlightCount() > 0);
+            waiting.lost(remoteCloseWithLeiosFetch(link));
         WindowedRange current = active();
         if (current != null)
             current.connectionLost();
@@ -359,15 +378,27 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     /** V6: a remote close with LeiosFetch outstanding is private (D3); a range in D4c carries none. */
     @Override
     public boolean closeIsPrivate(RangeLink link) {
-        return waiting != null && link.leiosFetch.getInFlightCount() > 0;
+        return remoteCloseWithLeiosFetch(link);
+    }
+
+    /** The peer closed while LeiosFetch requests were outstanding: not this side's own abort of the protocol. */
+    private boolean remoteCloseWithLeiosFetch(RangeLink link) {
+        return waiting != null && link.leiosFetch.getInFlightCount() > 0 && !link.leiosFetch.abortedLocally();
+    }
+
+    /** The connection policy gave up: a pending front gets its outcome queued first (its deadline runs here). */
+    @Override
+    public void ending(Runnable end) {
+        if (waiting != null && waiting.frontPending())
+            waiting.whenFrontDecided(end);
+        else
+            end.run();
     }
 
     @Override
     public void disconnected(StartConnection.Disconnect kind) {
-        if (kind == StartConnection.Disconnect.CLOSE)
-            delivery.disconnected(); //a close passes retirement (I-Stop)
-        else
-            DeliveryQueue.notAClose(delivery::disconnected);
+        //a close passes retirement (I-Stop); one reported while start() runs on its caller is delivered at once
+        queue.disconnect(kind == StartConnection.Disconnect.CLOSE, Thread.currentThread() == startingThread);
     }
 
     // ---- WindowedRange.Connection ----
@@ -375,7 +406,7 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     @Override
     public void finishing(WindowedRange ended) {
         if (waiting != null && log.isDebugEnabled())
-            log.debug("Range {} done: LeiosFetch {}", ended, waiting.pipeline());
+            log.debug("Range {} done: LeiosFetch {}", ended, waiting.pipeline(depth()));
         Slot now = slot.get();
         if (now.phase() == Phase.ACTIVE && now.range() == ended)
             slot.compareAndSet(now, new Slot(Phase.FINISHING, ended, null));
@@ -397,6 +428,16 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     @Override
     public DeliveryQueue.Grant reserveAlways(long bytes) {
         return queue.reserveFront(bytes);
+    }
+
+    @Override
+    public DeliveryQueue.Grant reserveFixed(long bytes) {
+        return queue.reserveFixed(bytes);
+    }
+
+    @Override
+    public void releaseFixed(long bytes) {
+        queue.releaseFixed(bytes);
     }
 
     @Override
@@ -425,9 +466,9 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     }
 
     @Override
-    public boolean send(String what, Runnable write) {
+    public boolean send(WindowedRange.Request what, Runnable write) {
         RangeLink link = lifecycle.current();
-        if (link != null && (what.equals("headers") || what.equals("intersect")))
+        if (link != null && what.chainSync())
             link.chainSyncClock.requestWritten(System.nanoTime()); //D3: armed until its reply
         return lifecycle.submit(writeHook.apply(what, write));
     }
@@ -528,6 +569,106 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
             WindowedRange current = target();
             if (current != null)
                 current.unreadableReply();
+        }
+    }
+
+    /**
+     * Where a range's callbacks go (ADR 0018 D2): into the start's queue, each with the facts the listener interface
+     * has no room for as arguments (a block's bytes, the range a terminal ends). A certifying block waits there for
+     * its EB. On D4c's direct path, blocks go through today's chain ({@code CompleteBlockAssembler}), which completes
+     * them synchronously, and the queue delivers them at once.
+     */
+    private final class Deliveries implements RangeDelivery {
+        private final RangeDelivery today;
+        /** Announcements are indexed on read (ADR 0017 D4); null without inline EB transactions. */
+        private final EbAnnouncementCache cache;
+
+        Deliveries(RangeDelivery today, EbAnnouncementCache cache) {
+            this.today = today;
+            this.cache = cache;
+        }
+
+        @Override
+        public void batchStarted() {
+            queue.batchStarted();
+        }
+
+        @Override
+        public void block(RangeBlock block) {
+            if (queue.isDirect()) {
+                today.block(block);
+                return;
+            }
+            if (block.byronBlock() != null) {
+                queue.byronBlock(block.byronBlock(), block.bytes());
+                return;
+            }
+            if (block.byronEbBlock() != null) {
+                queue.byronEbBlock(block.byronEbBlock(), block.bytes());
+                return;
+            }
+            Block b = block.block();
+            List<com.bloxbean.cardano.yaci.helper.model.Transaction> transactions = TransactionListBuilder.build(b);
+            if (waiting != null && Boolean.TRUE.equals(b.getHeader().getHeaderBody().getLeiosCertInBody())) {
+                waiting.read(b.getEra(), b, transactions, block.bytes());
+                return;
+            }
+            if (cache != null) {
+                var header = b.getHeader().getHeaderBody();
+                cache.put(header.getBlockHash(), header.getSlot(), header.getEbAnnouncement());
+            }
+            queue.block(b.getEra(), b, transactions, block.bytes());
+        }
+
+        @Override
+        public void parsingError(BlockParseRuntimeException e) {
+            queue.onParsingError(e);
+        }
+
+        @Override
+        public void batchDone(Object range) {
+            queue.batchDone(range);
+        }
+
+        @Override
+        public void noBlockFound(Object range, Point from, Point to) {
+            queue.noBlockFound(range, from, to);
+        }
+
+        @Override
+        public void disconnected() {
+            queue.disconnect(true, false);
+        }
+    }
+
+    /** The current connection's LeiosFetch, for {@link WaitingBlocks} (D3). */
+    private final class MainLeiosFetch implements WaitingBlocks.MainConnection {
+        @Override
+        public WaitingBlocks.Main state() {
+            RangeLink link = lifecycle.current();
+            if (link == null || !link.accepted || lifecycle.isRetired())
+                return WaitingBlocks.Main.NO_CONNECTION;
+            return link.leiosFetch.isReady() ? WaitingBlocks.Main.READY : WaitingBlocks.Main.NO_LEIOS_FETCH;
+        }
+
+        @Override
+        public String noLeiosFetch() {
+            RangeLink link = lifecycle.current();
+            return link != null ? String.valueOf(PipelinedLeiosFetchAgent.versionProblem(
+                    link.handshake.getProtocolVersion())) : "no connection";
+        }
+
+        @Override
+        public java.util.concurrent.CompletableFuture<LeiosFetchEndorserBlocks.Resolved> fetch(
+                Block certifying, EbAnnouncementCache.Announced parent, LeiosFetchEndorserBlocks.Credit ebCredit,
+                LeiosFetchEndorserBlocks.Credits txsCredits, boolean oneAtATime, BooleanSupplier mayWrite) {
+            RangeLink link = lifecycle.current();
+            return LeiosFetchEndorserBlocks.fetch(link.leiosFetch, certifying, parent, ebCredit, txsCredits,
+                    oneAtATime, () -> mayWrite.getAsBoolean() && !lifecycle.isRetired() && link == lifecycle.current(),
+                    task -> {
+                        if (!lifecycle.execute(task))
+                            task.run();
+                    });
         }
     }
 }

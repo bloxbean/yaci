@@ -168,24 +168,79 @@ class WaitingBlocksTest {
     }
 
     @Test
-    void aListenerBlockingLongerThanTheStallTimeIsNoStall() throws Exception {
+    void aListenerBlockingLongerThanTheStallTimeWhileAWindowIsOutstandingIsNoStall() throws Exception {
         List<RangeTestBlock> chain = WindowedRangeTest.chain(10);
         peer.select(chain);
+        peer.delayRange = 3; //after the two anchors: the first window, requested while block 0's callback blocks
+        peer.delayRangeMillis = 2_000;
+        long[] blockedNanos = new long[2];
         listener.onCall = call -> {
-            if (call.equals("block " + chain.get(2).hash())) {
+            if (call.equals("block " + chain.get(0).hash())) { //`from`, published from its anchor
+                blockedNanos[0] = System.nanoTime();
                 try {
                     Thread.sleep(2_500);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
+                blockedNanos[1] = System.nanoTime();
             }
         };
+        start(LeiosConfig.builder().securityParameter(3).windowBlocks(4).windowsInFlight(1),
+                new StartConnection.Timings(15_000, 30_000, 1_000));
+
+        sync.fetch(chain.get(0).point(), chain.get(9).point());
+        waitUntil(listener::ended, 20_000);
+
+        long requested = peer.delayedRangeReceivedNanos;
+        assertThat(requested).as("the window was requested while the listener blocked")
+                .isBetween(blockedNanos[0], blockedNanos[1]);
+        assertThat(peer.connections.get()).as("no false stall").isEqualTo(1);
+    }
+
+    @Test
+    void aBodyArrivingInSegmentsOverLongerThanTheStallTimeIsNoStall() throws Exception {
+        List<RangeTestBlock> chain = WindowedRangeTest.chain(10);
+        peer.select(chain);
+        peer.slowBodyRange = 2; //the `from` anchor's body: 64-byte segments over 2 s
+        peer.slowBodyMillis = 2_000;
         start(LeiosConfig.builder().securityParameter(3).windowBlocks(4), new StartConnection.Timings(15_000,
                 30_000, 1_000));
 
         sync.fetch(chain.get(0).point(), chain.get(9).point());
         waitUntil(listener::ended, 20_000);
 
-        assertThat(peer.connections.get()).as("no false stall").isEqualTo(1);
+        assertThat(peer.connections.get()).as("segments are BlockFetch progress (D3)").isEqualTo(1);
+    }
+
+    @Test
+    void aConnectionPolicyThatGivesUpStillLetsTheFrontReachItsOutcome() throws Exception {
+        peer.closeOnLeiosFetch = connection -> true;
+        for (int i = 2; i < 200; i++)
+            peer.closeBeforeHandshake.add(i); //no reconnect or side connection succeeds
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
+                LeiosConfig.builder().oneConnection(true).skipUnavailableEndorserBlocks(true).build(),
+                NodeClientConfig.builder().initialRetryDelayMs(50).maxRetryAttempts(1).build(), 1_500, 200);
+        sync.start(listener);
+
+        sync.fetch(c.get(0).point(), c.get(1).point());
+        waitUntil(() -> listener.calls.contains("block " + c.get(0).hash()), 20_000);
+        waitUntil(() -> !sync.isRunning(), 10_000);
+
+        List<String> calls = listener.withoutDisconnects();
+        assertThat(calls).contains("unavailable DELIVERED_WITHOUT_EB_TXS");
+        assertThat(calls.indexOf("block " + c.get(0).hash()))
+                .isGreaterThan(calls.indexOf("unavailable DELIVERED_WITHOUT_EB_TXS"));
+    }
+
+    @Test
+    void aLeiosFetchAbortOfOurOwnIsAGenuineClose() throws Exception {
+        peer.leiosBlockReply = new byte[]{(byte) 0x81, 0x18, 0x63}; //[99]: no LeiosFetch message, undecodable
+        start(LeiosConfig.builder().skipUnavailableEndorserBlocks(true), StartConnection.Timings.DEFAULT);
+
+        sync.fetch(c.get(0).point(), c.get(1).point());
+        waitUntil(listener::ended, 20_000);
+
+        assertThat(listener.count("disconnect")).as("not V6's private close: onDisconnect delivered")
+                .isGreaterThanOrEqualTo(2);
     }
 }

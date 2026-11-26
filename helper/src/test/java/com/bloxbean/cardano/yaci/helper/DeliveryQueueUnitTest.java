@@ -102,7 +102,7 @@ class DeliveryQueueUnitTest {
         AtomicReference<Object> ended = new AtomicReference<>();
         queue.afterTerminal(ended::set);
 
-        DeliveryQueue.ending(rangeA, queue::batchDone);
+        queue.batchDone(rangeA);
         waitUntil(() -> ended.get() != null, 10_000);
 
         assertThat(seen).containsExactly("inside A true, B false");
@@ -226,7 +226,7 @@ class DeliveryQueueUnitTest {
                 calls.add("disconnect");
             }
         }, BUDGET);
-        DeliveryQueue.withBlockBytes(bytes, () -> queue.onBlock(Era.Babbage, block, List.of()));
+        queue.block(Era.Babbage, block, List.of(), bytes);
         assertThat(inBlock.await(10, TimeUnit.SECONDS)).isTrue();
         queue.close();
         queue.onRollback(slot(5)); //a producer that passed its own retirement check before stop()
@@ -257,19 +257,21 @@ class DeliveryQueueUnitTest {
     }
 
     @Test
-    void endorserBlockTransactionsAreChargedToTheirBlocksEntry() throws Exception {
+    void anEntryIsChargedItsBytesAndKForEachTransaction() throws Exception {
         Block block = BlockSerializer.INSTANCE.deserialize(
                 RangeTestBlock.babbage(7, 121, "99".repeat(32), 1000, 0).blockBytes());
         Slots busy = new Slots();
         busy.blockAt = 1;
-        DeliveryQueue queue = new DeliveryQueue(busy, 10_000_000);
+        DeliveryQueue queue = new DeliveryQueue(busy, 10_000_000, 50, 3_000);
         queue.onRollback(slot(1)); //holds the drain: the block below stays queued
         assertThat(busy.blocked.await(10, TimeUnit.SECONDS)).isTrue();
+        List<com.bloxbean.cardano.yaci.helper.model.Transaction> twoThousand = java.util.Collections.nCopies(2_000,
+                com.bloxbean.cardano.yaci.helper.model.Transaction.builder().build());
 
-        DeliveryQueue.withEndorserBlockBytes(6_000_000, () -> queue.onBlock(Era.Babbage, block, List.of()));
+        queue.block(Era.Babbage, block, twoThousand, new byte[1_000]); //1 kB on the wire, 2,000 transactions
 
         assertThat(queue.reserve(5_000_000, () -> {
-        })).as("6 MB of EB transactions are held").isEqualTo(WAIT);
+        })).as("6 MB of heap estimated for the queued block").isEqualTo(WAIT);
         busy.release.countDown();
     }
 
@@ -347,36 +349,6 @@ class DeliveryQueueUnitTest {
         assertThat(queue.reserve(1, room::incrementAndGet)).isEqualTo(WAIT);
     }
 
-    @Test
-    void theAssemblerHandsACompletedBlocksEndorserBlockBytesToItsQueueEntry() throws Exception {
-        Block certifying = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-10027.hex"));
-        Slots busy = new Slots();
-        busy.blockAt = 1;
-        DeliveryQueue queue = new DeliveryQueue(busy, 10_000_000);
-        queue.onRollback(slot(1)); //holds the drain: the block below stays queued
-        assertThat(busy.blocked.await(10, TimeUnit.SECONDS)).isTrue();
-        CompleteBlockAssembler.EndorserBlockSource source = new CompleteBlockAssembler.EndorserBlockSource() {
-            @Override
-            public Block complete(Block block, Point knownParent, AttemptDeadline deadline) {
-                return block;
-            }
-
-            @Override
-            public CompleteBlockAssembler.Completed completeCounted(Block block, Point knownParent,
-                                                                   AttemptDeadline deadline) {
-                return new CompleteBlockAssembler.Completed(block, 6_000_000);
-            }
-        };
-        CompleteBlockAssembler assembler = new CompleteBlockAssembler(queue, new EbAnnouncementCache(), source, false,
-                new AtomicBoolean(), d -> {
-        }, 1_000, 100, 0);
-
-        assembler.onBlock(Era.Conway, certifying, List.of());
-
-        assertThat(queue.reserve(5_000_000, () -> {
-        })).as("the 6 MB the resolver received are held with the block").isEqualTo(WAIT);
-        busy.release.countDown();
-    }
 
     // ---- review round 7 ----
 
@@ -510,7 +482,7 @@ class DeliveryQueueUnitTest {
         DeliveryQueue queue = new DeliveryQueue(listener, BUDGET);
         CountDownLatch atFront = new CountDownLatch(1);
         queue.onFrontReached(reached -> atFront.countDown());
-        queue.waitFor(waiting);
+        queue.waitFor(waiting, new byte[100]);
         assertThat(atFront.await(10, TimeUnit.SECONDS)).isTrue();
         return queue;
     }
@@ -522,7 +494,7 @@ class DeliveryQueueUnitTest {
         DeliveryQueue queue = queueWithFront(listener, waiting);
         Thread.sleep(50); //the deadline passed; its timer has not run yet
 
-        assertThat(queue.commit(waiting, completed(waiting), List.of(), 100)).as("late").isFalse();
+        assertThat(queue.commit(waiting, completed(waiting), List.of(), 100, 0)).as("late").isFalse();
         assertThat(queue.expire(waiting, true, event("DELIVERED_WITHOUT_EB_TXS"))).isTrue();
         waitUntil(() -> listener.calls.size() == 2, 10_000);
 
@@ -535,7 +507,7 @@ class DeliveryQueueUnitTest {
         WaitingBlock waiting = waiting(10_000);
         DeliveryQueue queue = queueWithFront(listener, waiting);
 
-        assertThat(queue.commit(waiting, completed(waiting), List.of(), 100)).isTrue();
+        assertThat(queue.commit(waiting, completed(waiting), List.of(), 100, 0)).isTrue();
         assertThat(queue.expire(waiting, false, event("SYNC_HALTED"))).isFalse();
         assertThat(queue.retrying(waiting, event("RETRYING"))).isFalse();
         waitUntil(() -> listener.calls.size() == 1, 10_000);
@@ -551,7 +523,7 @@ class DeliveryQueueUnitTest {
 
         queue.close();
 
-        assertThat(queue.commit(waiting, completed(waiting), List.of(), 100)).isFalse();
+        assertThat(queue.commit(waiting, completed(waiting), List.of(), 100, 0)).isFalse();
         assertThat(waiting.state).isEqualTo(WaitingBlock.State.CANCELLED);
         Thread.sleep(200);
         assertThat(listener.calls).isEmpty();
@@ -610,6 +582,33 @@ class DeliveryQueueUnitTest {
         queue.release(5_000);
         assertThat(queue.reservePrefetch(450, this, () -> {
         })).isEqualTo(GRANTED);
+    }
+
+    @Test
+    void theHeaderReservationNeverHoldsBackARangesOneOversizedWindow() {
+        DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
+        }, 4_324);
+        assertThat(queue.reserveFixed(3_300)).isEqualTo(GRANTED); //k = 1: three headers
+        assertThat(queue.reserve(2_048, () -> {
+        })).as("a legal one-block window beyond what is left").isEqualTo(GRANTED);
+        queue.release(2_048);
+        queue.releaseFixed(3_300);
+        assertThat(queue.reserve(4_324, () -> {
+        })).isEqualTo(GRANTED);
+    }
+
+    @Test
+    void anIsolatedAttemptFailingAfterItsFirstBatchReleasesItsWholeReservation() {
+        DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
+        }, 1_000);
+        assertThat(queue.reserveFront(900)).isEqualTo(GRANTED); //the transaction stage, three batches
+        LeiosFetchEndorserBlocks.Credit credit = new LeiosFetchEndorserBlocks.Credit(queue, 900, false);
+        credit.requests(1); //one at a time: only the first batch was submitted
+        credit.settled(); //the connection closed under it
+        credit.used(); //the attempt failed: the other two were never submitted
+
+        assertThat(queue.reserve(1_000, () -> {
+        })).as("nothing left charged").isEqualTo(GRANTED);
     }
 
     private static void waitUntilQuietly(java.util.function.BooleanSupplier condition) {

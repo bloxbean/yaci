@@ -30,6 +30,12 @@ final class AttemptDeadline {
         return System.nanoTime() - deadlineNanos >= 0;
     }
 
+    /** @throws CancellationException if the call was cancelled (its start was stopped) */
+    void checkLive(String what) {
+        if (cancelled.isDone())
+            throw new CancellationException("cancelled " + what);
+    }
+
     /** @throws TimeoutException if the deadline has passed */
     void check(String what) throws TimeoutException {
         if (isExpired())

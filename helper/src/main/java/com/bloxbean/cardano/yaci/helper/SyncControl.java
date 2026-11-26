@@ -194,7 +194,7 @@ final class SyncControl<C extends Fetcher<Block>> {
             start.starting = true;
         }
         try {
-            DeliveryQueue.startingOnThisThread(start.client::start); //start-up notifications: at once, as today (D1)
+            start.client.start(); //a windowed client delivers its own start-up notifications at once, as today (D1)
         } catch (RuntimeException e) {
             if (isCurrent(start))
                 throw e;

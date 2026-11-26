@@ -106,6 +106,13 @@ final class FakeRangePeer implements AutoCloseable {
     /** If set, a ChainSync request it accepts is answered with bytes no decoder reads. */
     volatile java.util.function.Predicate<Received> unreadableChainSync;
     /** LeiosFetch replies, sent as they are: {@code [2, eb]} and {@code [4, txs]}; null: no reply. */
+    /** If set, each body of the {@link #slowBodyRange}-th RequestRange arrives in 64-byte segments over this long. */
+    volatile long slowBodyMillis;
+    volatile int slowBodyRange;
+    /** If set, the {@link #delayRange}-th RequestRange is answered only after this long. */
+    volatile long delayRangeMillis;
+    volatile int delayRange;
+    volatile long delayedRangeReceivedNanos;
     /** If set, a LeiosFetch request on a connection it accepts closes that connection (a peer that pruned the EB). */
     volatile java.util.function.IntPredicate closeOnLeiosFetch;
     volatile byte[] leiosBlockReply;
@@ -314,9 +321,19 @@ final class FakeRangePeer implements AutoCloseable {
             send(out, 3, new byte[]{(byte) 0x81, 0x03});
             return true;
         }
+        if (delayRangeMillis > 0 && number == delayRange) {
+            delayedRangeReceivedNanos = System.nanoTime();
+            Thread.sleep(delayRangeMillis); //the request stays unanswered for this long
+        }
         send(out, 3, new byte[]{(byte) 0x81, 0x02}); //StartBatch
-        for (RangeTestBlock block : reply.blocks())
-            send(out, 3, new MsgBlock(block.blockBytes()).serialize());
+        long slow = slowBodyMillis;
+        for (RangeTestBlock block : reply.blocks()) {
+            byte[] body = new MsgBlock(block.blockBytes()).serialize();
+            if (slow > 0 && number == slowBodyRange)
+                sendSlowly(out, 3, body, slow);
+            else
+                send(out, 3, body);
+        }
         if (reply.ending() == Ending.CLOSE)
             return false;
         send(out, 3, new byte[]{(byte) 0x81, 0x05}); //BatchDone
@@ -370,6 +387,15 @@ final class FakeRangePeer implements AutoCloseable {
         List<DataItem> parts = ((Array) item).getDataItems();
         return new Point(((UnsignedInteger) parts.get(0)).getValue().longValue(),
                 HexUtil.encodeHexString(((ByteString) parts.get(1)).getBytes()));
+    }
+
+    /** Sends {@code payload} in 64-byte segments, {@code totalMillis} spread between them: a body arriving slowly. */
+    private static void sendSlowly(OutputStream out, int protocol, byte[] payload, long totalMillis) throws Exception {
+        int segments = (payload.length + 63) / 64;
+        for (int offset = 0; offset < payload.length; offset += 64) {
+            send(out, protocol, java.util.Arrays.copyOfRange(payload, offset, Math.min(payload.length, offset + 64)));
+            Thread.sleep(Math.max(1, totalMillis / segments));
+        }
     }
 
     private static void send(OutputStream out, int protocol, byte[] payload) throws IOException {

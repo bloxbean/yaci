@@ -29,8 +29,6 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
     private long counter;
     private long errorBlks;
     private volatile byte[] blockBytes;
-    /** The same, for a listener that only knows its thread: set only while a block's callbacks run on it. */
-    private static final ThreadLocal<byte[]> BLOCK_BYTES_ON_THIS_THREAD = new ThreadLocal<>();
 
     public BlockfetchAgent() {
         this(true);
@@ -101,12 +99,10 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
     private void onReceiveBlocks(MsgBlock message) {
         byte[] body = message.getBytes();
         blockBytes = body; //for this block's callbacks only: not kept after them
-        BLOCK_BYTES_ON_THIS_THREAD.set(body);
         try {
             receiveBlock(body);
         } finally {
             blockBytes = null;
-            BLOCK_BYTES_ON_THIS_THREAD.remove();
         }
     }
 
@@ -222,13 +218,5 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
      */
     public byte[] getBlockBytes() {
         return blockBytes;
-    }
-
-    /**
-     * The bytes of the block whose callbacks are running on this thread, as sent; null outside them. A listener that
-     * delivers the block later keeps them for its {@code onParsingError} (ADR 0018 D2).
-     */
-    public static byte[] blockBytesOnThisThread() {
-        return BLOCK_BYTES_ON_THIS_THREAD.get();
     }
 }

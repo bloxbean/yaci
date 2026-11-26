@@ -30,6 +30,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -143,6 +144,7 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
         long started = System.nanoTime();
         EbAnnouncementCache.Announced parent = cache.get(header.getPrevHash());
         if (parent == null) {
+            deadline.checkLive("before a parent lookup"); //a stopped start opens no connection
             parent = parentLookup.find(header.getPrevHash(), header.getSlot(), knownParent, deadline);
             cache.put(header.getPrevHash(), parent.slot(), parent.announcement());
             timings.parentLookupNanos = System.nanoTime() - started;
@@ -311,11 +313,18 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
             }
         }
         if (current == null) {
+            deadline.checkLive("before opening a side connection"); //a stopped start opens no connection
             current = new Side(address, magic, deadline.remainingMillis());
             side.set(current);
             current.start();
             timings.newSide = true;
             log.debug("Side connection #{} opened to {}", current.number, address);
+            try {
+                deadline.checkLive("while opening a side connection"); //stopped meanwhile: its close missed this one
+            } catch (CancellationException e) {
+                retire(current, e);
+                throw e;
+            }
         }
         current.lastUsedNanos = System.nanoTime(); //in use: the idle timer does not close it under an attempt
         return current;

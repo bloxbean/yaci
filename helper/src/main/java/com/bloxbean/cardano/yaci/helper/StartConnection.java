@@ -92,6 +92,14 @@ final class StartConnection {
             return false;
         }
 
+        /**
+         * The connection policy gave up: {@code end} ends the start. An owner whose queue front still waits for its
+         * outcome (its deadline runs on this loop) runs it once that outcome is queued (D2).
+         */
+        default void ending(Runnable end) {
+            end.run();
+        }
+
         /** A genuine disconnect, for the listener; while starting, a connection-made one is on the starting thread. */
         void disconnected(Disconnect kind);
     }
@@ -267,8 +275,10 @@ final class StartConnection {
             cancelPromotion();
             owner.disconnected(Disconnect.PROMOTED_LOSS);
         }
-        started.complete(failure);
-        retire();
+        owner.ending(() -> {
+            started.complete(failure);
+            retire();
+        });
     }
 
     /**

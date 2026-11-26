@@ -32,6 +32,8 @@ import java.net.SocketAddress;
  */
 final class RangeLink {
     final int generation;
+    private static final int CHAIN_SYNC_PROTOCOL = 2;
+    private static final int BLOCK_FETCH_PROTOCOL = 3;
     final HandshakeAgent handshake;
     final KeepAliveAgent keepAlive = new KeepAliveAgent();
     final BlockfetchAgent blockfetch = new BlockfetchAgent();
@@ -91,7 +93,7 @@ final class RangeLink {
                     @Override
                     protected void initChannel(Channel ch) {
                         ch.pipeline().addLast(new MiniProtoRequestDataEncoder(),
-                                new MiniProtoStreamingByteToMessageDecoder(agents),
+                                new MiniProtoStreamingByteToMessageDecoder(RangeLink.this::segmentReceived, agents),
                                 new MiniProtoClientInboundHandler(handshake, agents));
                     }
                 });
@@ -100,6 +102,18 @@ final class RangeLink {
         ChannelFuture future = local != null ? bootstrap.connect(remote, local) : bootstrap.connect(remote);
         channel = future.channel();
         return future;
+    }
+
+    /**
+     * A responder's segment for {@code protocol} arrived (D3): progress for the BlockFetch and ChainSync stall clocks,
+     * also while one large message is still arriving. Their messages still disarm them. On the connection's loop.
+     */
+    private void segmentReceived(int protocol) {
+        long now = System.nanoTime();
+        if (protocol == BLOCK_FETCH_PROTOCOL)
+            blockFetch.clock.bytesReceived(now);
+        else if (protocol == CHAIN_SYNC_PROTOCOL)
+            chainSyncClock.bytesReceived(now);
     }
 
     /** The TCP connection is up: attach the agents to it and propose versions, as {@code Session} does. */

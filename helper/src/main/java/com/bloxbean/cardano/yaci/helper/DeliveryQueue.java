@@ -8,7 +8,6 @@ import com.bloxbean.cardano.yaci.core.model.byron.ByronBlockHead;
 import com.bloxbean.cardano.yaci.core.model.byron.ByronEbBlock;
 import com.bloxbean.cardano.yaci.core.model.byron.ByronEbHead;
 import com.bloxbean.cardano.yaci.core.model.byron.ByronMainBlock;
-import com.bloxbean.cardano.yaci.core.protocol.blockfetch.BlockfetchAgent;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Tip;
 import com.bloxbean.cardano.yaci.core.util.HexUtil;
@@ -53,18 +52,18 @@ import java.util.function.Consumer;
  *   <li><b>Listener throwables.</b> A block's exception becomes its {@code onParsingError}, in its place, with the
  *       block's original bytes; a marker's goes to the start's error handling; an {@code Error} is logged. The
  *       drain goes on.</li>
- *   <li><b>Credit</b> (D5, in its simple form). Each entry is charged the wire bytes it retains. A request reserves
- *       its credit first ({@link #reserve}): if refused, the same step registers its wake-up, run once that much
- *       credit can be had. Nothing ever waits for credit.</li>
+ *   <li><b>Credit</b> (D5, staged). Each entry is charged what it retains: its wire bytes, plus K bytes of heap for
+ *       each transaction (so the budget bounds heap). A request reserves its credit first ({@link #reserve}): if
+ *       refused, the same step registers its wake-up, one per owner, run once that much credit can be had. The
+ *       front's own fetch is always admitted; fetches ahead of it keep within the prefetch share. Nothing waits.</li>
  *   <li><b>Direct delivery</b> (D4c): once drained, D4c switches delivery to direct in the same step that checks
  *       the drain ({@link #deliverDirectlyIfDrained()}): synchronously, on the calling thread, as today's path.</li>
  * </ul>
- * <b>Hidden parameters.</b> A producer passes some facts about the callback it is making now on its thread, because
- * the listener interface has no room for them: {@link #startingOnThisThread} (a start-up notification on the
- * starting thread: delivered at once, as today), {@link #withBlockBytes} (a block's original bytes),
- * {@link #withEndorserBlockBytes} (a completed certifying block's EB transaction bytes), {@link #notAClose} (an
- * {@code onDisconnect} that is not a close), {@link #ending} (the range a {@code batchDone} or {@code noBlockFound}
- * ends), and {@code BlockfetchAgent.blockBytesOnThisThread()} (a block's bytes inside its BlockFetch callback).
+ * <b>Explicit facts.</b> A windowed range's client calls {@link #block}, {@link #batchDone(Object)},
+ * {@link #noBlockFound(Object, Point, Point)} and {@link #disconnect} with what the listener interface has no room
+ * for: a block's bytes as received, the range a terminal callback ends, whether an {@code onDisconnect} is a close,
+ * and whether it is a start-up notification to deliver at once. The {@link BlockChainDataListener} methods serve D4c's
+ * direct path ({@code CompleteBlockAssembler} in front) and the other markers.
  * <p>
  * <b>Waiting blocks</b> (D2, phase 3): a certifying block of a windowed range is queued before its EB is had
  * ({@link #waitFor}). The drain stops at it while it waits; when it first gets to the front its budget starts, and
@@ -86,11 +85,6 @@ final class DeliveryQueue implements BlockChainDataListener {
         DRAINS.allowCoreThreadTimeOut(true);
     }
 
-    private static final ThreadLocal<Boolean> STARTING = ThreadLocal.withInitial(() -> false);
-    private static final ThreadLocal<byte[]> BLOCK_BYTES = new ThreadLocal<>();
-    private static final ThreadLocal<Boolean> NOT_A_CLOSE = ThreadLocal.withInitial(() -> false);
-    private static final ThreadLocal<Object> ENDING = new ThreadLocal<>();
-    private static final ThreadLocal<Long> EB_BYTES = new ThreadLocal<>();
 
     /** A drain run delivers at most this many entries, or for this long, then resubmits itself. */
     private static final int QUANTUM_ENTRIES = 64;
@@ -130,6 +124,8 @@ final class DeliveryQueue implements BlockChainDataListener {
     private final long budget;
     /** The share of {@link #budget} that EB fetches ahead of the front may hold (D5 "prefetch"). */
     private final long prefetchBudget;
+    /** K: the heap each queued transaction is charged beyond its wire bytes (D5). */
+    private final long heapPerTransaction;
     private final Gate gate;
     private final ArrayDeque<Entry> entries = new ArrayDeque<>();
     private long nextSeq;
@@ -141,6 +137,10 @@ final class DeliveryQueue implements BlockChainDataListener {
     private long charged;
     /** The part of {@link #charged} reserved by EB fetches ahead of the front. */
     private long prefetchCharged;
+    /** The part of {@link #charged} held by fixed reservations ({@link #reserveFixed}). */
+    private long fixedCharged;
+    /** Set once a release was larger than what was charged: logged once (accounting is then off). */
+    private boolean underflowLogged;
     /** Requests refused credit, in order: each is woken once its own size fits. */
     private final ArrayDeque<RoomWait> roomWaits = new ArrayDeque<>();
     /** Told when a waiting certifying block reaches the front (its budget starts then). */
@@ -168,66 +168,59 @@ final class DeliveryQueue implements BlockChainDataListener {
 
     /** @param prefetchPercent the share of {@code budget}, in percent, that EB fetches ahead of the front may hold */
     DeliveryQueue(BlockChainDataListener listener, long budget, int prefetchPercent) {
+        this(listener, budget, prefetchPercent, LeiosConfig.defaultConfig().getHeapBytesPerTransaction());
+    }
+
+    /** @param heapPerTransaction K: the heap a queued transaction takes beyond its wire bytes (D5's estimate) */
+    DeliveryQueue(BlockChainDataListener listener, long budget, int prefetchPercent, long heapPerTransaction) {
         this.listener = listener;
         this.budget = budget;
+        this.heapPerTransaction = heapPerTransaction;
         this.prefetchBudget = budget / 100 * prefetchPercent;
         this.gate = Gate.of(listener);
     }
 
-    // ---- hidden parameters ----
+    // ---- a windowed range's callbacks, with the facts the listener interface has no room for ----
 
-    /** Runs a start's {@code start()}: what it delivers on this thread meanwhile is delivered at once, ungated. */
-    static void startingOnThisThread(Runnable start) {
-        boolean outer = STARTING.get();
-        STARTING.set(true);
-        try {
-            start.run();
-        } finally {
-            STARTING.set(outer);
-        }
+    /**
+     * A block of the range, with its bytes as received: its entry holds them and K bytes for each of its
+     * transactions (D5), and a listener exception becomes its {@code onParsingError} with these bytes, in its place.
+     */
+    void block(Era era, Block block, List<Transaction> transactions, byte[] bytes) {
+        Long blockNumber = block.getHeader().getHeaderBody().getBlockNumber();
+        enqueueBlock(blockNumber, bytes, transactions.size(), () -> listener.onBlock(era, block, transactions));
     }
 
-    /** Runs {@code delivery} with {@code bytes} as the original bytes of the block it delivers. */
-    static void withBlockBytes(byte[] bytes, Runnable delivery) {
-        BLOCK_BYTES.set(bytes);
-        try {
-            delivery.run();
-        } finally {
-            BLOCK_BYTES.remove();
-        }
+    void byronBlock(ByronMainBlock block, byte[] bytes) {
+        enqueueBlock(null, bytes, 0, () -> listener.onByronBlock(block));
+    }
+
+    void byronEbBlock(ByronEbBlock block, byte[] bytes) {
+        enqueueBlock(null, bytes, 0, () -> listener.onByronEbBlock(block));
+    }
+
+    /** The range's last callback, {@code batchDone}: {@code range} is the range it ends. */
+    void batchDone(Object range) {
+        terminal(range, listener::batchDone);
+    }
+
+    /** As {@link #batchDone(Object)}, for {@code noBlockFound}. */
+    void noBlockFound(Object range, Point from, Point to) {
+        terminal(range, () -> listener.noBlockFound(from, to));
     }
 
     /**
-     * Runs {@code delivery}, which delivers a completed certifying block whose endorser block transactions were
-     * {@code bytes} on the wire (D5: its entry retains them).
+     * An {@code onDisconnect}. {@code close}: a connection closed, which passes retirement (I-Stop). {@code atOnce}:
+     * a start-up notification on the starting thread, delivered at once and ungated, as today (D1).
      */
-    static void withEndorserBlockBytes(long bytes, Runnable delivery) {
-        EB_BYTES.set(bytes);
-        try {
-            delivery.run();
-        } finally {
-            EB_BYTES.remove();
-        }
-    }
-
-    /** Runs {@code delivery}, whose {@code onDisconnect} is not a close (a connection made, a promoted loss). */
-    static void notAClose(Runnable delivery) {
-        NOT_A_CLOSE.set(true);
-        try {
-            delivery.run();
-        } finally {
-            NOT_A_CLOSE.set(false);
-        }
-    }
-
-    /** Runs {@code delivery}, whose {@code batchDone} or {@code noBlockFound} ends {@code range}. */
-    static void ending(Object range, Runnable delivery) {
-        ENDING.set(range);
-        try {
-            delivery.run();
-        } finally {
-            ENDING.remove();
-        }
+    void disconnect(boolean close, boolean atOnce) {
+        enqueue(Kind.MARKER, 0, close, null, atOnce, () -> {
+            try {
+                listener.onDisconnect();
+            } catch (Exception e) {
+                markerFailure.accept(e);
+            }
+        });
     }
 
     // ---- what the start's client uses ----
@@ -303,6 +296,26 @@ final class DeliveryQueue implements BlockChainDataListener {
         return Grant.GRANTED;
     }
 
+    /**
+     * A fixed reservation held while a range runs, its header stage (D5): always granted while open, and not counted
+     * against the one oversized request an otherwise empty queue admits, so it cannot hold back a range's own window.
+     * Released with {@link #releaseFixed}.
+     */
+    synchronized Grant reserveFixed(long bytes) {
+        if (closure != Closure.OPEN)
+            return Grant.CLOSED;
+        charged = Math.addExact(charged, bytes);
+        fixedCharged = Math.addExact(fixedCharged, bytes);
+        return Grant.GRANTED;
+    }
+
+    void releaseFixed(long bytes) {
+        synchronized (this) {
+            fixedCharged = subtract(fixedCharged, bytes, "fixed reservation");
+        }
+        release(bytes);
+    }
+
     /** Returns reserved credit: its request was answered, or abandoned. */
     void release(long bytes) {
         release(bytes, false);
@@ -312,9 +325,9 @@ final class DeliveryQueue implements BlockChainDataListener {
     void release(long bytes, boolean prefetch) {
         List<Runnable> room;
         synchronized (this) {
-            charged = Math.max(0, charged - bytes);
+            charged = subtract(charged, bytes, "credit");
             if (prefetch)
-                prefetchCharged = Math.max(0, prefetchCharged - bytes);
+                prefetchCharged = subtract(prefetchCharged, bytes, "prefetch credit");
             room = takeRoomTasks();
         }
         room.forEach(DeliveryQueue::runQuietly);
@@ -326,41 +339,25 @@ final class DeliveryQueue implements BlockChainDataListener {
     }
 
     /**
-     * Queues a certifying block that waits for its EB (D2). Its bytes come as for any block (the producer's hidden
-     * parameter); they are charged now, and kept for a skip-mode delivery or an {@code onParsingError}.
+     * Queues a certifying block that waits for its EB (D2), with its bytes as received: charged now as for any block,
+     * and kept for a skip-mode delivery or an {@code onParsingError}.
      */
-    void waitFor(WaitingBlock waiting) {
-        byte[] bytes = BLOCK_BYTES.get();
-        if (bytes == null)
-            bytes = BlockfetchAgent.blockBytesOnThisThread();
-        if (bytes == null && waiting.block.getCbor() != null)
-            bytes = HexUtil.decodeHexString(waiting.block.getCbor());
+    void waitFor(WaitingBlock waiting, byte[] bytes) {
         waiting.bytes = bytes;
-        Long blockNumber = waiting.header().getBlockNumber();
-        byte[] original = bytes;
-        Runnable callback = () -> {
-            try {
-                if (waiting.state == WaitingBlock.State.READY)
-                    listener.onBlock(waiting.era, waiting.complete, waiting.completeTransactions);
-                else if (waiting.state == WaitingBlock.State.SKIPPED)
-                    listener.onBlock(waiting.era, waiting.block, waiting.transactions); //as received
-            } catch (Exception e) {
-                log.error("Error in delivering block {}", blockNumber, e);
-                try {
-                    listener.onParsingError(new BlockParseRuntimeException(blockNumber, original, e));
-                } catch (Exception again) {
-                    markerFailure.accept(again);
-                }
-            }
-        };
+        Runnable callback = blockCallback(waiting.header().getBlockNumber(), bytes, () -> {
+            if (waiting.state == WaitingBlock.State.READY)
+                listener.onBlock(waiting.era, waiting.complete, waiting.completeTransactions);
+            else if (waiting.state == WaitingBlock.State.SKIPPED)
+                listener.onBlock(waiting.era, waiting.block, waiting.transactions); //as received
+        });
+        long charge = charge(bytes, waiting.transactions.size());
         synchronized (this) {
             if (closure != Closure.OPEN) {
                 waiting.state = WaitingBlock.State.CANCELLED;
                 return;
             }
-            entries.add(new Entry(nextSeq++, Kind.BLOCK, bytes != null ? bytes.length : 0, false, null, callback,
-                    waiting));
-            charged = Math.addExact(charged, bytes != null ? bytes.length : 0);
+            entries.add(new Entry(nextSeq++, Kind.BLOCK, charge, false, null, callback, waiting));
+            charged = Math.addExact(charged, charge);
         }
         schedule();
     }
@@ -368,19 +365,21 @@ final class DeliveryQueue implements BlockChainDataListener {
     /**
      * The commit rule (D2) for success: {@code waiting} gets its complete block, unless its outcome is already
      * decided, the start was stopped, or its budget at the front ran out (a late success loses to the deadline). Its
-     * entry then holds {@code endorserBlockBytes} too.
+     * entry then holds the EB transactions' bytes and K bytes for each of them too (D5).
      *
      * @return true if committed: the caller hands its fetch credit over to the entry
      */
-    boolean commit(WaitingBlock waiting, Block complete, List<Transaction> transactions, long endorserBlockBytes) {
+    boolean commit(WaitingBlock waiting, Block complete, List<Transaction> transactions, long endorserBlockBytes,
+                   int endorserTransactions) {
         synchronized (this) {
             if (waiting.state != WaitingBlock.State.WAITING || closure != Closure.OPEN
                     || waiting.atFront && System.nanoTime() - waiting.deadlineNanos >= 0)
                 return false;
             waiting.complete = complete;
             waiting.completeTransactions = transactions;
-            waiting.endorserBlockBytes = endorserBlockBytes;
-            charged = Math.addExact(charged, endorserBlockBytes);
+            waiting.transactions = null; //as received: kept for a skip only
+            waiting.endorserBlockBytes = endorserBlockBytes + heapPerTransaction * endorserTransactions;
+            charged = Math.addExact(charged, waiting.endorserBlockBytes);
             waiting.state = WaitingBlock.State.READY;
         }
         schedule();
@@ -425,7 +424,7 @@ final class DeliveryQueue implements BlockChainDataListener {
                     if (!after)
                         continue;
                     it.remove();
-                    charged = Math.max(0, charged - entry.charge());
+                    charged = subtract(charged, entry.charge(), "an entry's charge");
                     if (entry.waiting() != null && entry.waiting() != waiting)
                         entry.waiting().state = WaitingBlock.State.CANCELLED;
                 }
@@ -502,6 +501,11 @@ final class DeliveryQueue implements BlockChainDataListener {
         return lastCallbackEndNanos;
     }
 
+    /** K: the heap a queued transaction is charged beyond its wire bytes (D5). */
+    long heapPerTransaction() {
+        return heapPerTransaction;
+    }
+
     /** True while delivery is direct (D4c). */
     boolean isDirect() {
         return direct;
@@ -536,7 +540,7 @@ final class DeliveryQueue implements BlockChainDataListener {
             entries.removeIf(entry -> {
                 if (admitted(entry))
                     return false;
-                charged = Math.max(0, charged - entry.charge());
+                charged = subtract(charged, entry.charge(), "an entry's charge");
                 if (entry.waiting() != null)
                     entry.waiting().state = WaitingBlock.State.CANCELLED;
                 return true;
@@ -557,15 +561,27 @@ final class DeliveryQueue implements BlockChainDataListener {
         return entries.isEmpty() && !scheduled;
     }
 
-    /** Within the budget; or nothing at all queued or reserved, which admits one request of any size. */
+    /**
+     * Within the budget; or nothing queued or reserved but fixed reservations, which admits one request of any size
+     * (a range's own oversized window).
+     */
     private boolean fits(long bytes) {
-        return charged == 0 && entries.isEmpty() || bytes <= budget && charged <= budget - bytes;
+        return charged == fixedCharged && entries.isEmpty() || bytes <= budget && charged <= budget - bytes;
     }
 
-    /** Within the budget, and within the prefetch share, which always admits one. */
+    /** Within the budget and the prefetch share (none at a share of 0); a block too large waits for the front. */
     private boolean fitsPrefetch(long bytes) {
-        return fits(bytes) && (prefetchCharged == 0 || prefetchCharged <= prefetchBudget - Math.min(bytes,
-                prefetchBudget));
+        return bytes <= budget && charged <= budget - bytes && bytes <= prefetchBudget
+                && prefetchCharged <= prefetchBudget - bytes;
+    }
+
+    /** Under the lock: {@code value − bytes}, never below 0; an underflow means wrong accounting, logged once. */
+    private long subtract(long value, long bytes, String what) {
+        if (bytes > value && !underflowLogged) {
+            underflowLogged = true;
+            log.warn("Delivery queue accounting: released {} bytes of {} with only {} held", bytes, what, value);
+        }
+        return Math.max(0, value - bytes);
     }
 
     /**
@@ -606,12 +622,20 @@ final class DeliveryQueue implements BlockChainDataListener {
     }
 
     private void enqueue(Kind kind, long bytes, boolean passesRetirement, Runnable callback) {
-        Object ends = kind == Kind.TERMINAL ? ENDING.get() : null;
+        enqueue(kind, bytes, passesRetirement, null, false, callback);
+    }
+
+    /**
+     * @param ends   the range a terminal callback ends
+     * @param atOnce a start-up notification: delivered at once on this thread, as D4c's direct delivery is
+     */
+    private void enqueue(Kind kind, long bytes, boolean passesRetirement, Object ends, boolean atOnce,
+                         Runnable callback) {
         Entry now;
         synchronized (this) {
             if (closure != Closure.OPEN && !passesRetirement)
                 return; //stopped, replaced or halted: nothing new enters (I-Stop)
-            if (STARTING.get() || direct) { //a start-up notification, or D4c: at once, on this thread, as today
+            if (atOnce || direct) { //a start-up notification, or D4c: at once, on this thread, as today
                 now = new Entry(Long.MAX_VALUE, kind, bytes, passesRetirement, ends, callback, null);
             } else {
                 entries.add(new Entry(nextSeq++, kind, bytes, passesRetirement, ends, callback, null));
@@ -689,14 +713,17 @@ final class DeliveryQueue implements BlockChainDataListener {
     private void endDrain() {
         Runnable drained = null;
         boolean more;
+        WaitingBlock[] reached = new WaitingBlock[1];
         synchronized (this) {
             scheduled = false;
-            more = deliverable(null);
+            more = deliverable(reached); //a waiting block that got to the front meanwhile is announced here
             if (entries.isEmpty() && onDrained != null) {
                 drained = onDrained;
                 onDrained = null;
             }
         }
+        if (reached[0] != null)
+            runQuietly(() -> frontReached.accept(reached[0]));
         if (more)
             schedule();
         else
@@ -712,7 +739,7 @@ final class DeliveryQueue implements BlockChainDataListener {
             if (!deliverable(null))
                 return null; //pruned meanwhile, or a waiting front
             entry = entries.poll();
-            charged = Math.max(0, charged - entry.charge());
+            charged = subtract(charged, entry.charge(), "an entry's charge");
             room = takeRoomTasks();
         }
         room.forEach(DeliveryQueue::runQuietly);
@@ -768,27 +795,31 @@ final class DeliveryQueue implements BlockChainDataListener {
     }
 
     private void marker(Kind kind, long bytes, Runnable callback) {
-        enqueue(kind, bytes, false, () -> {
+        enqueue(kind, bytes, false, callback(callback));
+    }
+
+    private void terminal(Object range, Runnable callback) {
+        enqueue(Kind.TERMINAL, 0, false, range, false, callback(callback));
+    }
+
+    /** A marker's callback: its exception goes to the start's error handling (D1). */
+    private Runnable callback(Runnable callback) {
+        return () -> {
             try {
                 callback.run();
             } catch (Exception e) {
                 markerFailure.accept(e);
             }
-        });
+        };
     }
 
     /** A block entry: its listener exception becomes its onParsingError, with its original bytes, in its place. */
-    private void block(Long blockNumber, String cbor, Runnable callback) {
-        byte[] bytes = BLOCK_BYTES.get();
-        if (bytes == null)
-            bytes = BlockfetchAgent.blockBytesOnThisThread();
-        if (bytes == null && cbor != null)
-            bytes = HexUtil.decodeHexString(cbor);
-        byte[] original = bytes;
-        Long endorserBlockBytes = EB_BYTES.get();
-        long retained = (original != null ? original.length : 0)
-                + (endorserBlockBytes != null ? endorserBlockBytes : 0);
-        enqueue(Kind.BLOCK, retained, false, () -> {
+    private void enqueueBlock(Long blockNumber, byte[] original, int transactions, Runnable callback) {
+        enqueue(Kind.BLOCK, charge(original, transactions), false, blockCallback(blockNumber, original, callback));
+    }
+
+    private Runnable blockCallback(Long blockNumber, byte[] original, Runnable callback) {
+        return () -> {
             try {
                 callback.run();
             } catch (Exception e) {
@@ -799,37 +830,49 @@ final class DeliveryQueue implements BlockChainDataListener {
                     markerFailure.accept(again);
                 }
             }
-        });
+        };
+    }
+
+    /** D5: what an entry holds of the credit: its wire bytes, and K bytes of heap per transaction. */
+    private long charge(byte[] bytes, int transactions) {
+        return (bytes != null ? bytes.length : 0) + heapPerTransaction * transactions;
+    }
+
+    /** D4c's direct path and any listener without the explicit methods: at once if admitted, exceptions propagate. */
+    private void direct(Runnable callback, Runnable queued) {
+        boolean deliverNow;
+        synchronized (this) {
+            if (closure != Closure.OPEN)
+                return;
+            deliverNow = direct;
+        }
+        if (deliverNow)
+            callback.run(); //the range's publisher reports a block's exception with its bytes, as today
+        else
+            queued.run();
     }
 
     // ---- BlockChainDataListener: every callback is an entry ----
 
     @Override
     public void onBlock(Era era, Block block, List<Transaction> transactions) {
-        block(block.getHeader().getHeaderBody().getBlockNumber(), block.getCbor(),
-                () -> listener.onBlock(era, block, transactions));
+        direct(() -> listener.onBlock(era, block, transactions), () -> block(era, block, transactions,
+                block.getCbor() != null ? HexUtil.decodeHexString(block.getCbor()) : null));
     }
 
     @Override
     public void onByronBlock(ByronMainBlock byronBlock) {
-        block(null, byronBlock.getCbor(), () -> listener.onByronBlock(byronBlock));
+        direct(() -> listener.onByronBlock(byronBlock), () -> byronBlock(byronBlock, null));
     }
 
     @Override
     public void onByronEbBlock(ByronEbBlock byronEbBlock) {
-        block(null, byronEbBlock.getCbor(), () -> listener.onByronEbBlock(byronEbBlock));
+        direct(() -> listener.onByronEbBlock(byronEbBlock), () -> byronEbBlock(byronEbBlock, null));
     }
 
     @Override
     public void onDisconnect() {
-        boolean close = !NOT_A_CLOSE.get();
-        enqueue(Kind.MARKER, 0, close, () -> {
-            try {
-                listener.onDisconnect();
-            } catch (Exception e) {
-                markerFailure.accept(e);
-            }
-        });
+        disconnect(true, false);
     }
 
     @Override
@@ -854,12 +897,12 @@ final class DeliveryQueue implements BlockChainDataListener {
 
     @Override
     public void batchDone() {
-        marker(Kind.TERMINAL, 0, listener::batchDone);
+        terminal(null, listener::batchDone);
     }
 
     @Override
     public void noBlockFound(Point from, Point to) {
-        marker(Kind.TERMINAL, 0, () -> listener.noBlockFound(from, to));
+        terminal(null, () -> listener.noBlockFound(from, to));
     }
 
     @Override

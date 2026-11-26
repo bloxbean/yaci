@@ -20,9 +20,10 @@ interface RangeDelivery {
 
     void parsingError(BlockParseRuntimeException e);
 
-    void batchDone();
+    /** The range's last callback; {@code range} is the range it ends (terminal identity, D2). */
+    void batchDone(Object range);
 
-    void noBlockFound(Point from, Point to);
+    void noBlockFound(Object range, Point from, Point to);
 
     /** A genuine connection loss (not a private replacement). */
     void disconnected();
@@ -46,12 +47,12 @@ interface RangeDelivery {
             }
 
             @Override
-            public void batchDone() {
+            public void batchDone(Object range) {
                 target.batchDone();
             }
 
             @Override
-            public void noBlockFound(Point from, Point to) {
+            public void noBlockFound(Object range, Point from, Point to) {
                 target.noBlockFound(from, to);
             }
 

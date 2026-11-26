@@ -105,8 +105,7 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
     private volatile boolean forwarding = true;
     private volatile boolean replaced;
     private volatile boolean halted;
-    /** A windowed start's queue, whose front completes certifying blocks (ADR 0018 D2); null: completed here. */
-    private volatile WaitingBlocks queueFront;
+
     private volatile Call current;
     private volatile Point knownParent;
     /**
@@ -204,11 +203,6 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
         }
         if (!Boolean.TRUE.equals(block.getHeader().getHeaderBody().getLeiosCertInBody())) {
             deliver(era, block, transactions);
-            return;
-        }
-        WaitingBlocks inQueue = queueFront;
-        if (inQueue != null && inQueue.accepts()) { //ADR 0018 D2: it waits in the start's queue for its EB
-            inQueue.read(era, block, transactions);
             return;
         }
 
@@ -418,15 +412,12 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
             }
             attempt++;
             Block complete;
-            long ebBytes = 0; //counted on the front's own fetch; read-ahead is today's path only
             List<Transaction> completeTransactions;
             try {
                 if (ahead != null) {
                     complete = deadline.await(ahead, null, "the endorser block fetched ahead");
                 } else {
-                    Completed completed = source.completeCounted(block, knownParent, deadline);
-                    complete = completed.block();
-                    ebBytes = completed.transactionBytes();
+                    complete = source.complete(block, knownParent, deadline);
                 }
                 completeTransactions = TransactionListBuilder.build(complete);
                 deadline.check("before the block was complete");
@@ -469,10 +460,7 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
                 return;
             }
             current = null; //committed: from here on this is an ordinary delivery
-            Block delivered = complete;
-            List<Transaction> deliveredTransactions = completeTransactions;
-            DeliveryQueue.withEndorserBlockBytes(ebBytes, //a listener exception propagates, as on next
-                    () -> deliver(era, delivered, deliveredTransactions));
+            deliver(era, complete, completeTransactions); //a listener exception propagates, as on next
             return;
         }
 
@@ -522,11 +510,6 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
             //the pause ended
         }
         return true;
-    }
-
-    /** A windowed start: certifying blocks wait in its delivery queue, except on today's path (D4c). */
-    void completeInQueue(WaitingBlocks waiting) {
-        this.queueFront = waiting;
     }
 
     boolean skipsUnavailable() {

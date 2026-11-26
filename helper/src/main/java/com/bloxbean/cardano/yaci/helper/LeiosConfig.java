@@ -148,11 +148,14 @@ public class LeiosConfig {
     private int prefetchBudgetPercent = 50;
 
     /**
-     * The most certifying blocks behind a windowed start's queue front whose EBs are fetched ahead, in flight or
-     * complete (ADR 0018 D2, D6's limit). Their mapped transactions take heap well beyond their wire bytes. Default 64.
+     * K, the heap a queued transaction is charged beyond its wire bytes (ADR 0018 D5): an entry holds its wire bytes
+     * plus K for each transaction, known when it is queued, and an EB's transactions reserve as much before they are
+     * requested. So {@link #deliveryBudgetBytes} bounds heap. Measured on Musashi: about 2.8 kB of heap per
+     * transaction after mapping (the decoded body, witnesses, auxiliary data and the listener's transaction view).
+     * Default 3,000.
      */
     @Builder.Default
-    private int endorserBlocksAhead = 64;
+    private long heapBytesPerTransaction = 3_000;
 
     /**
      * @return the default settings: inline EB transactions, and halt when they cannot be had

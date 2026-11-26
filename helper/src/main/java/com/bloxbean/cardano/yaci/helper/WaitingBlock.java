@@ -21,7 +21,8 @@ final class WaitingBlock {
 
     final Era era;
     final Block block;
-    final List<Transaction> transactions;
+    /** As received; dropped once the block is complete (kept for a skip only). */
+    List<Transaction> transactions;
     /** The 45 s budget, started when the block reaches the front. */
     final long budgetNanos;
 
@@ -39,8 +40,6 @@ final class WaitingBlock {
     // ---- WaitingBlocks', on the start's loop ----
     /** The attempt in progress, or null: a late result of another one is ignored. */
     Object attempt;
-    /** The attempt in progress was started ahead of the front: a failure of it is internal (ADR 0017 D4). */
-    boolean attemptAhead;
     /** Attempts counted at the front, as {@code CompleteBlockAssembler} counts them. */
     int attempts;
     String lastReason = "the budget ran out";
@@ -51,10 +50,6 @@ final class WaitingBlock {
     long frontSinceNanos;
     /** Cancels the front's deadline timer. */
     Runnable cancelDeadline;
-    /** Counted among the blocks fetched ahead of the front. */
-    boolean countedAhead;
-    /** A fetch ahead waiting for prefetch credit: run at once when the block reaches the front. */
-    Runnable pendingCredit;
 
     WaitingBlock(Era era, Block block, List<Transaction> transactions, long budgetNanos) {
         this.era = era;
