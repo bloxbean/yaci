@@ -611,6 +611,24 @@ class DeliveryQueueUnitTest {
         })).as("nothing left charged").isEqualTo(GRANTED);
     }
 
+    @Test
+    void aWindowWaitsWhileAQueuedBlocksEndorserBlockStageWaitsForRoom() {
+        DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
+        }, 1_000, 100);
+        assertThat(queue.reserve(900, () -> {
+        })).isEqualTo(GRANTED); //a window in flight
+        List<String> woken = new CopyOnWriteArrayList<>();
+        assertThat(queue.reservePrefetch(500, this, () -> woken.add("EB stage"))).isEqualTo(WAIT);
+        queue.release(900);
+
+        assertThat(woken).as("the EB stage is woken first").containsExactly("EB stage");
+        assertThat(queue.reservePrefetch(500, this, () -> {
+        })).isEqualTo(GRANTED);
+        assertThat(queue.reservePrefetch(600, this, () -> woken.add("next EB stage"))).isEqualTo(WAIT);
+        assertThat(queue.reserve(100, () -> woken.add("window"))).as("room left, but an EB stage waits")
+                .isEqualTo(WAIT);
+    }
+
     private static void waitUntilQuietly(java.util.function.BooleanSupplier condition) {
         try {
             waitUntil(condition, 10_000);

@@ -253,7 +253,7 @@ final class DeliveryQueue implements BlockChainDataListener {
     synchronized Grant reserve(long bytes, Object owner, Runnable whenRoom) {
         if (closure != Closure.OPEN)
             return Grant.CLOSED;
-        if (fits(bytes)) {
+        if (fits(bytes) && !endorserBlocksWait()) {
             charged = Math.addExact(charged, bytes);
             return Grant.GRANTED;
         }
@@ -264,6 +264,17 @@ final class DeliveryQueue implements BlockChainDataListener {
     /** Drops {@code owner}'s wait for credit, if any: it got its credit another way, or no longer needs it. */
     synchronized void cancelWait(Object owner) {
         roomWaits.removeIf(wait -> wait.owner() == owner);
+    }
+
+    /**
+     * Under the lock: an EB stage of a block already queued waits for room. A window then waits too: the bodies it
+     * would add cannot be delivered before those EBs, and its bytes would take the room they need.
+     */
+    private boolean endorserBlocksWait() {
+        for (RoomWait wait : roomWaits)
+            if (wait.prefetch())
+                return true;
+        return false;
     }
 
     /** Under the lock: {@code wait} replaces its owner's earlier one, if any. */
@@ -775,12 +786,19 @@ final class DeliveryQueue implements BlockChainDataListener {
         if (roomWaits.isEmpty())
             return List.of();
         List<Runnable> woken = new ArrayList<>();
-        roomWaits.removeIf(wait -> {
-            if (!(wait.prefetch() ? fitsPrefetch(wait.bytes()) : fits(wait.bytes())))
+        roomWaits.removeIf(wait -> { //EB stages first: they run before a window can take the room again
+            if (!wait.prefetch() || !fitsPrefetch(wait.bytes()))
                 return false;
             woken.add(wait.task());
             return true;
         });
+        if (woken.isEmpty())
+            roomWaits.removeIf(wait -> {
+                if (wait.prefetch() || !fits(wait.bytes()))
+                    return false;
+                woken.add(wait.task());
+                return true;
+            });
         return woken;
     }
 
