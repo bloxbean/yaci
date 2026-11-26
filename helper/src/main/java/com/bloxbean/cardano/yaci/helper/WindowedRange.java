@@ -417,8 +417,8 @@ final class WindowedRange {
                     pumpWindows();
             }
             case EXTENDED -> {
-                requestHeaders();
-                pumpWindows();
+                if (requestHeaders())
+                    pumpWindows();
             }
         }
     }
@@ -430,12 +430,12 @@ final class WindowedRange {
             publisher.publish(held);
     }
 
-    private void requestHeaders() {
+    /** Refills the header pipeline. False: the start was retired, and the range stopped: the caller returns. */
+    private boolean requestHeaders() {
         if (awaitingFirstReply)
-            return;
+            return true;
         int more = path.headersWanted() - link.chainSync.getOutstanding();
-        if (more > 0)
-            send("headers", () -> link.chainSync.requestNext(more));
+        return more <= 0 || send("headers", () -> link.chainSync.requestNext(more));
     }
 
     /**
@@ -443,14 +443,16 @@ final class WindowedRange {
      * (a slow or gated listener stops windows; reads, keep-alive and the rest go on). With none in flight, any window
      * the headers allow goes at once; behind one in flight, only a full window, so that the peer always has a full
      * window of work queued behind the one it is sending (a small one would leave it idle for a round trip).
+     *
+     * @return false if the start was retired and the range stopped: the caller returns
      */
-    private void pumpWindows() {
+    private boolean pumpWindows() {
         while (windowsInFlight < settings.windowsInFlight()) {
             List<RangeHeader> headers = heldWindow != null ? heldWindow
                     : path.takeWindow(byronBlockBytes(), windowsInFlight > 0);
             heldWindow = null;
             if (headers.isEmpty())
-                return;
+                return true;
             long[] sizes = new long[headers.size()];
             long bytes = 0;
             for (int i = 0; i < sizes.length; i++) {
@@ -459,9 +461,13 @@ final class WindowedRange {
                 bytes += sizes[i];
             }
             DeliveryQueue.Grant credit = connection.reserve(bytes, this); //credit first (D5); no thread waits
-            if (credit != DeliveryQueue.Grant.GRANTED) {
-                heldWindow = credit == DeliveryQueue.Grant.WAIT ? headers : null; //CLOSED: never requested
-                return;
+            if (credit == DeliveryQueue.Grant.CLOSED) { //retired: never requested
+                stop();
+                return false;
+            }
+            if (credit == DeliveryQueue.Grant.WAIT) {
+                heldWindow = headers;
+                return true;
             }
             reserved += bytes;
             RangeWindow window = new RangeWindow(headers);
@@ -470,8 +476,9 @@ final class WindowedRange {
             WindowOperation operation = new WindowOperation(generation, window, sizes);
             if (!send("window", () -> link.blockFetch.begin(BlockFetchOwnership.Purpose.WINDOW,
                     window.first().point(), window.last().point(), operation)))
-                return;
+                return false;
         }
+        return true;
     }
 
     /** Returns reserved credit to the queue. */
@@ -541,8 +548,7 @@ final class WindowedRange {
             windowsInFlight--;
             if (window.last().is(to)) {
                 finish(); //windows are answered in order: this was the last one
-            } else {
-                pumpWindows();
+            } else if (pumpWindows()) {
                 requestHeaders();
             }
         }
@@ -637,7 +643,10 @@ final class WindowedRange {
         send("d4c", () -> link.blockFetch.begin(BlockFetchOwnership.Purpose.D4C, d4cFrom, to, operation));
     }
 
-    /** Sends a request unless the start was retired meanwhile, atomically with that; then the range stops here. */
+    /**
+     * Sends a request unless the start is retired (a lock-free check); if it is, the range stops here, and the
+     * transition that asked must return at once (its state is cleared).
+     */
     private boolean send(String what, Runnable write) {
         if (connection.send(what, write))
             return true;
