@@ -460,6 +460,43 @@ class PipelinedLeiosFetchAgentTest {
         assertEquals(point(3), ((MsgLeiosBlockRequest) written.get(0)).getPoint());
     }
 
+    @Test
+    void aRequestItsCallerNoLongerWantsIsNeverWrittenAndSettlesOnce() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent(1, 1_000);
+        Connection connection = connected(agent);
+        java.util.concurrent.atomic.AtomicBoolean wanted = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.atomic.AtomicInteger settled = new java.util.concurrent.atomic.AtomicInteger();
+        agent.fetchBlock(point(1), 10);
+        var second = agent.fetchBlock(point(2), 10, bytes -> settled.incrementAndGet(), wanted::get);
+        agent.fetchBlock(point(3), 10);
+        connection.requestsWritten();
+        wanted.set(false); //its attempt was given up while it waited behind the cap (ADR 0018 S5, C20)
+
+        connection.reply(blockReply(1));
+
+        List<Message> written = connection.requestsWritten();
+        assertEquals(1, written.size());
+        assertEquals(point(3), ((MsgLeiosBlockRequest) written.get(0)).getPoint());
+        assertTrue(second.isCompletedExceptionally());
+        assertEquals(1, settled.get());
+    }
+
+    @Test
+    void aSettleHookThrowingAnErrorStopsNeitherTheReplyNorTheNextWrite() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent(1, 1_000);
+        Connection connection = connected(agent);
+        var first = agent.fetchBlock(point(1), 10, bytes -> {
+            throw new AssertionError("a hook that throws an Error");
+        });
+        agent.fetchBlock(point(2), 10);
+        connection.requestsWritten();
+
+        connection.reply(blockReply(1));
+
+        assertTrue(first.isDone() && !first.isCompletedExceptionally());
+        assertEquals(1, connection.requestsWritten().size());
+    }
+
     // --- stall clock ---
 
     @Test

@@ -32,6 +32,11 @@ public class MiniProtoStreamingByteToMessageDecoder
     private final LeiosFetchSegmentObserver leiosFetchObserver;
     /** Told the protocol of each non-empty segment received from a responder; may be null. */
     private final java.util.function.IntConsumer responderSegments;
+    /**
+     * The responder protocol whose segment payload is still arriving (its mux header read, its payload not all in),
+     * or -1: bytes arriving for it are progress too, so one slow large segment does not look stalled (ADR 0018 D3).
+     */
+    private int arrivingResponderProtocol = -1;
 
     public MiniProtoStreamingByteToMessageDecoder(Agent... agents) {
         this(MAX_INCOMPLETE_LEIOS_BYTES, null, agents);
@@ -39,7 +44,8 @@ public class MiniProtoStreamingByteToMessageDecoder
 
     /**
      * @param responderSegments told the protocol id of each non-empty segment a responder sends, before it completes a
-     *                          message: a stall watchdog sees a large reply arriving (ADR 0018 D3)
+     *                          message, and of bytes of one still arriving: a stall watchdog sees a large reply
+     *                          arriving, also inside one slow segment (ADR 0018 D3)
      */
     public MiniProtoStreamingByteToMessageDecoder(java.util.function.IntConsumer responderSegments, Agent... agents) {
         this(MAX_INCOMPLETE_LEIOS_BYTES, responderSegments, agents);
@@ -79,8 +85,11 @@ public class MiniProtoStreamingByteToMessageDecoder
                 protocol = protocol + 32768;
             int payloadLen = in.readUnsignedShort();
 
+            if (responder && payloadLen > 0)
+                arrivingResponderProtocol = protocol; //until the payload is all in (a replay waits for it)
             byte[] payload = new byte[payloadLen];
             in.readBytes(payload);
+            arrivingResponderProtocol = -1;
 
             if (log.isTraceEnabled()) {
                 log.trace("Receive: Segment protocol >> " + protocol);
@@ -94,11 +103,8 @@ public class MiniProtoStreamingByteToMessageDecoder
             int streamKey = responder ? protocol | 0x8000 : protocol;
             CborFrameStream stream = streams.computeIfAbsent(streamKey, k -> new CborFrameStream(!leios));
             stream.append(payload);
-            if (protocol == LeiosProtocolConstants.LEIOS_FETCH_PROTOCOL_ID && responder && payloadLen > 0
-                    && leiosFetchObserver != null)
-                leiosFetchObserver.segmentReceived(ctx.channel()); //progress of a reply that may span many segments
-            if (responder && payloadLen > 0 && responderSegments != null)
-                responderSegments.accept(protocol);
+            if (responder && payloadLen > 0)
+                progress(ctx, protocol); //progress of a reply that may span many segments
             stream.frame(protocol, timestamp, out);
             if (stream.remaining() == 0 && !registeredProtocols.contains(protocol))
                 streams.remove(streamKey); //no agent handles it: keep nothing for it
@@ -118,6 +124,23 @@ public class MiniProtoStreamingByteToMessageDecoder
         } catch (Exception e) {
             log.error("Decoding error", e);
         }
+    }
+
+    /** Bytes arrived while a responder's segment is still incomplete: progress of that protocol, before decoding. */
+    @Override
+    public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+        int arriving = arrivingResponderProtocol;
+        if (arriving >= 0 && msg instanceof io.netty.buffer.ByteBuf bytes && bytes.isReadable())
+            progress(ctx, arriving);
+        super.channelRead(ctx, msg);
+    }
+
+    /** A responder sent bytes of {@code protocol}: its stall clocks see progress. */
+    private void progress(ChannelHandlerContext ctx, int protocol) {
+        if (protocol == LeiosProtocolConstants.LEIOS_FETCH_PROTOCOL_ID && leiosFetchObserver != null)
+            leiosFetchObserver.segmentReceived(ctx.channel());
+        if (responderSegments != null)
+            responderSegments.accept(protocol);
     }
 
     /** The streams held: one per protocol and direction with an agent, or with a message still arriving. */

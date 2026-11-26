@@ -240,6 +240,26 @@ class MiniProtoStreamingByteToMessageDecoderTest {
         assertThat(segmentsOf()).containsExactly("19:8100", "19:01");
     }
 
+    @Test
+    void bytesOfOneResponderSegmentStillArrivingAreProgressBeforeTheSegmentIsComplete() {
+        List<Integer> progress = new ArrayList<>();
+        channel = new EmbeddedChannel(new MiniProtoStreamingByteToMessageDecoder(progress::add));
+        byte[] payload = new byte[300];
+        payload[0] = (byte) 0x82; //[4, h'..']: one BlockFetch message of 300 bytes
+        payload[1] = 0x04;
+        payload[2] = 0x59;
+        payload[3] = 0x01;
+        payload[4] = 0x27;
+        byte[] header = {0, 0, 0, 0, (byte) 0x80, 3, (byte) (payload.length >> 8), (byte) payload.length};
+        channel.writeInbound(Unpooled.wrappedBuffer(header));
+        for (int offset = 0; offset < payload.length; offset += 100) //one segment, its payload in three reads
+            channel.writeInbound(Unpooled.wrappedBuffer(payload, offset, 100));
+
+        assertThat(progress).as("each read while the payload was incomplete, then the segment (ADR 0018 C29)")
+                .containsExactly(3, 3, 3, 3);
+        assertThat(segments()).hasSize(1);
+    }
+
     private void receive(String payloadHex) {
         receive(3, payloadHex);
     }

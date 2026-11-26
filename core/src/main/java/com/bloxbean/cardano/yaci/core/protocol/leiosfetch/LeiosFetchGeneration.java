@@ -1,5 +1,6 @@
 package com.bloxbean.cardano.yaci.core.protocol.leiosfetch;
 
+import com.bloxbean.cardano.yaci.core.protocol.LocalClose;
 import com.bloxbean.cardano.yaci.core.protocol.Message;
 import com.bloxbean.cardano.yaci.core.protocol.StallClock;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
@@ -12,6 +13,7 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.RejectedExecutionException;
 
 /**
@@ -20,7 +22,8 @@ import java.util.concurrent.RejectedExecutionException;
  *   <li><b>Phase:</b> {@code AWAITING_HANDSHAKE}, then {@code READY} once this connection's handshake has accepted
  *       N2N V15 or later, not app-layer; {@code ENDED} is terminal. Nothing is written before {@code READY}.</li>
  *   <li><b>Waiting:</b> requests submitted and not yet written, in submission order. A request given up while it
- *       waits stays here until the writer reaches it and skips it.</li>
+ *       waits (its reply future completed, or its {@code wanted} check false) stays here until the writer reaches it
+ *       and skips it: it is settled as unwritten, never written.</li>
  *   <li><b>FIFO:</b> requests written and not yet answered, in write order. The peer answers in order, so a reply
  *       belongs to the head; there are no request ids.</li>
  *   <li><b>Credit:</b> the expected reply bytes of the FIFO. A request is written only while the FIFO is under both
@@ -49,8 +52,6 @@ final class LeiosFetchGeneration {
     private long fifoBytes;
     /** Written on the loop; volatile so {@link #isReady()} can be read from any thread. */
     private volatile Phase phase = Phase.AWAITING_HANDSHAKE;
-    /** True once this side aborted the generation and closed its connection. */
-    volatile boolean abortedLocally;
     /** Why the generation ended; set just before {@code phase} becomes {@code ENDED}. */
     private String endReason;
 
@@ -128,16 +129,22 @@ final class LeiosFetchGeneration {
             abort("a reply " + name(reply) + " to the request " + name(head.message()));
             return;
         }
-        release(fifo.poll());
-        head.reply().complete(payload); //a no-op if its caller gave up: the reply is drained and discarded
-        writeWhileCapsAllow();
+        try {
+            release(fifo.poll());
+        } finally {
+            try {
+                head.reply().complete(payload); //a no-op if its caller gave up: the reply is drained and discarded
+            } finally {
+                writeWhileCapsAllow();
+            }
+        }
     }
 
     /** Ends this generation and closes its connection: the FIFO cannot be resynchronised. */
     void abort(String reason) {
         if (phase == Phase.ENDED)
             return;
-        abortedLocally = true; //this side closes the connection: not a peer's close (ADR 0018 D3, V6)
+        LocalClose.mark(channel, "LeiosFetch aborted: " + reason); //this side closes it: not a peer's close (V6)
         log.warn("LeiosFetch aborted, closing the connection: {}", reason);
         end("LeiosFetch aborted: " + reason, true);
     }
@@ -192,8 +199,9 @@ final class LeiosFetchGeneration {
     private void writeWhileCapsAllow() {
         while (phase == Phase.READY && !waiting.isEmpty()) {
             LeiosFetchRequest next = waiting.peek();
-            if (next.reply().isDone()) { //given up before it was written: nothing to send
+            if (next.reply().isDone() || !next.stillWanted()) { //given up before it was written: nothing to send
                 waiting.poll();
+                next.reply().completeExceptionally(new CancellationException("Not wanted any more: not written"));
                 next.settle();
                 continue;
             }

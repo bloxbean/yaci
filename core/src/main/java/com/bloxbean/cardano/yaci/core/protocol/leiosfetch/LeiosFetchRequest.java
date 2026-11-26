@@ -9,6 +9,7 @@ import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.messages.MsgLeiosBlock
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
 
 /**
@@ -18,16 +19,30 @@ import java.util.function.LongConsumer;
  * {@code settled}, if set, is told once, with {@code expectedBytes}, when the request no longer holds anything on the
  * connection: its reply was received (or drained and discarded), the connection closed, or it was never written. A
  * caller's own budget releases a written request's credit there, also when it gave up the request (ADR 0018 D5).
+ * <p>
+ * {@code wanted} is asked by the generation right before the request is written: false, and it is never written; it
+ * fails with a {@link java.util.concurrent.CancellationException} and is settled as unwritten (ADR 0018 S5).
  */
 record LeiosFetchRequest(Message message, long expectedBytes, CompletableFuture<LeiosRawCbor> reply,
-                         LongConsumer settled, AtomicBoolean done) {
+                         LongConsumer settled, BooleanSupplier wanted, AtomicBoolean done) {
+    private static final BooleanSupplier ALWAYS = () -> true;
 
     LeiosFetchRequest(Message message, long expectedBytes) {
-        this(message, expectedBytes, null);
+        this(message, expectedBytes, null, null);
     }
 
-    LeiosFetchRequest(Message message, long expectedBytes, LongConsumer settled) {
-        this(message, Math.max(0, expectedBytes), new CompletableFuture<>(), settled, new AtomicBoolean());
+    LeiosFetchRequest(Message message, long expectedBytes, LongConsumer settled, BooleanSupplier wanted) {
+        this(message, Math.max(0, expectedBytes), new CompletableFuture<>(), settled,
+                wanted != null ? wanted : ALWAYS, new AtomicBoolean());
+    }
+
+    /** True while its caller still wants it written; a failing check counts as not wanted. */
+    boolean stillWanted() {
+        try {
+            return wanted.getAsBoolean();
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     /** The request no longer holds anything on the connection: tells {@code settled}, once. */
@@ -36,7 +51,7 @@ record LeiosFetchRequest(Message message, long expectedBytes, CompletableFuture<
             return;
         try {
             settled.accept(expectedBytes);
-        } catch (RuntimeException e) { //a caller's hook never stops replies, writes or other settlements
+        } catch (Throwable e) { //a caller's hook never stops replies, writes or other settlements, not even an Error
             org.slf4j.LoggerFactory.getLogger(LeiosFetchRequest.class).warn("A LeiosFetch settle hook failed", e);
         }
     }

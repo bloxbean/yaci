@@ -1,6 +1,7 @@
 package com.bloxbean.cardano.yaci.core.protocol.leiosfetch;
 
 import com.bloxbean.cardano.yaci.core.protocol.Agent;
+import com.bloxbean.cardano.yaci.core.protocol.LocalClose;
 import com.bloxbean.cardano.yaci.core.protocol.Message;
 import com.bloxbean.cardano.yaci.core.protocol.StallClock;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
@@ -18,6 +19,7 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
 
 /**
@@ -88,7 +90,7 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
      * ends first
      */
     public CompletableFuture<LeiosRawCbor> fetchBlock(LeiosPoint point, long expectedBytes) {
-        return fetchBlock(point, expectedBytes, null);
+        return fetchBlock(point, expectedBytes, null, null);
     }
 
     /**
@@ -97,8 +99,18 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
      * up), the connection closed, or never written. A caller's budget releases the request's credit there (D5).
      */
     public CompletableFuture<LeiosRawCbor> fetchBlock(LeiosPoint point, long expectedBytes, LongConsumer settled) {
-        return submit(List.of(new LeiosFetchRequest(new MsgLeiosBlockRequest(point), expectedBytes, settled)))
-                .get(0);
+        return fetchBlock(point, expectedBytes, settled, null);
+    }
+
+    /**
+     * As {@link #fetchBlock(LeiosPoint, long, LongConsumer)}; {@code wanted} (null: always) is asked on the
+     * connection's event loop right before the request is written: false, and it is not written; it fails with a
+     * {@link java.util.concurrent.CancellationException} and is settled as unwritten.
+     */
+    public CompletableFuture<LeiosRawCbor> fetchBlock(LeiosPoint point, long expectedBytes, LongConsumer settled,
+                                                      BooleanSupplier wanted) {
+        return submit(List.of(new LeiosFetchRequest(new MsgLeiosBlockRequest(point), expectedBytes, settled,
+                wanted))).get(0);
     }
 
     /**
@@ -107,18 +119,24 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
      * @return one future per batch, in batch order, each completing with that batch's transaction list as received
      */
     public List<CompletableFuture<LeiosRawCbor>> fetchBlockTxs(LeiosPoint point, List<TxsBatch> batches) {
-        return fetchBlockTxs(point, batches, null);
+        return fetchBlockTxs(point, batches, null, null);
     }
 
     /** As {@link #fetchBlockTxs(LeiosPoint, List)}; {@code settled} is told once per batch request, as for blocks. */
     public List<CompletableFuture<LeiosRawCbor>> fetchBlockTxs(LeiosPoint point, List<TxsBatch> batches,
                                                                LongConsumer settled) {
+        return fetchBlockTxs(point, batches, settled, null);
+    }
+
+    /** As {@link #fetchBlockTxs(LeiosPoint, List, LongConsumer)}, each request asking {@code wanted} as for blocks. */
+    public List<CompletableFuture<LeiosRawCbor>> fetchBlockTxs(LeiosPoint point, List<TxsBatch> batches,
+                                                               LongConsumer settled, BooleanSupplier wanted) {
         List<LeiosFetchRequest> requests = new ArrayList<>(batches.size());
         for (TxsBatch batch : batches) {
             if (batch.bitmap().isEmpty())
                 throw new IllegalArgumentException("An empty transactions bitmap requests nothing");
             requests.add(new LeiosFetchRequest(new MsgLeiosBlockTxsRequest(point, batch.bitmap()),
-                    batch.expectedBytes(), settled));
+                    batch.expectedBytes(), settled, wanted));
         }
         return submit(requests);
     }
@@ -258,10 +276,13 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
         return null;
     }
 
-    /** True if this agent closed the current connection itself (an abort), not the peer. Any thread. */
-    public boolean abortedLocally() {
+    /**
+     * True if this side closed the current connection (a LeiosFetch abort, or any agent's failed write), not the peer:
+     * the cause is kept on the channel ({@link LocalClose}). Any thread.
+     */
+    public boolean closedLocally() {
         LeiosFetchGeneration generation = current;
-        return generation != null && generation.abortedLocally;
+        return generation != null && LocalClose.causeOf(generation.channel) != null;
     }
 
     /** True once the current connection's handshake allowed LeiosFetch, until its generation ends. Any thread. */

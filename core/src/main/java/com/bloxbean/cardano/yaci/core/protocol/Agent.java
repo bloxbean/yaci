@@ -188,6 +188,7 @@ public abstract class Agent<T extends AgentListener> {
                             segmentIndex + 1, totalSegments, getProtocolId(), future.cause());
                     // the peer and this agent no longer agree on the protocol state; closing it lets the session's
                     // disconnect handling fail whatever waits on this message
+                    LocalClose.mark(ch, "a write of protocol " + getProtocolId() + " failed");
                     ch.close();
                 }
             });
