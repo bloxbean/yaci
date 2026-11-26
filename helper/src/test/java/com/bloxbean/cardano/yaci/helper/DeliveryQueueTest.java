@@ -275,11 +275,11 @@ class DeliveryQueueTest {
         List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-10026.hex")),
                 RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-10027.hex")));
         peer.select(c); //no LeiosFetch reply: 10026's endorser block cannot be had
-        CountDownLatch inBatchStarted = new CountDownLatch(1);
+        CountDownLatch inRetrying = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         listener.onCall = call -> {
-            if (call.equals("batchStarted")) {
-                inBatchStarted.countDown();
+            if (call.equals("unavailable RETRYING") && inRetrying.getCount() > 0) {
+                inRetrying.countDown();
                 try {
                     release.await(30, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
@@ -292,8 +292,8 @@ class DeliveryQueueTest {
         sync.start(listener);
 
         sync.fetch(c.get(0).point(), c.get(1).point());
-        assertThat(inBatchStarted.await(20, TimeUnit.SECONDS)).isTrue();
-        waitUntil(() -> !sync.isRunning(), 20_000); //halted while the listener is still in batchStarted
+        assertThat(inRetrying.await(20, TimeUnit.SECONDS)).isTrue(); //the front's budget runs while it blocks
+        waitUntil(() -> !sync.isRunning(), 20_000); //halted while the listener is still in the first RETRYING
         release.countDown();
         waitUntil(() -> listener.calls.contains("unavailable SYNC_HALTED"), 10_000);
         Thread.sleep(300);
@@ -402,11 +402,11 @@ class DeliveryQueueTest {
         List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-10026.hex")),
                 RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-10027.hex")));
         peer.select(c); //no LeiosFetch reply: 10026's endorser block cannot be had
-        CountDownLatch inBatchStarted = new CountDownLatch(1);
+        CountDownLatch inRetrying = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         listener.onCall = call -> {
-            if (call.equals("batchStarted")) {
-                inBatchStarted.countDown();
+            if (call.equals("unavailable RETRYING") && inRetrying.getCount() > 0) {
+                inRetrying.countDown();
                 try {
                     release.await(30, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
@@ -418,14 +418,14 @@ class DeliveryQueueTest {
                 LeiosConfig.builder().oneConnection(true).build(), 1_500, 200);
         sync.start(listener);
         sync.fetch(c.get(0).point(), c.get(1).point());
-        assertThat(inBatchStarted.await(20, TimeUnit.SECONDS)).isTrue();
-        waitUntil(() -> !sync.isRunning(), 20_000); //halted: its report and the RETRYINGs are queued behind
+        assertThat(inRetrying.await(20, TimeUnit.SECONDS)).isTrue();
+        waitUntil(() -> !sync.isRunning(), 20_000); //halted: its report is queued behind the blocked callback
 
         sync.stop(); //explicit: wins over the halt's position
         release.countDown();
         Thread.sleep(500);
 
-        assertThat(listener.withoutDisconnects()).containsExactly("batchStarted");
+        assertThat(listener.withoutDisconnects()).containsExactly("batchStarted", "unavailable RETRYING");
     }
 
     @Test

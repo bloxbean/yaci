@@ -130,6 +130,31 @@ public class LeiosConfig {
     private long deliveryBudgetBytes = 32L * 1024 * 1024;
 
     /**
+     * LeiosFetch on a windowed start's main connection (ADR 0018 D3, {@link #oneConnection}): the most requests
+     * written and not yet answered. Default 150, Haskell's limit.
+     */
+    @Builder.Default
+    private int leiosFetchMaxInFlight = 150;
+
+    /** As {@link #leiosFetchMaxInFlight}: the most expected reply bytes of those requests. Default 5 MB. */
+    @Builder.Default
+    private long leiosFetchMaxInFlightBytes = 5L * 1024 * 1024;
+
+    /**
+     * The share of {@link #deliveryBudgetBytes}, in percent, that EB fetches ahead of the delivery queue's front may
+     * hold (ADR 0018 D5, "prefetch"). The front's own fetch is always admitted. Default 50.
+     */
+    @Builder.Default
+    private int prefetchBudgetPercent = 50;
+
+    /**
+     * The most certifying blocks behind a windowed start's queue front whose EBs are fetched ahead, in flight or
+     * complete (ADR 0018 D2, D6's limit). Their mapped transactions take heap well beyond their wire bytes. Default 64.
+     */
+    @Builder.Default
+    private int endorserBlocksAhead = 64;
+
+    /**
      * @return the default settings: inline EB transactions, and halt when they cannot be had
      */
     public static LeiosConfig defaultConfig() {

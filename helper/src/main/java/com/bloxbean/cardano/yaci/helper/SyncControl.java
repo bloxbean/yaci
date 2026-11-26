@@ -120,7 +120,7 @@ final class SyncControl<C extends Fetcher<Block>> {
             AtomicBoolean retired = new AtomicBoolean();
             DeliveryQueue queue = null;
             if (deliveryQueue && listener != null) { //ADR 0018 D2: the start's queue, its gate, admission
-                queue = new DeliveryQueue(listener, config.getDeliveryBudgetBytes());
+                queue = new DeliveryQueue(listener, config.getDeliveryBudgetBytes(), config.getPrefetchBudgetPercent());
                 listener = queue;
             }
             if (config.isInlineEndorserBlockTxs() && listener != null) {

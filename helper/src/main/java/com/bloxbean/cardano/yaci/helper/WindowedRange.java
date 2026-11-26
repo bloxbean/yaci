@@ -78,6 +78,9 @@ final class WindowedRange {
         /** Returns credit: the reserved bytes arrived, or were abandoned. */
         void release(long bytes);
 
+        /** Credit that is always granted while the start is open (the header stage's reservation, D5). */
+        DeliveryQueue.Grant reserveAlways(long bytes);
+
         /** Calls {@link #drainedForD4c(int)} on the loop once the delivery queue delivered everything. */
         void whenDrained(WindowedRange range, int generation);
 
@@ -129,6 +132,8 @@ final class WindowedRange {
     private List<RangeHeader> heldWindow;
     /** Credit reserved for windows in flight and not yet returned. */
     private long reserved;
+    /** The header stage's credit (D5), held while this range streams headers. */
+    private long headerCredit;
     private long windows;
     /** Byron blocks received by this range, and their bytes: their average sizes Byron windows. */
     private long byronBlocks;
@@ -375,6 +380,14 @@ final class WindowedRange {
     private void stream(RangeHeader startHeader, boolean held) {
         path = new RangeHeaderPath(startHeader, held, toHeader, settings);
         state = State.STREAM;
+        if (headerCredit == 0) { //D5: the mutable zone's k + 2 headers are always reserved while headers stream
+            headerCredit = (long) settings.mutableZoneCapacity() * RangeSettings.MAX_HEADER_BYTES;
+            if (connection.reserveAlways(headerCredit) != DeliveryQueue.Grant.GRANTED) {
+                headerCredit = 0;
+                stop();
+                return;
+            }
+        }
         awaitingFirstReply = true;
         send("headers", () -> link.chainSync.requestNext(1)); //answered by the roll back to the start; then pipelined
     }
@@ -668,6 +681,7 @@ final class WindowedRange {
 
     private void finish() {
         state = State.DONE;
+        releaseHeaderCredit();
         if (log.isDebugEnabled())
             log.debug("Range {} .. {} done: {} windows, {} blocks of {} bytes, {} header bytes", from, to, windows,
                     blocksReceived, blockBytesReceived, headerBytesReceived);
@@ -676,8 +690,15 @@ final class WindowedRange {
     }
 
     /** Abandons everything in flight: later replies of this generation are ignored. */
+    private void releaseHeaderCredit() {
+        if (headerCredit > 0)
+            connection.release(headerCredit);
+        headerCredit = 0;
+    }
+
     private void freeze() {
         generation++;
+        releaseHeaderCredit();
         if (link != null)
             link.blockFetch.abandon();
         heldWindow = null;

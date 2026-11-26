@@ -465,6 +465,153 @@ class DeliveryQueueUnitTest {
         assertThat(room.get()).isZero();
     }
 
+    // ---- phase 3: waiting certifying blocks (D2 commit rule) and staged credit (D5) ----
+
+    private static final class Outcomes implements BlockChainDataListener {
+        final List<String> calls = new CopyOnWriteArrayList<>();
+
+        @Override
+        public void onBlock(Era era, Block block, List<com.bloxbean.cardano.yaci.helper.model.Transaction> txs) {
+            calls.add(block.getLeiosEndorserBlock() != null ? "complete" : "as received");
+        }
+
+        @Override
+        public void onEndorserBlockUnavailable(
+                com.bloxbean.cardano.yaci.helper.model.leios.EndorserBlockUnavailableEvent event) {
+            calls.add(event.getOutcome().name());
+        }
+
+        @Override
+        public void onRollback(Point point) {
+            calls.add("rollback");
+        }
+    }
+
+    private static WaitingBlock waiting(long budgetMillis) throws Exception {
+        byte[] bytes = RangeTestBlock.babbage(7, 121, "99".repeat(32), 1000, 0).blockBytes();
+        Block block = BlockSerializer.INSTANCE.deserialize(bytes);
+        return new WaitingBlock(Era.Babbage, block, List.of(), TimeUnit.MILLISECONDS.toNanos(budgetMillis));
+    }
+
+    private static Block completed(WaitingBlock waiting) {
+        return waiting.block.toBuilder().leiosEndorserBlock(
+                com.bloxbean.cardano.yaci.core.model.LeiosEndorserBlockRef.builder().ebHash("00").build()).build();
+    }
+
+    private static com.bloxbean.cardano.yaci.helper.model.leios.EndorserBlockUnavailableEvent event(String outcome) {
+        return com.bloxbean.cardano.yaci.helper.model.leios.EndorserBlockUnavailableEvent.builder()
+                .outcome(com.bloxbean.cardano.yaci.helper.model.leios.EndorserBlockUnavailableEvent.Outcome
+                        .valueOf(outcome)).build();
+    }
+
+    /** A queue whose front is {@code waiting}, once it got there (its budget then runs). */
+    private static DeliveryQueue queueWithFront(BlockChainDataListener listener, WaitingBlock waiting)
+            throws Exception {
+        DeliveryQueue queue = new DeliveryQueue(listener, BUDGET);
+        CountDownLatch atFront = new CountDownLatch(1);
+        queue.onFrontReached(reached -> atFront.countDown());
+        queue.waitFor(waiting);
+        assertThat(atFront.await(10, TimeUnit.SECONDS)).isTrue();
+        return queue;
+    }
+
+    @Test
+    void aSuccessAfterTheFrontsDeadlineLosesToIt() throws Exception {
+        Outcomes listener = new Outcomes();
+        WaitingBlock waiting = waiting(20);
+        DeliveryQueue queue = queueWithFront(listener, waiting);
+        Thread.sleep(50); //the deadline passed; its timer has not run yet
+
+        assertThat(queue.commit(waiting, completed(waiting), List.of(), 100)).as("late").isFalse();
+        assertThat(queue.expire(waiting, true, event("DELIVERED_WITHOUT_EB_TXS"))).isTrue();
+        waitUntil(() -> listener.calls.size() == 2, 10_000);
+
+        assertThat(listener.calls).containsExactly("DELIVERED_WITHOUT_EB_TXS", "as received");
+    }
+
+    @Test
+    void theDeadlineLosesToASuccessCommittedFirst() throws Exception {
+        Outcomes listener = new Outcomes();
+        WaitingBlock waiting = waiting(10_000);
+        DeliveryQueue queue = queueWithFront(listener, waiting);
+
+        assertThat(queue.commit(waiting, completed(waiting), List.of(), 100)).isTrue();
+        assertThat(queue.expire(waiting, false, event("SYNC_HALTED"))).isFalse();
+        assertThat(queue.retrying(waiting, event("RETRYING"))).isFalse();
+        waitUntil(() -> listener.calls.size() == 1, 10_000);
+
+        assertThat(listener.calls).containsExactly("complete");
+    }
+
+    @Test
+    void aStopWinsOverAResultThatArrivesAfterIt() throws Exception {
+        Outcomes listener = new Outcomes();
+        WaitingBlock waiting = waiting(10_000);
+        DeliveryQueue queue = queueWithFront(listener, waiting);
+
+        queue.close();
+
+        assertThat(queue.commit(waiting, completed(waiting), List.of(), 100)).isFalse();
+        assertThat(waiting.state).isEqualTo(WaitingBlock.State.CANCELLED);
+        Thread.sleep(200);
+        assertThat(listener.calls).isEmpty();
+    }
+
+    @Test
+    void aHaltAtTheFrontKeepsTheReportsBeforeItAndDropsEverythingBehind() throws Exception {
+        Outcomes listener = new Outcomes();
+        WaitingBlock waiting = waiting(10_000);
+        DeliveryQueue queue = queueWithFront(listener, waiting);
+        queue.onRollback(slot(5)); //behind the waiting block
+
+        assertThat(queue.retrying(waiting, event("RETRYING"))).isTrue();
+        assertThat(queue.retrying(waiting, event("RETRYING"))).isTrue();
+        assertThat(queue.expire(waiting, false, event("SYNC_HALTED"))).isTrue();
+        queue.onRollback(slot(6)); //after the halt: does not enter
+        waitUntil(() -> listener.calls.size() == 3, 10_000);
+        Thread.sleep(200);
+
+        assertThat(listener.calls).containsExactly("RETRYING", "RETRYING", "SYNC_HALTED");
+        assertThat(queue.reserve(1, () -> {
+        })).isEqualTo(CLOSED);
+    }
+
+    @Test
+    void anAbandonedRequestsCreditIsReleasedOnlyOnceItHasSettled() {
+        DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
+        }, 1_000);
+        assertThat(queue.reserveFront(900)).isEqualTo(GRANTED);
+        LeiosFetchEndorserBlocks.Credit credit = new LeiosFetchEndorserBlocks.Credit(queue, 900, false);
+        credit.requests(2);
+        AtomicInteger woken = new AtomicInteger();
+        assertThat(queue.reserve(500, woken::incrementAndGet)).isEqualTo(WAIT);
+
+        credit.used(); //the attempt was given up: two requests are still written
+        credit.settled();
+        assertThat(woken.get()).as("one request still holds it").isZero();
+        credit.settled(); //its reply was drained
+        assertThat(woken.get()).isEqualTo(1);
+        credit.settled();
+        credit.used();
+        assertThat(queue.reserve(1_000, () -> {
+        })).as("released once").isEqualTo(GRANTED);
+    }
+
+    @Test
+    void theFrontsFetchIsAlwaysAdmittedAndFetchesAheadKeepToTheirShare() {
+        DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
+        }, 1_000, 50);
+        assertThat(queue.reservePrefetch(400, this, () -> {
+        })).isEqualTo(GRANTED);
+        assertThat(queue.reservePrefetch(200, this, () -> {
+        })).as("beyond the prefetch half").isEqualTo(WAIT);
+        assertThat(queue.reserveFront(5_000)).as("the front, over the budget").isEqualTo(GRANTED);
+        queue.release(400, true);
+        queue.release(5_000);
+        assertThat(queue.reservePrefetch(450, this, () -> {
+        })).isEqualTo(GRANTED);
+    }
+
     private static void waitUntilQuietly(java.util.function.BooleanSupplier condition) {
         try {
             waitUntil(condition, 10_000);

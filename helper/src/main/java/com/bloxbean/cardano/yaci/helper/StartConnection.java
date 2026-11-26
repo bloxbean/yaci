@@ -50,8 +50,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @Slf4j
 final class StartConnection {
     /** The lifecycle's own delays; the connect timeout, retry delay and retry limit come from the config. */
-    record Timings(long promotionMillis, long handshakeTimeoutMillis) {
-        static final Timings DEFAULT = new Timings(15_000, 30_000);
+    record Timings(long promotionMillis, long handshakeTimeoutMillis, long stallMillis) {
+        static final Timings DEFAULT = new Timings(15_000, 30_000, 15_000);
+
+        /** With the default stall time (D3: 15 s). */
+        Timings(long promotionMillis, long handshakeTimeoutMillis) {
+            this(promotionMillis, handshakeTimeoutMillis, 15_000);
+        }
+    }
+
+    Timings timings() {
+        return timings;
     }
 
     /** Which {@code onDisconnect} a lifecycle step reports (ADR 0018 D1, I-Stop: only a close passes retirement). */
@@ -74,6 +83,14 @@ final class StartConnection {
 
         /** The current link, accepted before, closed. */
         void linkLost(RangeLink link);
+
+        /**
+         * D3 / V6: is a close of this accepted link private? Asked before the link's requests are cleared. True for a
+         * remote close with LeiosFetch requests outstanding: a peer closes on a request for an EB it pruned.
+         */
+        default boolean closeIsPrivate(RangeLink link) {
+            return false;
+        }
 
         /** A genuine disconnect, for the listener; while starting, a connection-made one is on the starting thread. */
         void disconnected(Disconnect kind);
@@ -169,6 +186,21 @@ final class StartConnection {
             return true;
         } catch (RejectedExecutionException e) {
             return false;
+        }
+    }
+
+    /**
+     * Runs {@code task} on the start's loop after {@code millis}; nothing if the loop has shut down.
+     *
+     * @return cancels it (a cancelled timer keeps nothing alive)
+     */
+    Runnable schedule(Runnable task, long millis) {
+        try {
+            ScheduledFuture<?> timer = loop.schedule(task, Math.max(0, millis), TimeUnit.MILLISECONDS);
+            return () -> timer.cancel(false);
+        } catch (RejectedExecutionException e) {
+            return () -> {
+            }; //the start has ended
         }
     }
 
@@ -417,6 +449,11 @@ final class StartConnection {
         boolean wasAccepted = link.accepted;
         link.accepted = false;
         try {
+            if (wasAccepted && replacement == null && !retired.get() && owner.closeIsPrivate(link)) {
+                Object token = new Object(); //V6: private, unless the reconnect takes longer than the promotion
+                replacement = token;
+                promotion = loop.schedule(() -> promote(token), timings.promotionMillis(), TimeUnit.MILLISECONDS);
+            }
             if (wasAccepted)
                 owner.linkLost(link);
             if (replacement == null)

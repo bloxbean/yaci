@@ -105,6 +105,8 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
     private volatile boolean forwarding = true;
     private volatile boolean replaced;
     private volatile boolean halted;
+    /** A windowed start's queue, whose front completes certifying blocks (ADR 0018 D2); null: completed here. */
+    private volatile WaitingBlocks queueFront;
     private volatile Call current;
     private volatile Point knownParent;
     /**
@@ -202,6 +204,11 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
         }
         if (!Boolean.TRUE.equals(block.getHeader().getHeaderBody().getLeiosCertInBody())) {
             deliver(era, block, transactions);
+            return;
+        }
+        WaitingBlocks inQueue = queueFront;
+        if (inQueue != null && inQueue.accepts()) { //ADR 0018 D2: it waits in the start's queue for its EB
+            inQueue.read(era, block, transactions);
             return;
         }
 
@@ -517,13 +524,55 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
         return true;
     }
 
+    /** A windowed start: certifying blocks wait in its delivery queue, except on today's path (D4c). */
+    void completeInQueue(WaitingBlocks waiting) {
+        this.queueFront = waiting;
+    }
+
+    boolean skipsUnavailable() {
+        return skipUnavailable;
+    }
+
+    long budgetMillis() {
+        return budgetMillis;
+    }
+
+    long pauseMillis() {
+        return pauseMillis;
+    }
+
+    EbAnnouncementCache cache() {
+        return cache;
+    }
+
+    EndorserBlockSource source() {
+        return source;
+    }
+
+    /**
+     * A waiting block's budget ran out at its queue's front, in strict mode (ADR 0018 D2): the halt, as a call here
+     * halts. {@code queueHalt} puts the report in the block's place and closes delivery after it.
+     */
+    void haltAtQueueFront(EndorserBlockUnavailableEvent event, java.util.function.BooleanSupplier queueHalt) {
+        halted = true; //before the report: isRunning() is false when the application hears of it
+        if (!queueHalt.getAsBoolean()) {
+            halted = false; //the start was stopped first
+            return;
+        }
+        log.error("Sync halted: no endorser block {} for block {} (slot {}, hash {}) within {} ms: {} ({})",
+                event.getEbHash(), event.getCertifyingBlockNumber(), event.getCertifyingSlot(),
+                event.getCertifyingBlockHash(), budgetMillis, event.getReason(), event.getOutcome());
+        forwarding = false;
+        onHalt.accept(this);
+    }
+
     private void deliver(Era era, Block block, List<Transaction> transactions) {
         HeaderBody header = block.getHeader().getHeaderBody();
         cache.put(header.getBlockHash(), header.getSlot(), header.getEbAnnouncement());
         listener.onBlock(era, block, transactions);
     }
 
-    private EndorserBlockUnavailableEvent event(HeaderBody header, String reason, int attempt, Outcome outcome) {
+    EndorserBlockUnavailableEvent event(HeaderBody header, String reason, int attempt, Outcome outcome) {
         EbAnnouncementCache.Announced parent = cache.get(header.getPrevHash());
         return EndorserBlockUnavailableEvent.builder()
                 .certifyingSlot(header.getSlot())

@@ -106,6 +106,8 @@ final class FakeRangePeer implements AutoCloseable {
     /** If set, a ChainSync request it accepts is answered with bytes no decoder reads. */
     volatile java.util.function.Predicate<Received> unreadableChainSync;
     /** LeiosFetch replies, sent as they are: {@code [2, eb]} and {@code [4, txs]}; null: no reply. */
+    /** If set, a LeiosFetch request on a connection it accepts closes that connection (a peer that pruned the EB). */
+    volatile java.util.function.IntPredicate closeOnLeiosFetch;
     volatile byte[] leiosBlockReply;
     volatile byte[] leiosTxsReply;
 
@@ -224,6 +226,9 @@ final class FakeRangePeer implements AutoCloseable {
                     chainSync(message, reader, out);
             }
             case 19 -> {
+                java.util.function.IntPredicate close = closeOnLeiosFetch;
+                if (close != null && close.test(message.connection()))
+                    return false;
                 byte[] reply = message.tag() == 1 ? leiosBlockReply : message.tag() == 3 ? leiosTxsReply : null;
                 if (reply != null)
                     send(out, 19, reply);

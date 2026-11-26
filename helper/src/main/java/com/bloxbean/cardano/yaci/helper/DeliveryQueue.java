@@ -109,11 +109,25 @@ final class DeliveryQueue implements BlockChainDataListener {
      * One callback, in order. {@code passesRetirement}: a close's {@code onDisconnect}; {@code ends}: the range a
      * terminal callback ends.
      */
-    private record Entry(long seq, Kind kind, long bytes, boolean passesRetirement, Object ends, Runnable callback) {
+    private record Entry(long seq, Kind kind, long bytes, boolean passesRetirement, Object ends, Runnable callback,
+                         WaitingBlock waiting) {
+        /** What the entry holds of the credit: its bytes, and a completed certifying block's EB transactions. */
+        long charge() {
+            return waiting != null ? bytes + waiting.endorserBlockBytes : bytes;
+        }
+    }
+
+    /**
+     * A request refused credit: woken once {@code bytes} fit (within the prefetch share, if {@code prefetch}). One per
+     * {@code owner}: a refused owner asking again replaces its wait.
+     */
+    private record RoomWait(Object owner, long bytes, boolean prefetch, Runnable task) {
     }
 
     private final BlockChainDataListener listener;
     private final long budget;
+    /** The share of {@link #budget} that EB fetches ahead of the front may hold (D5 "prefetch"). */
+    private final long prefetchBudget;
     private final Gate gate;
     private final ArrayDeque<Entry> entries = new ArrayDeque<>();
     private long nextSeq;
@@ -123,15 +137,21 @@ final class DeliveryQueue implements BlockChainDataListener {
     private long haltedAfter = -1;
     /** Queued entries' bytes plus reserved credit. */
     private long charged;
-    /** A request refused credit, and its size: woken when that much can be had. */
-    private Runnable onRoom;
-    private long roomFor;
+    /** The part of {@link #charged} reserved by EB fetches ahead of the front. */
+    private long prefetchCharged;
+    /** Requests refused credit, in order: each is woken once its own size fits. */
+    private final ArrayDeque<RoomWait> roomWaits = new ArrayDeque<>();
+    /** Told when a waiting certifying block reaches the front (its budget starts then). */
+    private volatile Consumer<WaitingBlock> frontReached = waiting -> {
+    };
     private boolean scheduled;
     private Runnable onDrained;
     private volatile boolean direct;
     /** The thread inside a callback of this queue, and the range its terminal callback ends, while it runs. */
     private volatile Thread callbackThread;
     private volatile Object runningTerminal;
+    /** When the last callback returned: the stall watchdog does not count listener time (D3). */
+    private volatile long lastCallbackEndNanos = System.nanoTime();
     private volatile Consumer<Object> afterTerminal = ended -> {
     };
     private volatile Consumer<Throwable> markerFailure = e -> log.warn("A listener callback failed", e);
@@ -141,8 +161,14 @@ final class DeliveryQueue implements BlockChainDataListener {
 
     /** @param budget the credit: queued and reserved bytes up to which requests are admitted (D5) */
     DeliveryQueue(BlockChainDataListener listener, long budget) {
+        this(listener, budget, LeiosConfig.defaultConfig().getPrefetchBudgetPercent());
+    }
+
+    /** @param prefetchPercent the share of {@code budget}, in percent, that EB fetches ahead of the front may hold */
+    DeliveryQueue(BlockChainDataListener listener, long budget, int prefetchPercent) {
         this.listener = listener;
         this.budget = budget;
+        this.prefetchBudget = budget / 100 * prefetchPercent;
         this.gate = Gate.of(listener);
     }
 
@@ -225,25 +251,217 @@ final class DeliveryQueue implements BlockChainDataListener {
      * stays within the budget. Never waits.
      */
     synchronized Grant reserve(long bytes, Runnable whenRoom) {
+        return reserve(bytes, whenRoom, whenRoom);
+    }
+
+    /** As {@link #reserve(long, Runnable)}, with one wait per {@code owner}: asking again replaces it. */
+    synchronized Grant reserve(long bytes, Object owner, Runnable whenRoom) {
         if (closure != Closure.OPEN)
             return Grant.CLOSED;
         if (fits(bytes)) {
             charged = Math.addExact(charged, bytes);
             return Grant.GRANTED;
         }
-        onRoom = whenRoom;
-        roomFor = bytes;
+        await(new RoomWait(owner, bytes, false, whenRoom));
         return Grant.WAIT;
+    }
+
+    /** Drops {@code owner}'s wait for credit, if any: it got its credit another way, or no longer needs it. */
+    synchronized void cancelWait(Object owner) {
+        roomWaits.removeIf(wait -> wait.owner() == owner);
+    }
+
+    /** Under the lock: {@code wait} replaces its owner's earlier one, if any. */
+    private void await(RoomWait wait) {
+        roomWaits.removeIf(earlier -> earlier.owner() == wait.owner());
+        roomWaits.add(wait);
+    }
+
+    /**
+     * As {@link #reserve}, for an EB fetch ahead of the front (D5 "prefetch"): also within the prefetch share of the
+     * budget, which always admits one. Released with {@link #release(long, boolean)}.
+     */
+    synchronized Grant reservePrefetch(long bytes, Object owner, Runnable whenRoom) {
+        if (closure != Closure.OPEN)
+            return Grant.CLOSED;
+        if (fitsPrefetch(bytes)) {
+            charged = Math.addExact(charged, bytes);
+            prefetchCharged = Math.addExact(prefetchCharged, bytes);
+            return Grant.GRANTED;
+        }
+        await(new RoomWait(owner, bytes, true, whenRoom));
+        return Grant.WAIT;
+    }
+
+    /** The front block's own fetch: always admitted while the queue is open (D5), so it can free the budget. */
+    synchronized Grant reserveFront(long bytes) {
+        if (closure != Closure.OPEN)
+            return Grant.CLOSED;
+        charged = Math.addExact(charged, bytes);
+        return Grant.GRANTED;
     }
 
     /** Returns reserved credit: its request was answered, or abandoned. */
     void release(long bytes) {
-        Runnable room;
+        release(bytes, false);
+    }
+
+    /** Returns reserved credit, reserved ahead of the front if {@code prefetch}. */
+    void release(long bytes, boolean prefetch) {
+        List<Runnable> room;
         synchronized (this) {
             charged = Math.max(0, charged - bytes);
-            room = takeRoomTask();
+            if (prefetch)
+                prefetchCharged = Math.max(0, prefetchCharged - bytes);
+            room = takeRoomTasks();
         }
-        runQuietly(room);
+        room.forEach(DeliveryQueue::runQuietly);
+    }
+
+    /** Where the start learns that a waiting certifying block reached the front (on the delivery thread). */
+    void onFrontReached(Consumer<WaitingBlock> hook) {
+        this.frontReached = hook;
+    }
+
+    /**
+     * Queues a certifying block that waits for its EB (D2). Its bytes come as for any block (the producer's hidden
+     * parameter); they are charged now, and kept for a skip-mode delivery or an {@code onParsingError}.
+     */
+    void waitFor(WaitingBlock waiting) {
+        byte[] bytes = BLOCK_BYTES.get();
+        if (bytes == null)
+            bytes = BlockfetchAgent.blockBytesOnThisThread();
+        if (bytes == null && waiting.block.getCbor() != null)
+            bytes = HexUtil.decodeHexString(waiting.block.getCbor());
+        waiting.bytes = bytes;
+        Long blockNumber = waiting.header().getBlockNumber();
+        byte[] original = bytes;
+        Runnable callback = () -> {
+            try {
+                if (waiting.state == WaitingBlock.State.READY)
+                    listener.onBlock(waiting.era, waiting.complete, waiting.completeTransactions);
+                else if (waiting.state == WaitingBlock.State.SKIPPED)
+                    listener.onBlock(waiting.era, waiting.block, waiting.transactions); //as received
+            } catch (Exception e) {
+                log.error("Error in delivering block {}", blockNumber, e);
+                try {
+                    listener.onParsingError(new BlockParseRuntimeException(blockNumber, original, e));
+                } catch (Exception again) {
+                    markerFailure.accept(again);
+                }
+            }
+        };
+        synchronized (this) {
+            if (closure != Closure.OPEN) {
+                waiting.state = WaitingBlock.State.CANCELLED;
+                return;
+            }
+            entries.add(new Entry(nextSeq++, Kind.BLOCK, bytes != null ? bytes.length : 0, false, null, callback,
+                    waiting));
+            charged = Math.addExact(charged, bytes != null ? bytes.length : 0);
+        }
+        schedule();
+    }
+
+    /**
+     * The commit rule (D2) for success: {@code waiting} gets its complete block, unless its outcome is already
+     * decided, the start was stopped, or its budget at the front ran out (a late success loses to the deadline). Its
+     * entry then holds {@code endorserBlockBytes} too.
+     *
+     * @return true if committed: the caller hands its fetch credit over to the entry
+     */
+    boolean commit(WaitingBlock waiting, Block complete, List<Transaction> transactions, long endorserBlockBytes) {
+        synchronized (this) {
+            if (waiting.state != WaitingBlock.State.WAITING || closure != Closure.OPEN
+                    || waiting.atFront && System.nanoTime() - waiting.deadlineNanos >= 0)
+                return false;
+            waiting.complete = complete;
+            waiting.completeTransactions = transactions;
+            waiting.endorserBlockBytes = endorserBlockBytes;
+            charged = Math.addExact(charged, endorserBlockBytes);
+            waiting.state = WaitingBlock.State.READY;
+        }
+        schedule();
+        return true;
+    }
+
+    /**
+     * A failed attempt at the front, with time left: its {@code RETRYING} report is delivered in front of the block
+     * (ADR 0017 D4: only at the front).
+     *
+     * @return false if the block's outcome is already decided, or its budget ran out
+     */
+    boolean retrying(WaitingBlock waiting, EndorserBlockUnavailableEvent report) {
+        synchronized (this) {
+            if (!decidable(waiting) || System.nanoTime() - waiting.deadlineNanos >= 0)
+                return false;
+            insertBefore(waiting, reportEntry(report));
+        }
+        schedule();
+        return true;
+    }
+
+    /**
+     * The budget ran out at the front: exactly one terminal outcome, unless already decided. Skip: the report, then
+     * the block as received. Halt: the report, and nothing after it (the halt's position).
+     *
+     * @return true if this decided the outcome
+     */
+    boolean expire(WaitingBlock waiting, boolean skip, EndorserBlockUnavailableEvent report) {
+        synchronized (this) {
+            if (!decidable(waiting))
+                return false;
+            if (skip) {
+                waiting.state = WaitingBlock.State.SKIPPED;
+                insertBefore(waiting, reportEntry(report));
+            } else {
+                waiting.state = WaitingBlock.State.HALTED;
+                boolean after = false; //the block and everything behind it go; reports already in front of it stay
+                for (java.util.Iterator<Entry> it = entries.iterator(); it.hasNext(); ) {
+                    Entry entry = it.next();
+                    after |= entry.waiting() == waiting;
+                    if (!after)
+                        continue;
+                    it.remove();
+                    charged = Math.max(0, charged - entry.charge());
+                    if (entry.waiting() != null && entry.waiting() != waiting)
+                        entry.waiting().state = WaitingBlock.State.CANCELLED;
+                }
+                Entry halt = reportEntry(report);
+                entries.add(halt);
+                closure = Closure.HALTED;
+                haltedAfter = halt.seq();
+                roomWaits.clear();
+                onDrained = null;
+            }
+        }
+        schedule();
+        return true;
+    }
+
+    /** Under the lock: the waiting block reached the front (only its reports may be queued before it), and waits. */
+    private boolean decidable(WaitingBlock waiting) {
+        return waiting.state == WaitingBlock.State.WAITING && waiting.atFront && closure == Closure.OPEN;
+    }
+
+    /** Under the lock: {@code entry} goes right before {@code waiting}'s entry, behind earlier reports. */
+    private void insertBefore(WaitingBlock waiting, Entry entry) {
+        ArrayDeque<Entry> before = new ArrayDeque<>();
+        while (!entries.isEmpty() && entries.peek().waiting() != waiting)
+            before.add(entries.poll());
+        before.add(entry);
+        while (!before.isEmpty())
+            entries.addFirst(before.pollLast());
+    }
+
+    private Entry reportEntry(EndorserBlockUnavailableEvent report) {
+        return new Entry(nextSeq++, Kind.MARKER, 0, false, null, () -> {
+            try {
+                listener.onEndorserBlockUnavailable(report);
+            } catch (Exception e) {
+                markerFailure.accept(e);
+            }
+        }, null);
     }
 
     /** Runs {@code task} once every queued entry was delivered and no drain runs (now, or on the drain). */
@@ -273,6 +491,20 @@ final class DeliveryQueue implements BlockChainDataListener {
         return Grant.GRANTED;
     }
 
+    /** D3: a callback is running now, or the time the last one returned. */
+    boolean inCallback() {
+        return callbackThread != null;
+    }
+
+    long lastCallbackEndNanos() {
+        return lastCallbackEndNanos;
+    }
+
+    /** True while delivery is direct (D4c). */
+    boolean isDirect() {
+        return direct;
+    }
+
     /** A range starts: its callbacks go through the queue (only D4c delivers directly). */
     void deliverThroughQueue() {
         direct = false;
@@ -287,7 +519,7 @@ final class DeliveryQueue implements BlockChainDataListener {
             return;
         closure = Closure.HALTED;
         haltedAfter = nextSeq - 1;
-        onRoom = null; //halted: no window is requested any more, and D4c does not start
+        roomWaits.clear(); //halted: no window is requested any more, and D4c does not start
         onDrained = null;
     }
 
@@ -302,10 +534,12 @@ final class DeliveryQueue implements BlockChainDataListener {
             entries.removeIf(entry -> {
                 if (admitted(entry))
                     return false;
-                charged = Math.max(0, charged - entry.bytes());
+                charged = Math.max(0, charged - entry.charge());
+                if (entry.waiting() != null)
+                    entry.waiting().state = WaitingBlock.State.CANCELLED;
                 return true;
             });
-            onRoom = null; //a held request is never woken: it will not be sent
+            roomWaits.clear(); //a held request is never woken: it will not be sent
             onDrained = null;
         }
     }
@@ -326,6 +560,43 @@ final class DeliveryQueue implements BlockChainDataListener {
         return charged == 0 && entries.isEmpty() || bytes <= budget && charged <= budget - bytes;
     }
 
+    /** Within the budget, and within the prefetch share, which always admits one. */
+    private boolean fitsPrefetch(long bytes) {
+        return fits(bytes) && (prefetchCharged == 0 || prefetchCharged <= prefetchBudget - Math.min(bytes,
+                prefetchBudget));
+    }
+
+    /**
+     * Under the lock: is there something the drain can deliver now? Not if the front is a certifying block still
+     * waiting; the first time it gets there, its budget starts and {@code reached} is set to it.
+     */
+    private boolean deliverable(WaitingBlock[] reached) {
+        Entry front = entries.peek();
+        if (front == null)
+            return false;
+        WaitingBlock waiting = front.waiting();
+        if (waiting == null || waiting.state != WaitingBlock.State.WAITING)
+            return true;
+        if (!waiting.atFront && reached != null) {
+            waiting.atFront = true;
+            waiting.deadlineNanos = System.nanoTime() + waiting.budgetNanos;
+            reached[0] = waiting;
+        }
+        return false;
+    }
+
+    /** As {@link #deliverable}, and tells the start if a waiting block just reached the front. */
+    private boolean deliverableNow() {
+        WaitingBlock[] reached = new WaitingBlock[1];
+        boolean deliverable;
+        synchronized (this) {
+            deliverable = deliverable(reached);
+        }
+        if (reached[0] != null)
+            runQuietly(() -> frontReached.accept(reached[0]));
+        return deliverable;
+    }
+
     /** Under the lock: may this entry still be delivered? */
     private boolean admitted(Entry entry) {
         return entry.passesRetirement() || closure == Closure.OPEN
@@ -339,9 +610,9 @@ final class DeliveryQueue implements BlockChainDataListener {
             if (closure != Closure.OPEN && !passesRetirement)
                 return; //stopped, replaced or halted: nothing new enters (I-Stop)
             if (STARTING.get() || direct) { //a start-up notification, or D4c: at once, on this thread, as today
-                now = new Entry(Long.MAX_VALUE, kind, bytes, passesRetirement, ends, callback);
+                now = new Entry(Long.MAX_VALUE, kind, bytes, passesRetirement, ends, callback, null);
             } else {
-                entries.add(new Entry(nextSeq++, kind, bytes, passesRetirement, ends, callback));
+                entries.add(new Entry(nextSeq++, kind, bytes, passesRetirement, ends, callback, null));
                 charged = Math.addExact(charged, bytes);
                 now = null;
             }
@@ -368,8 +639,9 @@ final class DeliveryQueue implements BlockChainDataListener {
         }
     }
 
+    /** Something the drain could deliver now (a waiting front blocks the queue; it does not hold the gate). */
     private synchronized boolean hasEntries() {
-        return !entries.isEmpty();
+        return deliverable(null);
     }
 
     /**
@@ -383,7 +655,7 @@ final class DeliveryQueue implements BlockChainDataListener {
         int delivered = 0;
         try {
             while (owned) {
-                if (!hasEntries())
+                if (!deliverableNow())
                     break;
                 if (!gate.enterOrWait(this)) {
                     owned = false;
@@ -417,8 +689,8 @@ final class DeliveryQueue implements BlockChainDataListener {
         boolean more;
         synchronized (this) {
             scheduled = false;
-            more = !entries.isEmpty();
-            if (!more && onDrained != null) {
+            more = deliverable(null);
+            if (entries.isEmpty() && onDrained != null) {
                 drained = onDrained;
                 onDrained = null;
             }
@@ -433,15 +705,15 @@ final class DeliveryQueue implements BlockChainDataListener {
     /** Takes the front entry, if any, and returns its bytes' credit. */
     private Entry takeFront() {
         Entry entry;
-        Runnable room;
+        List<Runnable> room;
         synchronized (this) {
+            if (!deliverable(null))
+                return null; //pruned meanwhile, or a waiting front
             entry = entries.poll();
-            if (entry == null)
-                return null;
-            charged = Math.max(0, charged - entry.bytes());
-            room = takeRoomTask();
+            charged = Math.max(0, charged - entry.charge());
+            room = takeRoomTasks();
         }
-        runQuietly(room);
+        room.forEach(DeliveryQueue::runQuietly);
         return entry;
     }
 
@@ -463,18 +735,24 @@ final class DeliveryQueue implements BlockChainDataListener {
         } finally {
             callbackThread = outerThread;
             runningTerminal = outerTerminal;
+            lastCallbackEndNanos = System.nanoTime();
             if (entry.kind() == Kind.TERMINAL)
                 runQuietly(() -> afterTerminal.accept(entry.ends()));
         }
     }
 
-    /** Under the lock: the refused request's task, once credit changed enough to admit it. */
-    private Runnable takeRoomTask() {
-        if (onRoom == null || !fits(roomFor))
-            return null;
-        Runnable room = onRoom;
-        onRoom = null;
-        return room;
+    /** Under the lock: the refused requests' tasks whose own size fits now, in order; each is woken once. */
+    private List<Runnable> takeRoomTasks() {
+        if (roomWaits.isEmpty())
+            return List.of();
+        List<Runnable> woken = new ArrayList<>();
+        roomWaits.removeIf(wait -> {
+            if (!(wait.prefetch() ? fitsPrefetch(wait.bytes()) : fits(wait.bytes())))
+                return false;
+            woken.add(wait.task());
+            return true;
+        });
+        return woken;
     }
 
     private static void runQuietly(Runnable task) {

@@ -1,5 +1,6 @@
 package com.bloxbean.cardano.yaci.helper;
 
+import com.bloxbean.cardano.yaci.core.network.ConnectionPolicy;
 import com.bloxbean.cardano.yaci.core.network.NodeClientConfig;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
@@ -105,6 +106,14 @@ public class BlockRangeSync {
         return config.getEndorserBlockReadAhead();
     }
 
+    /** The windowed client's promotion, handshake and stall times (tests). */
+    private StartConnection.Timings timings = StartConnection.Timings.DEFAULT;
+
+    /** Tests: the windowed client's promotion, handshake and stall times, before {@link #start}. */
+    void timings(StartConnection.Timings timings) {
+        this.timings = timings;
+    }
+
     /**
      * Establish the connection and start the mini-protocol
      * @param blockChainDataListener
@@ -113,9 +122,11 @@ public class BlockRangeSync {
         control.startNew(blockChainDataListener, (listener, queue) -> {
             BlockFetchAgentListenerAdapter blockfetchAgentListener = new BlockFetchAgentListenerAdapter(listener);
             if (rangeSettings != null && queue != null) //a halt stops the range's requests at once (ADR 0018 D4)
-                return new WindowedRangeClient(host, port, protocolMagic, rangeSettings, nodeClientConfig,
-                        blockfetchAgentListener, queue,
-                        listener instanceof CompleteBlockAssembler delegate ? delegate::isHalted : () -> false);
+                return new WindowedRangeClient(host, port, new ConnectionPolicy(host, port, nodeClientConfig),
+                        protocolMagic, rangeSettings, blockfetchAgentListener, queue,
+                        listener instanceof CompleteBlockAssembler delegate ? delegate::isHalted : () -> false,
+                        timings,
+                        listener instanceof CompleteBlockAssembler delegate ? delegate : null);
 
             BlockFetcher fetcher = new BlockFetcher(host, port, N2NVersionTableConstant.v4AndAbove(protocolMagic),
                     nodeClientConfig);

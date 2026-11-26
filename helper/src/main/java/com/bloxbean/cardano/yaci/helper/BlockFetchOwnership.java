@@ -4,6 +4,7 @@ import com.bloxbean.cardano.yaci.core.exception.BlockParseRuntimeException;
 import com.bloxbean.cardano.yaci.core.model.Block;
 import com.bloxbean.cardano.yaci.core.model.byron.ByronEbBlock;
 import com.bloxbean.cardano.yaci.core.model.byron.ByronMainBlock;
+import com.bloxbean.cardano.yaci.core.protocol.StallClock;
 import com.bloxbean.cardano.yaci.core.protocol.blockfetch.BlockfetchAgent;
 import com.bloxbean.cardano.yaci.core.protocol.blockfetch.BlockfetchAgentListener;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
@@ -60,6 +61,8 @@ final class BlockFetchOwnership implements BlockfetchAgentListener {
     }
 
     private final BlockfetchAgent agent;
+    /** BlockFetch's stall clock on this connection (ADR 0018 D3): armed while any request is unanswered. */
+    final StallClock clock = new StallClock();
     /** The live operations, oldest first: the peer answers their requests in this order. */
     private final Deque<Owned> operations = new ArrayDeque<>();
     /** Requests of abandoned operations still to be answered: they come before every live one. */
@@ -75,6 +78,7 @@ final class BlockFetchOwnership implements BlockfetchAgentListener {
         if (last != null && (purpose != Purpose.WINDOW || last.purpose() != Purpose.WINDOW))
             throw new IllegalStateException("BlockFetch is owned by a " + last.purpose() + " operation");
         operations.add(new Owned(purpose, from, to, operation));
+        clock.requestWritten(System.nanoTime());
         agent.requestRange(from, to);
     }
 
@@ -99,8 +103,14 @@ final class BlockFetchOwnership implements BlockfetchAgentListener {
         return abandoned == 0 && !operations.isEmpty() ? operations.peek().operation() : null;
     }
 
+    /** BlockFetch bytes arrived (a message of this protocol). */
+    private void progress() {
+        clock.bytesReceived(System.nanoTime());
+    }
+
     @Override
     public void batchStarted() {
+        progress();
         Operation operation = answering();
         if (operation != null)
             operation.batchStarted();
@@ -122,6 +132,7 @@ final class BlockFetchOwnership implements BlockfetchAgentListener {
     }
 
     private void block(RangeBlock block) {
+        progress();
         Operation operation = answering();
         if (operation != null)
             operation.block(block);
@@ -131,6 +142,7 @@ final class BlockFetchOwnership implements BlockfetchAgentListener {
 
     @Override
     public void onParsingError(BlockParseRuntimeException e) {
+        progress();
         Operation operation = answering();
         if (operation != null)
             operation.parsingError(e);
@@ -152,11 +164,17 @@ final class BlockFetchOwnership implements BlockfetchAgentListener {
 
     /** Ends the oldest request: an abandoned one, else the oldest live operation, which is returned. */
     private Operation end() {
+        progress();
+        Operation ended;
         if (abandoned > 0) {
             abandoned--;
-            return null;
+            ended = null;
+        } else {
+            Owned owned = operations.poll();
+            ended = owned != null ? owned.operation() : null;
         }
-        Owned ended = operations.poll();
-        return ended != null ? ended.operation() : null;
+        if (abandoned == 0 && operations.isEmpty())
+            clock.disarm();
+        return ended;
     }
 }

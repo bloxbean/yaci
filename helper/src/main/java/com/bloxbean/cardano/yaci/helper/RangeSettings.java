@@ -17,7 +17,8 @@ package com.bloxbean.cardano.yaci.helper;
  * headers ({@link #MAX_HEADER_BYTES} each) and one window, or a range could never make progress.
  */
 record RangeSettings(int securityParameter, int windowBlocks, long windowBytes, int windowsInFlight,
-                     int headersInFlight, int headerBuffer, int mutableZoneCapacity) {
+                     int headersInFlight, int headerBuffer, int mutableZoneCapacity, int leiosFetchMaxInFlight,
+                     long leiosFetchMaxInFlightBytes, int prefetchBudgetPercent, int endorserBlocksAhead) {
     /** The largest header the budget check counts: mainnet's {@code maxBlockHeaderSize}. */
     static final long MAX_HEADER_BYTES = 1_100;
 
@@ -34,11 +35,19 @@ record RangeSettings(int securityParameter, int windowBlocks, long windowBytes, 
             throw new IllegalArgumentException("headersInFlight must be at least 1: " + headersInFlight);
         if (headerBuffer < mutableZoneCapacity)
             throw new IllegalArgumentException("The header buffer must hold the mutable zone");
+        if (leiosFetchMaxInFlight < 1 || leiosFetchMaxInFlightBytes < 1)
+            throw new IllegalArgumentException("The LeiosFetch caps must be at least 1");
+        if (endorserBlocksAhead < 0)
+            throw new IllegalArgumentException("endorserBlocksAhead must be at least 0: " + endorserBlocksAhead);
+        if (prefetchBudgetPercent < 0 || prefetchBudgetPercent > 100)
+            throw new IllegalArgumentException("prefetchBudgetPercent must be 0 to 100: " + prefetchBudgetPercent);
     }
 
     static RangeSettings of(LeiosConfig config) {
         RangeSettings settings = of(config.getSecurityParameter(), config.getWindowBlocks(), config.getWindowBytes(),
-                config.getWindowsInFlight(), config.getHeadersInFlight());
+                config.getWindowsInFlight(), config.getHeadersInFlight()).withLeiosFetch(
+                config.getLeiosFetchMaxInFlight(), config.getLeiosFetchMaxInFlightBytes(),
+                config.getPrefetchBudgetPercent(), config.getEndorserBlocksAhead());
         settings.checkBudget(config.getDeliveryBudgetBytes());
         return settings;
     }
@@ -71,6 +80,15 @@ record RangeSettings(int securityParameter, int windowBlocks, long windowBytes, 
         } catch (ArithmeticException e) {
             throw new IllegalArgumentException("securityParameter, headersInFlight or windowBlocks are too large", e);
         }
-        return new RangeSettings(k, windowBlocks, windowBytes, windowsInFlight, headersInFlight, buffer, mutable);
+        LeiosConfig defaults = LeiosConfig.defaultConfig();
+        return new RangeSettings(k, windowBlocks, windowBytes, windowsInFlight, headersInFlight, buffer, mutable,
+                defaults.getLeiosFetchMaxInFlight(), defaults.getLeiosFetchMaxInFlightBytes(),
+                defaults.getPrefetchBudgetPercent(), defaults.getEndorserBlocksAhead());
+    }
+
+    /** These settings with other LeiosFetch caps and prefetch share (D3, D5). */
+    RangeSettings withLeiosFetch(int maxInFlight, long maxInFlightBytes, int prefetchPercent, int ahead) {
+        return new RangeSettings(securityParameter, windowBlocks, windowBytes, windowsInFlight, headersInFlight,
+                headerBuffer, mutableZoneCapacity, maxInFlight, maxInFlightBytes, prefetchPercent, ahead);
     }
 }

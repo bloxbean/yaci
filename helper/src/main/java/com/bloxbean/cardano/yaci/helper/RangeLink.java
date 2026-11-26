@@ -5,7 +5,9 @@ import com.bloxbean.cardano.yaci.core.network.handlers.MiniProtoRequestDataEncod
 import com.bloxbean.cardano.yaci.core.network.handlers.MiniProtoStreamingByteToMessageDecoder;
 import com.bloxbean.cardano.yaci.core.protocol.Agent;
 import com.bloxbean.cardano.yaci.core.protocol.blockfetch.BlockfetchAgent;
+import com.bloxbean.cardano.yaci.core.protocol.StallClock;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.n2n.RangeChainSyncAgent;
+import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.PipelinedLeiosFetchAgent;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgent;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
 import com.bloxbean.cardano.yaci.core.protocol.keepalive.KeepAliveAgent;
@@ -34,8 +36,12 @@ final class RangeLink {
     final KeepAliveAgent keepAlive = new KeepAliveAgent();
     final BlockfetchAgent blockfetch = new BlockfetchAgent();
     final RangeChainSyncAgent chainSync = new RangeChainSyncAgent();
+    /** LeiosFetch on this connection (ADR 0018 D3): used only once its handshake accepted V15 or later. */
+    final PipelinedLeiosFetchAgent leiosFetch;
     final BlockFetchOwnership blockFetch = new BlockFetchOwnership(blockfetch);
-    private final Agent<?>[] agents = {keepAlive, blockfetch, chainSync};
+    /** The range's ChainSync stall clock (ADR 0018 D3): armed while a header or intersection request is unanswered. */
+    final StallClock chainSyncClock = new StallClock();
+    private final Agent<?>[] agents;
     private Channel channel;
     private ScheduledFuture<?> handshakeTimeout;
     /** The connection cycle this link belongs to, and its candidate: a pre-accept close moves on to the next. */
@@ -45,8 +51,15 @@ final class RangeLink {
     volatile boolean accepted;
 
     RangeLink(int generation, VersionTable versionTable) {
+        this(generation, versionTable, PipelinedLeiosFetchAgent.DEFAULT_MAX_IN_FLIGHT,
+                PipelinedLeiosFetchAgent.DEFAULT_MAX_IN_FLIGHT_BYTES);
+    }
+
+    RangeLink(int generation, VersionTable versionTable, int leiosFetchMaxInFlight, long leiosFetchMaxInFlightBytes) {
         this.generation = generation;
         this.handshake = new HandshakeAgent(versionTable);
+        this.leiosFetch = new PipelinedLeiosFetchAgent(leiosFetchMaxInFlight, leiosFetchMaxInFlightBytes);
+        this.agents = new Agent<?>[]{keepAlive, blockfetch, chainSync, leiosFetch};
     }
 
     void placeInCycle(StartConnection.Addresses addresses, int index) {

@@ -3,6 +3,7 @@ package com.bloxbean.cardano.yaci.helper;
 import com.bloxbean.cardano.yaci.core.model.Block;
 import com.bloxbean.cardano.yaci.core.network.ConnectionPolicy;
 import com.bloxbean.cardano.yaci.core.network.NodeClientConfig;
+import com.bloxbean.cardano.yaci.core.protocol.StallClock;
 import com.bloxbean.cardano.yaci.core.protocol.blockfetch.BlockfetchAgentListener;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.RollForward;
@@ -15,6 +16,7 @@ import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -35,6 +37,7 @@ import java.util.function.Consumer;
 @Slf4j
 final class WindowedRangeClient implements RangeClient, StartConnection.Owner, WindowedRange.Connection,
         SyncControl.RetiresAtOnce {
+    private static final long WATCH_MILLIS = 1_000;
     private final VersionTable versionTable;
     private final RangeSettings settings;
     private final RangeDelivery delivery;
@@ -42,10 +45,15 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     private final StartConnection lifecycle;
     private final PeerAddress.Tracker peer;
     private final DeliveryQueue queue;
+    /** The certifying blocks waiting in the queue for their EBs (ADR 0018 D2); null without inline EB txs. */
+    private final WaitingBlocks waiting;
     /** Which range is admitted, and its phase: every admission is one transition of this. */
     private final AtomicReference<Slot> slot = new AtomicReference<>(Slot.IDLE);
     private final AtomicLong d4cRanges = new AtomicLong();
     private volatile AcceptVersion acceptedVersion;
+    /** D3: a protocol with a request unanswered for this long, listener time excluded, is stalled. */
+    private final long stallNanos;
+    private long watches;
     private volatile int lastKeepAliveResponseCookie;
     private volatile long lastKeepAliveResponseTime;
     /** Runs on the loop just before D4c asks for direct delivery; tests put a barrier there. */
@@ -91,6 +99,13 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     WindowedRangeClient(String host, int port, ConnectionPolicy policy, long protocolMagic, RangeSettings settings,
                         BlockfetchAgentListener listener, DeliveryQueue queue, BooleanSupplier halted,
                         StartConnection.Timings timings) {
+        this(host, port, policy, protocolMagic, settings, listener, queue, halted, timings, null);
+    }
+
+    /** @param assembler the start's {@code CompleteBlockAssembler}, whose certifying blocks then wait in the queue */
+    WindowedRangeClient(String host, int port, ConnectionPolicy policy, long protocolMagic, RangeSettings settings,
+                        BlockfetchAgentListener listener, DeliveryQueue queue, BooleanSupplier halted,
+                        StartConnection.Timings timings, CompleteBlockAssembler assembler) {
         policy.validate(); //a configuration that can never connect fails the start now
         this.versionTable = N2NVersionTableConstant.v4AndAbove(protocolMagic);
         this.settings = settings;
@@ -99,7 +114,21 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
         this.halted = halted;
         this.peer = new PeerAddress.Tracker(host, port);
         this.lifecycle = new StartConnection(policy, this, timings);
+        this.waiting = assembler == null ? null : new WaitingBlocks(queue, assembler, new WaitingBlocks.Loop() {
+            @Override
+            public boolean execute(Runnable task) {
+                return lifecycle.execute(task);
+            }
+
+            @Override
+            public Runnable schedule(Runnable task, long millis) {
+                return lifecycle.schedule(task, millis);
+            }
+        }, lifecycle::current, queue::isDirect, settings.endorserBlocksAhead());
+        if (assembler != null)
+            assembler.completeInQueue(waiting);
         queue.afterTerminal(this::terminalDelivered);
+        this.stallNanos = TimeUnit.MILLISECONDS.toNanos(timings.stallMillis());
         queue.markerFailure(this::markerFailed);
     }
 
@@ -109,7 +138,52 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     public void start(Consumer<Block> receiver) {
         if (receiver != null)
             throw new IllegalArgumentException("A windowed range publishes to its listener only");
+        lifecycle.schedule(this::watchStalls, WATCH_MILLIS);
         lifecycle.start();
+    }
+
+    /**
+     * The stall watchdog (ADR 0018 D3), on the loop once a second: a request of BlockFetch, the range's ChainSync or
+     * LeiosFetch unanswered for {@code stallMillis}, counting neither listener-callback time nor a parked
+     * {@code MsgAwaitReply}, replaces the connection privately. Off during D4c, today's path.
+     */
+    private void watchStalls() {
+        if (lifecycle.isRetired())
+            return;
+        try {
+            RangeLink link = lifecycle.current();
+            if (link != null && link.accepted && !onTodaysPath() && !queue.inCallback()) {
+                long now = System.nanoTime();
+                String stalled = stalled(link.blockFetch.clock, now) ? "BlockFetch"
+                        : stalled(link.chainSyncClock, now) ? "ChainSync"
+                        : stalled(link.leiosFetch.getStallClock(), now) ? "LeiosFetch" : null;
+                if (stalled != null) {
+                    log.warn("Connection {}: no {} progress for {} ms: replaced", link.generation, stalled,
+                            TimeUnit.NANOSECONDS.toMillis(stallNanos));
+                    lifecycle.replacePrivately(); //the watchdog's own replacement is private (D3)
+                }
+            }
+        } finally {
+            if (waiting != null && log.isDebugEnabled() && ++watches % 10 == 0)
+                log.debug("LeiosFetch {}", waiting.pipeline());
+            lifecycle.schedule(this::watchStalls, WATCH_MILLIS);
+        }
+    }
+
+    private boolean stalled(StallClock clock, long now) {
+        if (clock == null || !clock.isArmed())
+            return false;
+        long since = Math.max(clock.lastProgressNanos(), queue.lastCallbackEndNanos());
+        return now - since >= stallNanos;
+    }
+
+    /** D4c delivers as today's path: the watchdog is off for it. */
+    private boolean onTodaysPath() {
+        if (queue.isDirect())
+            return true;
+        WindowedRange range = slot.get().range();
+        WindowedRange.State state = range != null ? range.state() : null;
+        return state == WindowedRange.State.D4C || state == WindowedRange.State.D4C_ENTRY;
     }
 
     /**
@@ -232,7 +306,8 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
 
     @Override
     public RangeLink newLink(int generation) {
-        RangeLink link = new RangeLink(generation, versionTable);
+        RangeLink link = new RangeLink(generation, versionTable, settings.leiosFetchMaxInFlight(),
+                settings.leiosFetchMaxInFlightBytes());
         link.handshake.addListener(new HandshakeAgentListener() {
             @Override
             public void handshakeOk() {
@@ -256,6 +331,17 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
 
     @Override
     public void linkUp(RangeLink link) {
+        if (waiting != null) {
+            waiting.connected();
+            if (waiting.frontPending()) { //D2: the new connection first finishes the front's EB, then step 1 runs
+                waiting.whenFrontDecided(() -> {
+                    WindowedRange current = active();
+                    if (current != null && link == lifecycle.current() && link.accepted)
+                        current.connected(link);
+                });
+                return;
+            }
+        }
         WindowedRange current = active();
         if (current != null)
             current.connected(link);
@@ -263,9 +349,17 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
 
     @Override
     public void linkLost(RangeLink link) {
+        if (waiting != null)
+            waiting.lost(link.leiosFetch.getInFlightCount() > 0);
         WindowedRange current = active();
         if (current != null)
             current.connectionLost();
+    }
+
+    /** V6: a remote close with LeiosFetch outstanding is private (D3); a range in D4c carries none. */
+    @Override
+    public boolean closeIsPrivate(RangeLink link) {
+        return waiting != null && link.leiosFetch.getInFlightCount() > 0;
     }
 
     @Override
@@ -280,6 +374,8 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
 
     @Override
     public void finishing(WindowedRange ended) {
+        if (waiting != null && log.isDebugEnabled())
+            log.debug("Range {} done: LeiosFetch {}", ended, waiting.pipeline());
         Slot now = slot.get();
         if (now.phase() == Phase.ACTIVE && now.range() == ended)
             slot.compareAndSet(now, new Slot(Phase.FINISHING, ended, null));
@@ -287,7 +383,7 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
 
     @Override
     public DeliveryQueue.Grant reserve(long bytes, WindowedRange waiting) {
-        return queue.reserve(bytes, () -> lifecycle.execute(() -> {
+        return queue.reserve(bytes, waiting, () -> lifecycle.execute(() -> {
             if (active() == waiting)
                 waiting.roomAgain();
         }));
@@ -296,6 +392,11 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     @Override
     public void release(long bytes) {
         queue.release(bytes);
+    }
+
+    @Override
+    public DeliveryQueue.Grant reserveAlways(long bytes) {
+        return queue.reserveFront(bytes);
     }
 
     @Override
@@ -315,10 +416,19 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     @Override
     public void deliverThroughQueue() {
         queue.deliverThroughQueue();
+        if (waiting != null) {
+            waiting.sideConnectionOnly(false);
+            RangeLink link = lifecycle.current();
+            if (link != null)
+                link.leiosFetch.resetMaxDepthReached(); //the depth is logged per range (D3)
+        }
     }
 
     @Override
     public boolean send(String what, Runnable write) {
+        RangeLink link = lifecycle.current();
+        if (link != null && (what.equals("headers") || what.equals("intersect")))
+            link.chainSyncClock.requestWritten(System.nanoTime()); //D3: armed until its reply
         return lifecycle.submit(writeHook.apply(what, write));
     }
 
@@ -330,6 +440,8 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     @Override
     public void replaceForD4c() {
         d4cRanges.incrementAndGet();
+        if (waiting != null)
+            waiting.sideConnectionOnly(true); //D4c entry: a retained front completes over the side connection
         lifecycle.replacePrivately();
     }
 
@@ -369,6 +481,9 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
         }
 
         private WindowedRange target() {
+            link.chainSyncClock.bytesReceived(System.nanoTime());
+            if (link.chainSync.isIdle())
+                link.chainSyncClock.disarm();
             return link == lifecycle.current() ? active() : null;
         }
 
@@ -402,6 +517,7 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
 
         @Override
         public void awaitReply() {
+            link.chainSyncClock.disarm(); //parked, not stalled (D3)
             WindowedRange current = target();
             if (current != null)
                 current.awaitReply();
