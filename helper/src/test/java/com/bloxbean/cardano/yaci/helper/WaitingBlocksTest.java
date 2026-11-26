@@ -305,6 +305,63 @@ class WaitingBlocksTest {
                         "disconnect");
     }
 
+    /** The last window of chain(10)'s first nine blocks, then a close with no BatchDone. */
+    private void closeAfterTheLastWindowOnce(List<RangeTestBlock> chain) {
+        java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
+        peer.rangeHook = (connection, number, path) -> number > 1 && path.contains(chain.get(8))
+                && closed.compareAndSet(false, true)
+                ? new FakeRangePeer.Reply(path, FakeRangePeer.Ending.CLOSE)
+                : new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
+    }
+
+    @Test
+    void aFetchFromTheBatchDoneOfAPermanentLossFailsFast() throws Exception {
+        List<RangeTestBlock> chain = WindowedRangeTest.chain(10);
+        peer.select(chain);
+        closeAfterTheLastWindowOnce(chain);
+        java.util.concurrent.atomic.AtomicReference<Throwable> refused = new java.util.concurrent.atomic.AtomicReference<>();
+        listener.onCall = call -> {
+            if (call.equals("batchDone")) {
+                try {
+                    sync.fetch(chain.get(8).point(), chain.get(9).point());
+                } catch (Throwable t) {
+                    refused.set(t);
+                }
+            }
+        };
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
+                LeiosConfig.builder().oneConnection(true).securityParameter(3).windowBlocks(4).build(),
+                NodeClientConfig.builder().autoReconnect(false).build(), 1_500, 200);
+        sync.start(listener);
+
+        sync.fetch(chain.get(0).point(), chain.get(8).point());
+        waitUntil(() -> !sync.isRunning(), 20_000);
+        Thread.sleep(500);
+
+        assertThat(refused.get()).as("Codex F46: no connection will come for it").isInstanceOf(
+                IllegalStateException.class);
+        assertThat(listener.calls.subList(listener.calls.size() - 2, listener.calls.size()))
+                .containsExactly("batchDone", "disconnect");
+    }
+
+    @Test
+    void aFetchFromTheBatchDoneOfALossWithAReconnectPendingStillRuns() throws Exception {
+        List<RangeTestBlock> chain = WindowedRangeTest.chain(10);
+        peer.select(chain);
+        closeAfterTheLastWindowOnce(chain);
+        listener.onCall = call -> {
+            if (call.equals("batchDone") && listener.count("batchDone") == 1)
+                sync.fetch(chain.get(8).point(), chain.get(9).point()); //chained from inside it
+        };
+        start(LeiosConfig.builder().securityParameter(3).windowBlocks(4), StartConnection.Timings.DEFAULT);
+
+        sync.fetch(chain.get(0).point(), chain.get(8).point());
+        waitUntil(() -> listener.count("batchDone") == 2, 20_000);
+
+        assertThat(listener.withoutDisconnects()).last().isEqualTo("batchDone");
+        assertThat(listener.calls).contains("block " + chain.get(9).hash());
+    }
+
     @Test
     void aStalledChainSyncReplyIsReplacedPrivately() throws Exception {
         List<RangeTestBlock> chain = WindowedRangeTest.chain(10);

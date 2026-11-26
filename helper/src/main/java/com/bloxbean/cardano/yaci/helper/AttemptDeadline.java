@@ -16,10 +16,32 @@ import java.util.function.LongSupplier;
 final class AttemptDeadline {
     private final long deadlineNanos;
     private final CompletableFuture<?> cancelled;
+    /** Held while a connection is admitted, and by whoever cancels: see {@link #admitDial}. */
+    private final Object dialLock;
 
     AttemptDeadline(long deadlineNanos, CompletableFuture<?> cancelled) {
+        this(deadlineNanos, cancelled, new Object());
+    }
+
+    /** @param dialLock the lock the canceller completes {@code cancelled} under */
+    AttemptDeadline(long deadlineNanos, CompletableFuture<?> cancelled, Object dialLock) {
         this.deadlineNanos = deadlineNanos;
         this.cancelled = cancelled;
+        this.dialLock = dialLock;
+    }
+
+    /**
+     * Starts a connection ({@code dial} registers it and starts its connecting thread; it must not block) only if this
+     * call is not cancelled and its deadline has not passed, under the lock the canceller completes the cancellation
+     * under: no dial starts after a cancellation, and one admitted before it is registered for the close that
+     * follows.
+     */
+    void admitDial(String what, Runnable dial) throws TimeoutException {
+        synchronized (dialLock) {
+            checkLive(what);
+            check(what);
+            dial.run();
+        }
     }
 
     long remainingMillis() {

@@ -50,8 +50,9 @@ import java.util.function.BooleanSupplier;
  *       for, nor asks while an earlier one is still checking its EB. The front's is always granted. Grants run on the
  *       loop after the stage attached its requests, so the requests go out in queue order too. A stage that cannot fit
  *       the prefetch part beside its own EB request waits for the front, and holds no one back. A block whose fetch
- *       ahead failed is fetched again in queue order by the next pass ahead; transaction stages already under way
- *       for later blocks are not held back for it, and if the part is full it waits for the front.</li>
+ *       ahead failed is fetched again in queue order by the next pass ahead, and may then hold later pending stages
+ *       until its own EB check finishes; stages already granted are not taken back. Order is only guaranteed among
+ *       stages that ask while their predecessors are fetching; if the part is full it waits for the front.</li>
  *   <li><b>Front isolation</b> (D3): after a close with LeiosFetch outstanding, or from the front's second attempt,
  *       only the front's EB is fetched, one request at a time, until the front's outcome is decided.</li>
  *   <li><b>Today's path</b> (D4c), or a parent this start never read: the front is completed over the side
@@ -139,6 +140,8 @@ final class WaitingBlocks {
     private final Object txsRoom = new Object();
     /** Completed by {@link #cancel()}: side attempts stop, and open nothing new. */
     private final CompletableFuture<Void> cancelled = new CompletableFuture<>();
+    /** Cancellations complete under it, and side workers admit a connection under it. */
+    private final Object dialLock = new Object();
     /** Read by the connection's writer too ({@link #wanted}). */
     private volatile WaitingBlock front;
     private volatile boolean isolated;
@@ -241,7 +244,9 @@ final class WaitingBlocks {
 
     /** Retirement's first step, from {@code stop()} itself, on any thread: side attempts open nothing from now on. */
     void cancel() {
-        cancelled.complete(null);
+        synchronized (dialLock) { //no side dial is admitted from here on (AttemptDeadline.admitDial)
+            cancelled.complete(null);
+        }
     }
 
     /** The start retired: nothing more is fetched; written requests keep their credit to settlement. Once. */
@@ -290,7 +295,9 @@ final class WaitingBlocks {
         Attempt previous = waiting.attempt;
         if (previous != null) {
             previous.live = false;
-            previous.givenUp.complete(null);
+            synchronized (dialLock) { //its side worker dials nothing from here on
+                previous.givenUp.complete(null);
+            }
             if (previous.txsGrant != null && !previous.txsGrant.isDone())
                 previous.txsGrant.completeExceptionally(new CancellationException("The attempt was given up"));
         }
@@ -318,8 +325,8 @@ final class WaitingBlocks {
             return;
         front = waiting;
         waiting.frontSinceNanos = System.nanoTime();
-        if (whenNoneLeft != null) { //the policy gave up: no connection will come
-            expire(waiting);
+        if (whenNoneLeft != null || remainingMillis(waiting) <= 0) { //no connection will come, or already due
+            expire(waiting); //before any attempt starts: nothing is requested after the deadline
             return;
         }
         waiting.cancelDeadline = loop.schedule(() -> expire(waiting), remainingMillis(waiting));
@@ -463,7 +470,9 @@ final class WaitingBlocks {
             return; //at a share of 0 nothing goes ahead: no scan
         for (int i = 0; i < blocks.size(); i++) { //starting a fetch only posts its result: the list stays as it is
             WaitingBlock waiting = blocks.get(i);
-            if (waiting == front || waiting.fetch != WaitingBlock.Fetch.QUEUED || waiting.frontOnly
+            //atFront: its front notification is pending, the front decides it now; frontOnly blocks stay in the scan,
+            //skipped at once (pathologically oversized EBs; a cursor is not worth it)
+            if (waiting == front || waiting.atFront || waiting.fetch != WaitingBlock.Fetch.QUEUED || waiting.frontOnly
                     || waiting.state != WaitingBlock.State.WAITING)
                 continue;
             if (startAhead(waiting) == Ahead.NOT_NOW)
@@ -579,7 +588,7 @@ final class WaitingBlocks {
         Attempt attempt = begin(waiting, false, true);
         //ends with the start, or as soon as this attempt is given up (a skip, a halt, a retire)
         AttemptDeadline deadline = new AttemptDeadline(waiting.deadlineNanos,
-                CompletableFuture.anyOf(cancelled, attempt.givenUp));
+                CompletableFuture.anyOf(cancelled, attempt.givenUp), dialLock);
         int ownTransactions = waiting.block.getTransactionBodies() != null
                 ? waiting.block.getTransactionBodies().size() : 0;
         SIDE.execute(() -> {

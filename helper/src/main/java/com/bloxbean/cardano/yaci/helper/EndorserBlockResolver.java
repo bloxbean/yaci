@@ -314,19 +314,16 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
             }
         }
         if (current == null) {
-            deadline.checkLive("before opening a side connection"); //a stopped start or a given-up attempt opens none
-            deadline.check("before opening a side connection");
-            current = new Side(address, magic, deadline.remainingMillis());
-            side.set(current);
-            current.start();
+            Side opened = new Side(address, magic, deadline.remainingMillis());
+            //admitted with cancellation: a stopped start or a given-up attempt dials nothing, and a stop after this
+            //finds the connection registered and closes it
+            deadline.admitDial("before opening a side connection", () -> {
+                side.set(opened);
+                opened.start(); //only starts the connecting thread
+            });
+            current = opened;
             timings.newSide = true;
             log.debug("Side connection #{} opened to {}", current.number, address);
-            try {
-                deadline.checkLive("while opening a side connection"); //stopped meanwhile: its close missed this one
-            } catch (CancellationException e) {
-                retire(current, e);
-                throw e;
-            }
         }
         current.lastUsedNanos = System.nanoTime(); //in use: the idle timer does not close it under an attempt
         return current;

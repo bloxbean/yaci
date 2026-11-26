@@ -620,6 +620,31 @@ class DeliveryQueueUnitTest {
     }
 
     @Test
+    void aDirectHaltReportRacingAStopThatWonIsDroppedAndNothingHangs() {
+        List<String> calls = new CopyOnWriteArrayList<>();
+        DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
+            @Override
+            public void onEndorserBlockUnavailable(
+                    com.bloxbean.cardano.yaci.helper.model.leios.EndorserBlockUnavailableEvent event) {
+                calls.add(event.getOutcome().name());
+            }
+
+            @Override
+            public void onDisconnect() {
+                calls.add("disconnect");
+            }
+        }, 1_000, 50);
+        assertThat(queue.deliverDirectlyIfDrained()).isEqualTo(GRANTED); //D4c's direct path
+        queue.close(); //a stop() from another thread wins the race (Codex F45: the chosen behaviour, I-Stop)
+
+        queue.onEndorserBlockUnavailable(event("SYNC_HALTED"));
+        queue.disconnect(true, false); //the retired start's close
+
+        assertThat(calls).as("the report is not admitted; the close passes as after any stop")
+                .containsExactly("disconnect");
+    }
+
+    @Test
     void thePartIsRoundedDownOnceNotBeforeMultiplying() {
         assertThat(DeliveryQueue.prefetchPart(10_099, 50)).as("Codex F44").isEqualTo(5_049);
         assertThat(DeliveryQueue.prefetchPart(Long.MAX_VALUE, 100)).isEqualTo(Long.MAX_VALUE);

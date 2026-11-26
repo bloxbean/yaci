@@ -205,7 +205,7 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
      */
     @Override
     public void fetch(Point from, Point to) {
-        if (lifecycle.isRetired())
+        if (lifecycle.isRetired() || lifecycle.isEnding()) //ending: no connection will come for a new range
             throw new IllegalStateException("fetch() should be called after start()");
         WindowedRange next = new WindowedRange(from, to, settings,
                 new RangePublisher(delivery, this::stopped, this::markerFailed), this);

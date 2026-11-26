@@ -131,6 +131,8 @@ final class StartConnection {
     private final EventLoopGroup group = new NioEventLoopGroup(1, new DefaultThreadFactory("yaci-range-start"));
     private final EventLoop loop = group.next();
     private final AtomicBoolean retired = new AtomicBoolean();
+    /** Set once no connection will come (autoReconnect off, or the policy gave up): no new range is admitted. */
+    private volatile boolean ending;
     /**
      * The start's first outcome: null once a handshake was accepted (or the start retired), else the failure that
      * ended it. Until it is done, a connection's start-up notification goes to the starting thread; once it is done,
@@ -230,6 +232,11 @@ final class StartConnection {
         return group.isTerminated();
     }
 
+    /** True once the start is ending for good: it still delivers what it has, but admits no new range. */
+    boolean isEnding() {
+        return ending;
+    }
+
     /** Retires the start (D1 stop): sets the flag and posts the rest to the loop; never locks, never waits. */
     void retire() {
         if (!retired.compareAndSet(false, true))
@@ -282,6 +289,7 @@ final class StartConnection {
      */
     private void end(Throwable failure) {
         log.error("The range connection gives up: the start ends", failure);
+        ending = true;
         if (replacement != null) {
             replacement = null;
             cancelPromotion();
@@ -476,6 +484,8 @@ final class StartConnection {
                 replacement = token;
                 promotion = loop.schedule(() -> promote(token), timings.promotionMillis(), TimeUnit.MILLISECONDS);
             }
+            if (wasAccepted && replacement == null && !retired.get() && !policy.config().isAutoReconnect())
+                ending = true; //no connection will come: published before the loss can expose a range's end
             if (wasAccepted)
                 owner.linkLost(link);
             if (replacement == null)

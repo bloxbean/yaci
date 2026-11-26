@@ -37,7 +37,8 @@ final class WaitingBlock {
     volatile State state = State.WAITING;
     /** Its bytes as received: the queue charges them (D5), and a skip or a listener exception delivers them. */
     byte[] bytes;
-    boolean atFront;
+    /** Set by the queue when it reaches the front; read on the loop before the notification arrives. */
+    volatile boolean atFront;
     long deadlineNanos;
     Block complete;
     List<Transaction> completeTransactions;

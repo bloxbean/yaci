@@ -176,6 +176,8 @@ final class LeiosFetchEndorserBlocks {
                 return CompletableFuture.failedFuture(new CancellationException("The attempt was given up"));
             credit.requests(requests.size());
             List<CompletableFuture<LeiosRawCbor>> replies = null;
+            //acceptance is counted per call: the stock agent validates the whole list, then submits it together, so
+            //it accepts all or none (a partial acceptance would need per-request accounting, Codex F49)
             try {
                 replies = agent.fetchBlockTxs(point, requests, bytes -> credit.settled(), mayWrite);
             } finally {

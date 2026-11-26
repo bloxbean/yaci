@@ -83,9 +83,12 @@ class WaitingBlocksUnitTest {
             }
         }
 
+        final List<Integer> attempts = new CopyOnWriteArrayList<>();
+
         @Override
         public void onEndorserBlockUnavailable(EndorserBlockUnavailableEvent event) {
             calls.add(event.getOutcome().name());
+            attempts.add(event.getAttempt());
         }
 
         @Override
@@ -406,6 +409,7 @@ class WaitingBlocksUnitTest {
 
         waitUntil(() -> listener.calls.contains("complete 1"), 10_000);
         assertThat(sideAttempts.get()).as("C21").isEqualTo(1);
+        assertThat(listener.attempts).as("one report for attempt 1").containsExactly(1);
         assertThat(main.fetches).hasSize(2);
     }
 
@@ -447,6 +451,45 @@ class WaitingBlocksUnitTest {
     }
 
     @Test
+    void aPendingRetryHandedToD4cIsTheNextNumberedAttempt() throws Exception {
+        start(false, 45_000, 200, 50);
+        sideSource = (block, parent, deadline) -> {
+            throw new IllegalStateException("the side connection failed too");
+        };
+        read(chain(1));
+        waitUntil(() -> main.fetches.size() == 1, 10_000);
+        main.fetches.get(0).result().completeExceptionally(new IllegalStateException("closed")); //ahead: internal
+        waitUntil(() -> main.fetches.size() == 2, 10_000);
+        main.fetches.get(1).result().completeExceptionally(new IllegalStateException("closed")); //attempt 1
+        waitUntil(() -> listener.calls.contains("RETRYING"), 10_000);
+
+        onLoop(() -> waiting.sideConnectionOnly(true)); //during the pause
+        waitUntil(() -> listener.attempts.size() >= 2, 10_000);
+
+        assertThat(listener.attempts.subList(0, 2)).as("Codex F43: not attempt 1 twice").containsExactly(1, 2);
+    }
+
+    @Test
+    void aBlockAlreadyDueWhenItsFrontNotificationArrivesExpiresWithoutANewRequest() throws Exception {
+        start(true, 100, 1_000, 50);
+        listener.blockFirst = true;
+        queue.block(Era.Babbage, chain(2).get(1), List.of(), new byte[10]); //an ordinary block, held by the listener
+        List<Block> blocks = chain(1);
+        read(blocks);
+        waitUntil(() -> main.fetches.size() == 1, 10_000); //fetched ahead
+        waitUntil(() -> listener.calls.size() == 1, 10_000);
+        loopThread.execute(() -> sleep(400)); //the loop is busy across the front's deadline
+        main.fetches.get(0).succeed(); //its result is posted first: it will lose to the deadline
+        Thread.sleep(20);
+        listener.release.countDown(); //the block reaches the front (its 100 ms start); the notification queues behind
+
+        waitUntil(() -> listener.calls.size() == 3, 10_000);
+        Thread.sleep(200);
+        assertThat(main.fetches).as("no EB request after the deadline (Codex F48)").hasSize(1);
+        assertThat(listener.calls).containsExactly("as received 2", "DELIVERED_WITHOUT_EB_TXS", "as received 1");
+    }
+
+    @Test
     void aSideAttemptAfterCancellationOpensNothingEvenWhileTheLoopIsBusy() throws Exception {
         start(false, 45_000, 1_000, 50);
         Block orphan = chain(1).get(0);
@@ -470,6 +513,64 @@ class WaitingBlocksUnitTest {
         Thread.sleep(200);
 
         assertThat(opened.get()).isZero();
+    }
+
+    @Test
+    void aDialAdmittedBeforeACancellationIsDoneBeforeItAndNoneStartsAfter() throws Exception {
+        start(false, 45_000, 1_000, 50);
+        Block orphan = chain(1).get(0);
+        start(false, 45_000, 1_000, 50); //a fresh cache: the side connection completes it
+        CountDownLatch inDial = new CountDownLatch(1);
+        CountDownLatch finishDial = new CountDownLatch(1);
+        List<String> events = new CopyOnWriteArrayList<>();
+        sideSource = (block, parent, deadline) -> {
+            deadline.admitDial("test", () -> { //between the check and the start, as the resolver does
+                inDial.countDown();
+                try {
+                    finishDial.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                events.add("dial started");
+            });
+            deadline.admitDial("test", () -> events.add("second dial started"));
+            return block;
+        };
+        onLoop(() -> waiting.read(Era.Babbage, orphan, List.of(), new byte[1_000]));
+        assertThat(inDial.await(10, TimeUnit.SECONDS)).isTrue();
+
+        Thread canceller = new Thread(() -> {
+            waiting.cancel(); //stop(): waits for the admitted dial, which a close after it then finds
+            events.add("cancelled");
+        });
+        canceller.start();
+        Thread.sleep(200);
+        assertThat(events).as("the cancellation waits for the dial in admission").isEmpty();
+        finishDial.countDown();
+        canceller.join(5_000);
+        Thread.sleep(200);
+
+        assertThat(events).as("F23/F37: no dial after the cancellation").containsExactly("dial started", "cancelled");
+    }
+
+    @Test
+    void aSideAttemptGivenUpAtItsDeadlineDialsNothing() throws Exception {
+        start(true, 200, 1_000, 50);
+        Block orphan = chain(1).get(0);
+        start(true, 200, 1_000, 50);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger dialed = new AtomicInteger();
+        sideSource = (block, parent, deadline) -> {
+            release.await(10, TimeUnit.SECONDS);
+            deadline.admitDial("test", dialed::incrementAndGet);
+            return block;
+        };
+        onLoop(() -> waiting.read(Era.Babbage, orphan, List.of(), new byte[1_000]));
+        waitUntil(() -> listener.calls.contains("as received 1"), 10_000); //skipped at its deadline
+        release.countDown();
+        Thread.sleep(200);
+
+        assertThat(dialed.get()).isZero();
     }
 
     private static void sleep(long millis) {

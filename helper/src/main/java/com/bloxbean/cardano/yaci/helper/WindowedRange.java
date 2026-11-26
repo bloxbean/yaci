@@ -618,6 +618,12 @@ final class WindowedRange {
     private void d4c(String reason) {
         if (state == State.D4C_ENTRY || state == State.D4C || isFinished())
             return;
+        RangeHeader resume = publisher.lastQueued();
+        if (resume != null && resume.is(to)) { //delivered up to `to`: nothing is left for today's path
+            freeze();
+            finish();
+            return;
+        }
         log.warn("Range {} .. {}: today's path (D4c) from {}: {}", from, to,
                 publisher.lastQueued() != null ? publisher.lastQueued().point() : from, reason);
         freeze();
