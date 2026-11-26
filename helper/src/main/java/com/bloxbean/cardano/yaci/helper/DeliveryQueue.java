@@ -66,9 +66,11 @@ import java.util.function.Consumer;
  * {@code onDisconnect} that is not a close), {@link #ending} (the range a {@code batchDone} or {@code noBlockFound}
  * ends), and {@code BlockfetchAgent.blockBytesOnThisThread()} (a block's bytes inside its BlockFetch callback).
  * <p>
- * In this phase entries wait only for the gate: a certifying block is still completed before it is queued
- * ({@code CompleteBlockAssembler}), so the commit rule and the front deadline of D2 come with LeiosFetch on the main
- * connection.
+ * <b>Waiting blocks</b> (D2, phase 3): a certifying block of a windowed range is queued before its EB is had
+ * ({@link #waitFor}). The drain stops at it while it waits; when it first gets to the front its budget starts, and
+ * {@link WaitingBlocks} is told. Its outcome is decided once, here, under this queue's lock: {@link #commit} (its EB
+ * arrived, before its deadline and any stop), {@link #retrying} (a report in front of it), or {@link #expire} (skip:
+ * the report, then the block as received; halt: the report, then nothing). A stop cancels it.
  */
 @Slf4j
 final class DeliveryQueue implements BlockChainDataListener {

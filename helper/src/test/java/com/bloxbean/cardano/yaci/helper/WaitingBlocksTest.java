@@ -138,7 +138,7 @@ class WaitingBlocksTest {
         start(LeiosConfig.builder().skipUnavailableEndorserBlocks(true), new StartConnection.Timings(300, 30_000));
 
         sync.fetch(c.get(0).point(), c.get(1).point());
-        waitUntil(() -> peer.connections.get() >= 2, 10_000);
+        waitUntil(() -> leiosFetchMessages(1) >= 1, 10_000); //the main connection's EB request: it closes
         Thread.sleep(800); //past the promotion: genuine for good
         handshake.countDown();
         waitUntil(() -> listener.ended() && listener.count("disconnect") == 2, 20_000);
