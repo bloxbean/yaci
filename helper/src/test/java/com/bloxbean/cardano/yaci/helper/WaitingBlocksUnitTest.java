@@ -53,6 +53,8 @@ class WaitingBlocksUnitTest {
     private final Calls listener = new Calls();
     private final Scripted main = new Scripted();
     private final AtomicInteger sideAttempts = new AtomicInteger();
+    /** If set, the side connection's attempts run this instead of completing at once. */
+    private volatile CompleteBlockAssembler.EndorserBlockSource sideSource;
     private EbAnnouncementCache cache;
     private DeliveryQueue queue;
     private WaitingBlocks waiting;
@@ -86,6 +88,11 @@ class WaitingBlocksUnitTest {
             calls.add(event.getOutcome().name());
         }
 
+        @Override
+        public void onDisconnect() {
+            calls.add("disconnect");
+        }
+
         long count(String call) {
             return calls.stream().filter(call::equals).count();
         }
@@ -93,7 +100,7 @@ class WaitingBlocksUnitTest {
 
     /** One fetch the start asked for: the test completes it. */
     private record Fetch(Block block, LeiosFetchEndorserBlocks.Credit ebCredit,
-                         LeiosFetchEndorserBlocks.Credits txsCredits, BooleanSupplier mayWrite,
+                         LeiosFetchEndorserBlocks.Credits txsCredits, boolean oneAtATime, BooleanSupplier mayWrite,
                          CompletableFuture<LeiosFetchEndorserBlocks.Resolved> result) {
         void succeed() {
             Block complete = block.toBuilder().leiosEndorserBlock(LeiosEndorserBlockRef.builder().ebHash("00")
@@ -120,7 +127,7 @@ class WaitingBlocksUnitTest {
         public CompletableFuture<LeiosFetchEndorserBlocks.Resolved> fetch(
                 Block certifying, EbAnnouncementCache.Announced parent, LeiosFetchEndorserBlocks.Credit ebCredit,
                 LeiosFetchEndorserBlocks.Credits txsCredits, boolean oneAtATime, BooleanSupplier mayWrite) {
-            Fetch fetch = new Fetch(certifying, ebCredit, txsCredits, mayWrite, new CompletableFuture<>());
+            Fetch fetch = new Fetch(certifying, ebCredit, txsCredits, oneAtATime, mayWrite, new CompletableFuture<>());
             fetches.add(fetch);
             return fetch.result();
         }
@@ -128,16 +135,19 @@ class WaitingBlocksUnitTest {
 
     private void start(boolean skip, long budgetMillis, long pauseMillis, int prefetchPercent) {
         cache = new EbAnnouncementCache();
-        queue = new DeliveryQueue(listener, 32L << 20, prefetchPercent, 3_000);
+        queue = new DeliveryQueue(listener, 32L << 20, prefetchPercent);
         CompleteBlockAssembler.EndorserBlockSource side = (block, parent, deadline) -> {
             sideAttempts.incrementAndGet();
+            CompleteBlockAssembler.EndorserBlockSource scripted = sideSource;
+            if (scripted != null)
+                return scripted.complete(block, parent, deadline);
             return block.toBuilder().leiosEndorserBlock(LeiosEndorserBlockRef.builder().ebHash("11").build())
                     .build();
         };
         CompleteBlockAssembler assembler = new CompleteBlockAssembler(queue, cache, side, skip, new AtomicBoolean(),
                 halted -> {
                 }, budgetMillis, pauseMillis, 0);
-        waiting = new WaitingBlocks(queue, assembler, loop, main, () -> false, 3_000);
+        waiting = new WaitingBlocks(queue, assembler, loop, main);
     }
 
     /** Certifying blocks 1..count, each parent's EB announced. */
@@ -278,12 +288,187 @@ class WaitingBlocksUnitTest {
         Thread.sleep(100);
         CompletableFuture<LeiosFetchEndorserBlocks.Credit>[] grants = new CompletableFuture[2];
 
-        onLoop(() -> grants[1] = third.txsCredits().reserve(1_000, 1)); //3's EB checked first
-        assertThat(grants[1]).as("2 has yet to ask: 3 waits for its turn").isNotDone();
-        onLoop(() -> grants[0] = second.txsCredits().reserve(1_000, 1));
+        List<Integer> submitted = new CopyOnWriteArrayList<>();
+        //each stage attaches its submission right after asking, as LeiosFetchEndorserBlocks does (on the loop)
+        onLoop(() -> grants[1] = third.txsCredits().reserve(1_000, 1)
+                .thenApplyAsync(credit -> submitted.add(3) ? credit : credit, loopThread)); //3's EB checked first
+        Thread.sleep(100);
+        assertThat(submitted).as("2 has yet to ask: 3 waits for its turn").isEmpty();
+        onLoop(() -> grants[0] = second.txsCredits().reserve(1_000, 1)
+                .thenApplyAsync(credit -> submitted.add(2) ? credit : credit, loopThread));
 
-        assertThat(grants[0]).isDone();
-        assertThat(grants[1]).isDone();
+        waitUntil(() -> submitted.size() == 2, 10_000);
+        assertThat(submitted).as("the requests go out in queue order (C24)").containsExactly(2, 3);
+    }
+
+    // ---- round 2: one state per block, the fixed partition, the policy giving up, cancellation ----
+
+    @Test
+    void atAZeroShareACertifyingBlockLeavesNoWaitAndTheNextWindowIsAdmitted() throws Exception {
+        start(false, 45_000, 1_000, 0);
+        read(chain(2));
+        waitUntil(() -> main.fetches.size() == 1, 10_000);
+        main.fetches.get(0).succeed();
+        waitUntil(() -> main.fetches.size() == 2, 10_000);
+        main.fetches.get(1).succeed();
+        waitUntil(() -> listener.calls.size() == 2, 10_000);
+
+        assertThat(queue.reserve(1_000, new Object(), () -> {
+        })).as("no stale EB wait holds windows back (F14, C18)").isEqualTo(DeliveryQueue.Grant.GRANTED);
+    }
+
+    @Test
+    void anEndorserBlockLargerThanThePrefetchPartIsFetchedWhenItReachesTheFront() throws Exception {
+        start(false, 45_000, 1_000, 1); //a part of 335 kB: a 600 kB EB never fits ahead
+        List<Block> blocks = new ArrayList<>();
+        String parent = "00".repeat(32);
+        for (int i = 1; i <= 2; i++) {
+            Block block = BlockSerializer.INSTANCE.deserialize(RangeTestBlock.babbage(i, i * 10L, parent, 1_000, 0)
+                    .blockBytes());
+            cache.put(parent, i * 10L - 5, EbAnnouncement.builder().hash("ab".repeat(32)).size(600_000).build());
+            parent = block.getHeader().getHeaderBody().getBlockHash();
+            blocks.add(block);
+        }
+        onLoop(() -> blocks.forEach(b -> {
+            waiting.read(Era.Babbage, b, List.of(), new byte[1_000]);
+            var header = b.getHeader().getHeaderBody(); //once read, it announces its child's EB
+            cache.put(header.getBlockHash(), header.getSlot(),
+                    EbAnnouncement.builder().hash("ab".repeat(32)).size(600_000).build());
+        }));
+        waitUntil(() -> main.fetches.size() == 1, 10_000);
+        Thread.sleep(200);
+        assertThat(main.fetches).as("the second is not fetched ahead").hasSize(1);
+        main.fetches.get(0).succeed();
+        waitUntil(() -> main.fetches.size() == 2, 10_000); //at the front now
+        main.fetches.get(1).succeed();
+        waitUntil(() -> listener.calls.size() == 2, 10_000);
+
+        assertThat(listener.calls).containsExactly("complete 1", "complete 2");
+        assertThat(queue.reserve(1_000, new Object(), () -> {
+        })).as("and no wait was left").isEqualTo(DeliveryQueue.Grant.GRANTED);
+    }
+
+    @Test
+    void aHaltedStartDeliversNothingAfterSyncHaltedNotEvenAClose() throws Exception {
+        start(false, 200, 1_000, 50);
+        read(chain(1));
+        waitUntil(() -> listener.calls.contains("SYNC_HALTED"), 10_000);
+        queue.disconnect(true, false); //the halt's retirement closes the connection
+        Thread.sleep(300);
+
+        assertThat(listener.calls).as("raw calls (F16, C25)").containsExactly("SYNC_HALTED");
+    }
+
+    @Test
+    void afterThePolicyGaveUpEveryWaitingBlockExpiresInOrderThenTheStartEnds() throws Exception {
+        start(true, 45_000, 1_000, 50);
+        listener.blockFirst = true;
+        queue.block(Era.Babbage, chain(1).get(0), List.of(), new byte[10]); //an ordinary block, held by the listener
+        List<Block> blocks = chain(2);
+        read(blocks);
+        waitUntil(() -> listener.calls.size() == 1, 10_000);
+        main.state = WaitingBlocks.Main.NO_CONNECTION;
+        AtomicInteger ended = new AtomicInteger();
+
+        onLoop(() -> waiting.policyGaveUp(ended::incrementAndGet));
+        Thread.sleep(200);
+        assertThat(ended.get()).as("both waiting blocks are still ahead of the listener (F19, C19)").isZero();
+        listener.release.countDown();
+
+        waitUntil(() -> ended.get() == 1, 10_000);
+        waitUntil(() -> listener.calls.size() == 5, 10_000);
+        assertThat(listener.calls).containsExactly("as received 1", "DELIVERED_WITHOUT_EB_TXS", "as received 1",
+                "DELIVERED_WITHOUT_EB_TXS", "as received 2");
+        Thread.sleep(100);
+        assertThat(ended.get()).as("once").isEqualTo(1);
+    }
+
+    @Test
+    void aRetryPendingAtTheD4cHandOffIsCancelledAndOneSideAttemptRuns() throws Exception {
+        start(false, 45_000, 300, 50);
+        CountDownLatch release = new CountDownLatch(1);
+        sideSource = (block, parent, deadline) -> {
+            release.await(10, TimeUnit.SECONDS);
+            return block.toBuilder().leiosEndorserBlock(LeiosEndorserBlockRef.builder().ebHash("11").build())
+                    .build();
+        };
+        read(chain(1));
+        waitUntil(() -> main.fetches.size() == 1, 10_000); //begun ahead: its failure is internal, no callback
+        main.fetches.get(0).result().completeExceptionally(new IllegalStateException("the connection closed"));
+        waitUntil(() -> main.fetches.size() == 2, 10_000); //the front's own first attempt
+        main.fetches.get(1).result().completeExceptionally(new IllegalStateException("the connection closed"));
+        waitUntil(() -> listener.calls.contains("RETRYING"), 10_000); //its pause has begun
+
+        onLoop(() -> waiting.sideConnectionOnly(true));
+        Thread.sleep(600); //past the pause: a retry left behind would start a second side attempt
+        release.countDown();
+
+        waitUntil(() -> listener.calls.contains("complete 1"), 10_000);
+        assertThat(sideAttempts.get()).as("C21").isEqualTo(1);
+        assertThat(main.fetches).hasSize(2);
+    }
+
+    @Test
+    void theDeadlineAndAttemptsOfTwoWaitingBlocksSurviveAReconnect() throws Exception {
+        start(true, 1_500, 100, 50);
+        List<Block> blocks = chain(2);
+        long began = System.nanoTime();
+        read(blocks);
+        waitUntil(() -> main.fetches.size() == 2, 10_000); //both fetched ahead
+        main.state = WaitingBlocks.Main.NO_CONNECTION; //both fail with the connection: internal, no callback
+        main.fetches.get(0).result().completeExceptionally(new IllegalStateException("the connection closed"));
+        main.fetches.get(1).result().completeExceptionally(new IllegalStateException("the connection closed"));
+        Thread.sleep(200);
+        assertThat(main.fetches).as("no connection: the front waits for one").hasSize(2);
+
+        main.state = WaitingBlocks.Main.READY;
+        onLoop(waiting::connected);
+        waitUntil(() -> fetchesOf(blocks.get(0)).size() == 2, 10_000); //the front's first attempt, reconnected
+        fetchesOf(blocks.get(0)).get(1).result().completeExceptionally(new IllegalStateException("closed again"));
+        waitUntil(() -> fetchesOf(blocks.get(0)).size() == 3, 10_000); //after RETRYING and the pause
+        assertThat(fetchesOf(blocks.get(0)).get(2).oneAtATime()).as("isolated from its second attempt (D3)")
+                .isTrue();
+        assertThat(fetchesOf(blocks.get(1))).as("nothing else is written while the front is isolated")
+                .allMatch(fetch -> !fetch.mayWrite().getAsBoolean());
+
+        waitUntil(() -> listener.calls.contains("as received 1"), 10_000);
+        long tookMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began);
+        assertThat(tookMillis).as("its deadline, from when it first reached the front").isBetween(1_400L, 3_000L);
+        List<Fetch> second = fetchesOf(blocks.get(1));
+        second.get(second.size() - 1).succeed();
+        waitUntil(() -> listener.calls.contains("complete 2"), 10_000);
+        assertThat(listener.calls).containsExactly("RETRYING", "DELIVERED_WITHOUT_EB_TXS", "as received 1",
+                "complete 2");
+    }
+
+    private List<Fetch> fetchesOf(Block block) {
+        return main.fetches.stream().filter(fetch -> fetch.block() == block).toList();
+    }
+
+    @Test
+    void aSideAttemptAfterCancellationOpensNothingEvenWhileTheLoopIsBusy() throws Exception {
+        start(false, 45_000, 1_000, 50);
+        Block orphan = chain(1).get(0);
+        start(false, 45_000, 1_000, 50); //a fresh cache: its parent was never read, the side connection completes it
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        AtomicInteger opened = new AtomicInteger();
+        sideSource = (block, parent, deadline) -> {
+            entered.countDown();
+            proceed.await(10, TimeUnit.SECONDS);
+            deadline.checkLive("before opening a side connection"); //as EndorserBlockResolver does
+            opened.incrementAndGet();
+            return block;
+        };
+        onLoop(() -> waiting.read(Era.Babbage, orphan, List.of(), new byte[1_000]));
+        assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+        loopThread.execute(() -> sleep(500)); //the loop is busy: retire() could not run there yet
+
+        waiting.cancel(); //stop()'s synchronous step (S4, C23)
+        proceed.countDown();
+        Thread.sleep(200);
+
+        assertThat(opened.get()).isZero();
     }
 
     private static void sleep(long millis) {

@@ -83,12 +83,15 @@ class WaitingBlocksTest {
 
         sync.fetch(c.get(0).point(), c.get(1).point());
         waitUntil(() -> listener.calls.contains("unavailable SYNC_HALTED"), 20_000);
-        Thread.sleep(300);
+        Thread.sleep(2_000); //the halt's retirement closes the connection meanwhile
 
-        assertThat(System.nanoTime() - began).isLessThan(TimeUnit.SECONDS.toNanos(10));
-        List<String> calls = listener.withoutDisconnects();
-        assertThat(calls).first().isEqualTo("batchStarted");
-        assertThat(calls.subList(1, calls.size() - 1)).isNotEmpty().allMatch("unavailable RETRYING"::equals);
+        assertThat(System.nanoTime() - began).isLessThan(TimeUnit.SECONDS.toNanos(12));
+        List<String> calls = listener.calls; //raw: a halted start delivers nothing after SYNC_HALTED (F16, C25)
+        int started = calls.indexOf("batchStarted");
+        assertThat(started).isNotNegative();
+        assertThat(calls.subList(0, started)).allMatch("disconnect"::equals); //the start-up notifications, as today
+        assertThat(calls.subList(started + 1, calls.size() - 1)).isNotEmpty()
+                .allMatch(call -> call.equals("unavailable RETRYING") || call.equals("disconnect"));
         assertThat(calls).last().isEqualTo("unavailable SYNC_HALTED");
         assertThat(sync.isRunning()).isFalse();
     }
@@ -223,13 +226,110 @@ class WaitingBlocksTest {
         sync.start(listener);
 
         sync.fetch(c.get(0).point(), c.get(1).point());
-        waitUntil(() -> listener.calls.contains("block " + c.get(0).hash()), 20_000);
+        waitUntil(() -> listener.calls.contains("block " + c.get(1).hash()), 20_000);
         waitUntil(() -> !sync.isRunning(), 10_000);
+        Thread.sleep(1_000);
 
-        List<String> calls = listener.withoutDisconnects();
-        assertThat(calls).contains("unavailable DELIVERED_WITHOUT_EB_TXS");
-        assertThat(calls.indexOf("block " + c.get(0).hash()))
-                .isGreaterThan(calls.indexOf("unavailable DELIVERED_WITHOUT_EB_TXS"));
+        List<String> calls = listener.calls; //raw
+        int second = calls.indexOf("block " + c.get(1).hash());
+        assertThat(calls.subList(second - 1, second + 1)).as("the second waiting block expires too (F15, C19)")
+                .containsExactly("unavailable DELIVERED_WITHOUT_EB_TXS", "block " + c.get(1).hash());
+        assertThat(calls.subList(second + 1, calls.size())).as("then the range's end and one disconnect")
+                .containsExactly("batchDone", "disconnect");
+        assertThat(listener.blocks.get(1).getLeiosEndorserBlock()).as("as received").isNull();
+    }
+
+    @Test
+    void aHaltDuringSideCompletionAfterD4cEndsAtSyncHaltedAndTheFreshConnectionAsksNothing() throws Exception {
+        RangeTestBlock stranger = RangeTestBlock.babbage(1, 1, "00".repeat(32), 500, 0);
+        java.util.concurrent.atomic.AtomicBoolean wrong = new java.util.concurrent.atomic.AtomicBoolean();
+        peer.rangeHook = (connection, number, path) -> {
+            //the anchors (10027, then 10026) come first; the window [10027] gets another body: D4c from 10026
+            if (number == 3 && wrong.compareAndSet(false, true))
+                return new FakeRangePeer.Reply(List.of(stranger), FakeRangePeer.Ending.BATCH_DONE);
+            return new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
+        };
+        start(LeiosConfig.builder(), StartConnection.Timings.DEFAULT); //strict: 10026's side attempts fail, it halts
+
+        sync.fetch(c.get(0).point(), c.get(1).point());
+        waitUntil(() -> listener.calls.contains("unavailable SYNC_HALTED"), 20_000);
+        Thread.sleep(1_500);
+
+        assertThat(sync.d4cRanges()).as("the range went to today's path behind the retained front").isEqualTo(1);
+        assertThat(listener.calls).as("raw").last().isEqualTo("unavailable SYNC_HALTED");
+        assertThat(peer.received.stream().filter(r -> r.connection() > 1 && r.protocol() == 3 && r.tag() == 0)
+                .filter(r -> r.points().contains(c.get(1).point())))
+                .as("D4c's fresh connection asked for nothing while the front completed on the side").isEmpty();
+    }
+
+    @Test
+    void aStalledChainSyncReplyIsReplacedPrivately() throws Exception {
+        List<RangeTestBlock> chain = WindowedRangeTest.chain(10);
+        peer.select(chain);
+        java.util.concurrent.atomic.AtomicInteger requestNext = new java.util.concurrent.atomic.AtomicInteger();
+        peer.ignore = message -> message.connection() == 1 && message.protocol() == 2 && message.tag() == 0
+                && requestNext.incrementAndGet() == 4; //the peer never answers one header request
+        start(LeiosConfig.builder().securityParameter(3).windowBlocks(4), new StartConnection.Timings(15_000,
+                30_000, 1_000));
+
+        sync.fetch(chain.get(0).point(), chain.get(9).point());
+        waitUntil(listener::ended, 20_000);
+
+        assertThat(peer.connections.get()).as("the ChainSync stall clock replaced it (D3)").isEqualTo(2);
+        assertThat(listener.withoutDisconnects()).isEqualTo(WindowedRangeTest.batch(chain));
+    }
+
+    @Test
+    void aStalledLeiosFetchReplyIsReplacedPrivatelyAndTheBlockCompletes() throws Exception {
+        serveTheEndorserBlock();
+        peer.ignore = message -> message.connection() == 1 && message.protocol() == 19;
+        start(LeiosConfig.builder().skipUnavailableEndorserBlocks(true), new StartConnection.Timings(15_000,
+                30_000, 1_000));
+
+        sync.fetch(c.get(0).point(), c.get(1).point());
+        waitUntil(listener::ended, 20_000);
+
+        assertThat(peer.connections.get()).as("the LeiosFetch stall clock replaced it (D3)").isGreaterThanOrEqualTo(2);
+        assertThat(listener.blocks.get(1).getTransactionBodies()).as("completed on the next connection")
+                .hasSize(237);
+        assertThat(listener.withoutDisconnects()).last().isEqualTo("batchDone");
+    }
+
+    @Test
+    void aBodyArrivingInOneSlowSegmentOverLongerThanTheStallTimeIsNoStall() throws Exception {
+        List<RangeTestBlock> chain = WindowedRangeTest.chain(10);
+        peer.select(chain);
+        peer.slowBodyRange = 2;
+        peer.slowBodyMillis = 2_000;
+        peer.slowBodyInOneSegment = true; //no segment completes for 2 s (C29)
+        start(LeiosConfig.builder().securityParameter(3).windowBlocks(4), new StartConnection.Timings(15_000,
+                30_000, 1_000));
+
+        sync.fetch(chain.get(0).point(), chain.get(9).point());
+        waitUntil(listener::ended, 20_000);
+
+        assertThat(peer.connections.get()).as("payload bytes are progress inside a segment").isEqualTo(1);
+    }
+
+    @Test
+    void atAZeroShareACertifyingBlockFollowedByMoreWindowsCompletes() throws Exception {
+        serveTheEndorserBlock();
+        List<RangeTestBlock> chain = new java.util.ArrayList<>(c);
+        RangeTestBlock last = c.get(1);
+        for (int i = 1; i <= 6; i++) { //plain blocks after 10027
+            last = RangeTestBlock.babbage(last.blockNo() + 1, last.point().getSlot() + 1, last.hash(), 500, 0);
+            chain.add(last);
+        }
+        peer.select(chain);
+        start(LeiosConfig.builder().skipUnavailableEndorserBlocks(true).prefetchBudgetPercent(0).windowBlocks(2)
+                .securityParameter(3), StartConnection.Timings.DEFAULT);
+
+        sync.fetch(chain.get(0).point(), last.point());
+        waitUntil(listener::ended, 20_000);
+
+        assertThat(listener.withoutDisconnects()).last().isEqualTo("batchDone");
+        assertThat(listener.blocks).hasSize(chain.size());
+        assertThat(listener.blocks.get(1).getTransactionBodies()).as("10027, fetched at the front").hasSize(237);
     }
 
     @Test

@@ -51,7 +51,7 @@ class WindowedRangeLifecycleTest {
                                               com.bloxbean.cardano.yaci.core.network.NodeClientConfig config,
                                               com.bloxbean.cardano.yaci.helper.listener.BlockChainDataListener app,
                                               StartConnection.Timings timings, long budget) {
-        DeliveryQueue queue = new DeliveryQueue(app, budget);
+        DeliveryQueue queue = new DeliveryQueue(app, budget, 50);
         return new WindowedRangeClient(host, port, FakeRangePeer.MAGIC, RangeSettings.of(3, 4, 2L * 1024 * 1024),
                 config, new BlockFetchAgentListenerAdapter(queue), queue, () -> false, timings);
     }
@@ -161,7 +161,7 @@ class WindowedRangeLifecycleTest {
         List<RangeTestBlock> c = WindowedRangeTest.chain(20);
         peer.select(c);
         wrongBlockAt9(c, FakeRangePeer.Ending.BATCH_DONE);
-        DeliveryQueue queue = new DeliveryQueue(listener, 32L << 20);
+        DeliveryQueue queue = new DeliveryQueue(listener, 32L << 20, 50);
         client = new WindowedRangeClient("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
                 RangeSettings.of(3, 4, 2L * 1024 * 1024),
                 com.bloxbean.cardano.yaci.core.network.NodeClientConfig.builder()
@@ -219,7 +219,7 @@ class WindowedRangeLifecycleTest {
     private void assertNothingAfterAStopAt(WindowedRange.Request what,
                                            java.util.function.Predicate<List<StackTraceElement>> where,
                                            List<RangeTestBlock> c, RangeSettings settings) throws Exception {
-        DeliveryQueue queue = new DeliveryQueue(listener, 32L << 20);
+        DeliveryQueue queue = new DeliveryQueue(listener, 32L << 20, 50);
         client = new WindowedRangeClient("127.0.0.1", peer.port(), FakeRangePeer.MAGIC, settings,
                 com.bloxbean.cardano.yaci.core.network.NodeClientConfig.builder()
                         .initialRetryDelayMs((int) RECONNECT_MILLIS).build(),
@@ -281,7 +281,7 @@ class WindowedRangeLifecycleTest {
     void aStopDuringAHeaderBatchCountsOnlyTheRequestNextSubmittedBeforeIt() throws Exception {
         List<RangeTestBlock> c = WindowedRangeTest.chain(20);
         peer.select(c);
-        DeliveryQueue queue = new DeliveryQueue(listener, 32L << 20);
+        DeliveryQueue queue = new DeliveryQueue(listener, 32L << 20, 50);
         client = windowedClient(queue, RangeSettings.of(3, 4, 2L * 1024 * 1024, 2, 2));
         java.util.concurrent.atomic.AtomicInteger offered = new java.util.concurrent.atomic.AtomicInteger();
         java.util.concurrent.atomic.AtomicInteger outstandingAtSecond =
@@ -319,7 +319,7 @@ class WindowedRangeLifecycleTest {
     void aWriteThatClosesTheConnectionInlineEndsTheTransitionAndTheRangeResumes() throws Exception {
         List<RangeTestBlock> c = WindowedRangeTest.chain(20);
         peer.select(c);
-        DeliveryQueue queue = new DeliveryQueue(listener, 32L << 20);
+        DeliveryQueue queue = new DeliveryQueue(listener, 32L << 20, 50);
         client = windowedClient(queue, RangeSettings.of(3, 4, 2L * 1024 * 1024, 2, 2));
         AtomicBoolean fired = new AtomicBoolean();
         List<Throwable> channelErrors = new java.util.concurrent.CopyOnWriteArrayList<>();

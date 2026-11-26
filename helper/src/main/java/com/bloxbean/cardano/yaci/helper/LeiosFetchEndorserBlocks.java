@@ -35,8 +35,9 @@ import java.util.function.BooleanSupplier;
  * transaction until the caller has moved the result into the block's queue entry. A written request a caller gave
  * up keeps its credit until its reply is drained or its connection closes ({@link Credit}).
  * <p>
- * {@code mayWrite} is asked immediately before each request is submitted: an attempt given up (its block skipped, the
- * start stopped, or another block isolated at the front) submits nothing more.
+ * {@code mayWrite} is asked before each request is submitted, and again by the connection right before it is written
+ * (S5): a request of an attempt given up (its block skipped, the start stopped, or another block isolated at the
+ * front) is never written; it is settled unwritten, and its credit released once.
  */
 final class LeiosFetchEndorserBlocks {
     /** The most an EB request is charged: the {@code MsgLeiosBlock} limit. */
@@ -75,7 +76,8 @@ final class LeiosFetchEndorserBlocks {
      *
      * @param ebCredit   the credit already reserved for the EB request
      * @param oneAtATime front isolation (D3): the transaction batches are requested one after another
-     * @param mayWrite   asked on the loop before each request: false stops the attempt, nothing more is sent
+     * @param mayWrite   asked before each request is submitted and before it is written (also on the connection's
+     *                   thread): false, and the request is not written
      * @param loop       the start's loop: every stage after a reply continues there
      */
     static CompletableFuture<Resolved> fetch(PipelinedLeiosFetchAgent agent, Block certifying,
@@ -91,7 +93,7 @@ final class LeiosFetchEndorserBlocks {
         CompletableFuture<Resolved> result;
         try {
             result = submit(mayWrite, ebCredit, () -> agent.fetchBlock(point, announcement.getSize(),
-                    bytes -> ebCredit.settled()))
+                    bytes -> ebCredit.settled(), mayWrite))
                     .thenApplyAsync(raw -> check(raw, announcement), CPU)
                     .thenComposeAsync(entries -> transactions(agent, certifying, ref, point, entries, txsCredits,
                             oneAtATime, mayWrite, loop), loop);
@@ -126,13 +128,21 @@ final class LeiosFetchEndorserBlocks {
         }, loop);
     }
 
-    /** One request: submitted only if {@code mayWrite} still says so, and counted on its credit as it goes out. */
-    private static <T> CompletableFuture<T> submit(BooleanSupplier mayWrite, Credit credit,
+    /**
+     * One request: submitted only if {@code wanted} still says so, and counted on its credit once the agent accepted
+     * it (a request the agent refused by throwing holds nothing).
+     */
+    private static <T> CompletableFuture<T> submit(BooleanSupplier wanted, Credit credit,
                                                    java.util.function.Supplier<CompletableFuture<T>> request) {
-        if (!mayWrite.getAsBoolean())
+        if (!wanted.getAsBoolean())
             return CompletableFuture.failedFuture(new CancellationException("The attempt was given up"));
         credit.requests(1);
-        return request.get();
+        try {
+            return request.get();
+        } catch (RuntimeException e) {
+            credit.settled(); //not accepted: never counted
+            throw e;
+        }
     }
 
     /** The transactions of every batch, checked against their entries, in EB order. */
@@ -153,7 +163,7 @@ final class LeiosFetchEndorserBlocks {
                 int index = i;
                 CompletableFuture<List<byte[]>> next = previous.thenComposeAsync(done -> submit(mayWrite, credit,
                                 () -> agent.fetchBlockTxs(point, List.of(requests.get(index)),
-                                        bytes -> credit.settled()).get(0)), loop)
+                                        bytes -> credit.settled(), mayWrite).get(0)), loop)
                         .thenApplyAsync(raw -> checkBatch(raw, entries, batches.get(index)), CPU);
                 checked.add(next);
                 previous = next;
@@ -162,8 +172,14 @@ final class LeiosFetchEndorserBlocks {
             if (!mayWrite.getAsBoolean())
                 return CompletableFuture.failedFuture(new CancellationException("The attempt was given up"));
             credit.requests(requests.size());
-            List<CompletableFuture<LeiosRawCbor>> replies = agent.fetchBlockTxs(point, requests,
-                    bytes -> credit.settled());
+            List<CompletableFuture<LeiosRawCbor>> replies;
+            try {
+                replies = agent.fetchBlockTxs(point, requests, bytes -> credit.settled(), mayWrite);
+            } catch (RuntimeException e) {
+                for (int i = 0; i < requests.size(); i++)
+                    credit.settled(); //not accepted: never counted
+                throw e;
+            }
             for (int i = 0; i < batches.size(); i++) {
                 int[] batch = batches.get(i);
                 checked.add(replies.get(i).thenApplyAsync(raw -> checkBatch(raw, entries, batch), CPU));
@@ -210,15 +226,14 @@ final class LeiosFetchEndorserBlocks {
     static final class Credit {
         private final DeliveryQueue queue;
         private final long bytes;
-        private final boolean prefetch;
         private int unsettled;
         private boolean used;
         private boolean released;
 
-        Credit(DeliveryQueue queue, long bytes, boolean prefetch) {
+        /** {@code bytes} already reserved in the queue's prefetch part. */
+        Credit(DeliveryQueue queue, long bytes) {
             this.queue = queue;
             this.bytes = bytes;
-            this.prefetch = prefetch;
         }
 
         /** {@code count} more requests hold this credit: counted as each is submitted. */
@@ -248,7 +263,7 @@ final class LeiosFetchEndorserBlocks {
                     return;
                 released = true;
             }
-            queue.release(bytes, prefetch);
+            queue.releasePrefetch(bytes);
         }
     }
 }

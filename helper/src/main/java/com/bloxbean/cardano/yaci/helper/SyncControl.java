@@ -214,11 +214,11 @@ final class SyncControl<C extends Fetcher<Block>> {
     void retire(Start<C> start) {
         if (start == null)
             return;
-        if (start.source != null)
-            start.source.close();
         C client = start.client;
         if (client instanceof RetiresAtOnce logical)
             logical.retireAtOnce(); //published by every stop() call, before a shutdown in progress is deduplicated
+        if (start.source != null)
+            start.source.close(); //after the cancellation above: a side attempt opens nothing once this closed
         ClientRetirement.retire(client, client::shutdown, client::isRunning, () -> start.starting);
     }
 

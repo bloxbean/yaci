@@ -12,12 +12,19 @@ import java.util.List;
  * logical block: its deadline, attempts and outcome belong to it, not to a connection, so they survive reconnects
  * and replacements, and its bytes as received stay with it for a skip-mode delivery.
  * <p>
- * Its outcome is decided once, by {@link DeliveryQueue}'s commit rule, under the queue's lock: {@code READY} (its EB
- * arrived in time), {@code SKIPPED} or {@code HALTED} (the budget ran out at the front), or {@code CANCELLED} (the
- * start was stopped). The fetch state below it is {@link WaitingBlocks}', on the start's loop.
+ * It has two states, each changed in one place only:
+ * <ul>
+ *   <li>{@link #state}, its outcome: decided once, by {@link DeliveryQueue}'s commit rule, under the queue's lock:
+ *       {@code READY} (its EB arrived in time), {@code SKIPPED} or {@code HALTED} (the budget ran out at the front),
+ *       or {@code CANCELLED} (the start was stopped, or a halt before it discarded it).</li>
+ *   <li>{@link #fetch}, where getting its EB is: {@link WaitingBlocks}', on the start's loop. The diagram is there.</li>
+ * </ul>
  */
 final class WaitingBlock {
     enum State {WAITING, READY, SKIPPED, HALTED, CANCELLED}
+
+    /** See {@link WaitingBlocks}: QUEUED → FETCHING → (QUEUED | RETRY_PAUSE → FETCHING …) → DONE. */
+    enum Fetch {QUEUED, FETCHING, RETRY_PAUSE, DONE}
 
     final Era era;
     final Block block;
@@ -38,17 +45,16 @@ final class WaitingBlock {
     long endorserBlockBytes;
 
     // ---- WaitingBlocks', on the start's loop ----
-    /** The attempt in progress, or null: a late result of another one is ignored. */
-    Object attempt;
+    Fetch fetch = Fetch.QUEUED;
+    /** {@code FETCHING}: the attempt in progress (null otherwise). A result of any other attempt is ignored. */
+    WaitingBlocks.Attempt attempt;
+    /** {@code RETRY_PAUSE}: cancels the pause's timer (null otherwise). */
+    Runnable cancelPause;
     /** Attempts counted at the front, as {@code CompleteBlockAssembler} counts them. */
     int attempts;
     String lastReason = "the budget ran out";
-    /** The front's attempt waits for an accepted connection. */
-    boolean awaitingConnection;
-    /** Its place in the queue, for putting it back after a failed fetch ahead. */
-    long order;
     long frontSinceNanos;
-    /** Cancels the front's deadline timer. */
+    /** At the front: cancels its deadline timer. */
     Runnable cancelDeadline;
 
     WaitingBlock(Era era, Block block, List<Transaction> transactions, long budgetNanos) {

@@ -109,6 +109,10 @@ final class FakeRangePeer implements AutoCloseable {
     /** If set, each body of the {@link #slowBodyRange}-th RequestRange arrives in 64-byte segments over this long. */
     volatile long slowBodyMillis;
     volatile int slowBodyRange;
+    /** With {@link #slowBodyMillis}: the body goes as one mux segment whose payload bytes arrive slowly. */
+    volatile boolean slowBodyInOneSegment;
+    /** A message it matches is never answered: a peer that stalls on one request. */
+    volatile java.util.function.Predicate<Received> ignore;
     /** If set, the {@link #delayRange}-th RequestRange is answered only after this long. */
     volatile long delayRangeMillis;
     volatile int delayRange;
@@ -207,6 +211,9 @@ final class FakeRangePeer implements AutoCloseable {
     }
 
     private boolean answer(Received message, Reader reader, OutputStream out) throws Exception {
+        java.util.function.Predicate<Received> ignored = ignore;
+        if (ignored != null && ignored.test(message))
+            return true;
         switch (message.protocol()) {
             case 0 -> {
                 var hold = holdHandshake;
@@ -389,9 +396,28 @@ final class FakeRangePeer implements AutoCloseable {
                 HexUtil.encodeHexString(((ByteString) parts.get(1)).getBytes()));
     }
 
-    /** Sends {@code payload} in 64-byte segments, {@code totalMillis} spread between them: a body arriving slowly. */
-    private static void sendSlowly(OutputStream out, int protocol, byte[] payload, long totalMillis) throws Exception {
+    /**
+     * Sends {@code payload} in 64-byte segments, {@code totalMillis} spread between them: a body arriving slowly. With
+     * {@link #slowBodyInOneSegment}, one segment instead, its payload bytes spread the same way.
+     */
+    private void sendSlowly(OutputStream out, int protocol, byte[] payload, long totalMillis) throws Exception {
         int segments = (payload.length + 63) / 64;
+        if (slowBodyInOneSegment && payload.length <= 65535) {
+            synchronized (out) { //nothing else may interleave inside the segment
+                byte[] header = new byte[8];
+                header[4] = (byte) (((protocol | 0x8000) >> 8) & 0xFF);
+                header[5] = (byte) (protocol & 0xFF);
+                header[6] = (byte) ((payload.length >> 8) & 0xFF);
+                header[7] = (byte) (payload.length & 0xFF);
+                out.write(header);
+                for (int offset = 0; offset < payload.length; offset += 64) {
+                    out.write(payload, offset, Math.min(64, payload.length - offset));
+                    out.flush();
+                    Thread.sleep(Math.max(1, totalMillis / segments));
+                }
+            }
+            return;
+        }
         for (int offset = 0; offset < payload.length; offset += 64) {
             send(out, protocol, java.util.Arrays.copyOfRange(payload, offset, Math.min(payload.length, offset + 64)));
             Thread.sleep(Math.max(1, totalMillis / segments));

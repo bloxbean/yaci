@@ -132,7 +132,7 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
             public Runnable schedule(Runnable task, long millis) {
                 return lifecycle.schedule(task, millis);
             }
-        }, new MainLeiosFetch(), queue::isDirect, queue.heapPerTransaction());
+        }, new MainLeiosFetch());
         queue.afterTerminal(this::terminalDelivered);
         this.stallNanos = TimeUnit.MILLISECONDS.toNanos(timings.stallMillis());
         queue.markerFailure(this::markerFailed);
@@ -264,11 +264,12 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
         retireAtOnce();
     }
 
-    /** As {@link #shutdown()}: retirement is a flag and a posted close, so every stop() publishes it now. */
+    /**
+     * As {@link #shutdown()}: retirement is a flag and a posted close, so every stop() publishes it now; the waiting
+     * blocks' side attempts are cancelled before it returns ({@link #retiring()}).
+     */
     @Override
     public void retireAtOnce() {
-        if (waiting != null && !lifecycle.isRetired() && !lifecycle.execute(waiting::retire))
-            waiting.retire(); //the loop is gone: nothing else runs there
         lifecycle.retire();
     }
 
@@ -366,33 +367,50 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
             current.connected(link);
     }
 
+    /** Front isolation (D3) follows what was outstanding, whoever closed the connection. */
     @Override
     public void linkLost(RangeLink link) {
         if (waiting != null)
-            waiting.lost(remoteCloseWithLeiosFetch(link));
+            waiting.lost(leiosFetchOutstanding(link));
         WindowedRange current = active();
         if (current != null)
             current.connectionLost();
     }
 
-    /** V6: a remote close with LeiosFetch outstanding is private (D3); a range in D4c carries none. */
+    /**
+     * V6: the peer's close with LeiosFetch outstanding is private (D3); a close of this side's own making (a LeiosFetch
+     * abort, a failed write: its cause is on the channel) is not. A range in D4c carries no LeiosFetch.
+     */
     @Override
     public boolean closeIsPrivate(RangeLink link) {
-        return remoteCloseWithLeiosFetch(link);
+        return leiosFetchOutstanding(link) && !link.leiosFetch.closedLocally();
     }
 
-    /** The peer closed while LeiosFetch requests were outstanding: not this side's own abort of the protocol. */
-    private boolean remoteCloseWithLeiosFetch(RangeLink link) {
-        return waiting != null && link.leiosFetch.getInFlightCount() > 0 && !link.leiosFetch.abortedLocally();
+    private boolean leiosFetchOutstanding(RangeLink link) {
+        return waiting != null && link.leiosFetch.getInFlightCount() > 0;
     }
 
-    /** The connection policy gave up: a pending front gets its outcome queued first (its deadline runs here). */
+    /** The connection policy gave up: the waiting blocks get their outcomes queued first (their deadlines run here). */
     @Override
     public void ending(Runnable end) {
-        if (waiting != null && waiting.frontPending())
-            waiting.whenFrontDecided(end);
+        if (waiting != null)
+            waiting.policyGaveUp(end);
         else
             end.run();
+    }
+
+    /** S4: side attempts are cancelled by stop() itself, before anything is posted. */
+    @Override
+    public void retiring() {
+        if (waiting != null)
+            waiting.cancel();
+    }
+
+    /** Every exit path ends here once: a stop, a replacement, a halt, the policy giving up, an interrupt. */
+    @Override
+    public void retired() {
+        if (waiting != null)
+            waiting.retire();
     }
 
     @Override
@@ -426,8 +444,8 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     }
 
     @Override
-    public DeliveryQueue.Grant reserveAlways(long bytes) {
-        return queue.reserveFront(bytes);
+    public DeliveryQueue.Grant reserveAnchor(long bytes) {
+        return queue.reserveAnchor(bytes);
     }
 
     @Override
@@ -623,6 +641,11 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
         @Override
         public void parsingError(BlockParseRuntimeException e) {
             queue.onParsingError(e);
+        }
+
+        @Override
+        public void blockFailed(BlockParseRuntimeException e) {
+            queue.admittedBlockFailed(e);
         }
 
         @Override

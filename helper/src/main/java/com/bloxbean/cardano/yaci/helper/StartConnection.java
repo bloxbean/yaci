@@ -93,11 +93,19 @@ final class StartConnection {
         }
 
         /**
-         * The connection policy gave up: {@code end} ends the start. An owner whose queue front still waits for its
-         * outcome (its deadline runs on this loop) runs it once that outcome is queued (D2).
+         * The connection policy gave up: {@code end} ends the start. An owner whose queue still holds waiting blocks
+         * (their deadlines run on this loop) runs it once each has its outcome queued (D2).
          */
         default void ending(Runnable end) {
             end.run();
+        }
+
+        /** The start is retiring: called once, synchronously, on the retiring thread, before anything is posted. */
+        default void retiring() {
+        }
+
+        /** The start retired: called once, on the loop before it shuts down (or at once if it is already gone). */
+        default void retired() {
         }
 
         /** A genuine disconnect, for the listener; while starting, a connection-made one is on the starting thread. */
@@ -226,9 +234,12 @@ final class StartConnection {
     void retire() {
         if (!retired.compareAndSet(false, true))
             return;
+        owner.retiring();
         started.complete(null);
-        if (!execute(this::retireOnLoop))
+        if (!execute(this::retireOnLoop)) {
+            owner.retired();
             shutdownLoop();
+        }
     }
 
     /**
@@ -247,6 +258,7 @@ final class StartConnection {
     }
 
     private void retireOnLoop() {
+        owner.retired();
         cancelPromotion();
         replacement = null;
         cancelLookup();

@@ -72,7 +72,7 @@ class WindowedRangeTest {
     }
 
     /** A batch: batchStarted, the blocks, batchDone. */
-    private static List<String> batch(List<RangeTestBlock> blocks) {
+    static List<String> batch(List<RangeTestBlock> blocks) {
         List<String> calls = new ArrayList<>();
         calls.add("batchStarted");
         calls.addAll(blocks(blocks));

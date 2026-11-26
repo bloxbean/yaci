@@ -224,7 +224,7 @@ class DeliveryQueueTest {
         peer.select(WindowedRangeTest.chain(3));
         List<SocketAddress> candidates = List.of(new InetSocketAddress("127.0.0.1", refusing.port()),
                 new InetSocketAddress("127.0.0.1", peer.port()));
-        DeliveryQueue queue = new DeliveryQueue(listener, 32L << 20);
+        DeliveryQueue queue = new DeliveryQueue(listener, 32L << 20, 50);
         WindowedRangeClient client = new WindowedRangeClient("127.0.0.1", peer.port(),
                 new ConnectionPolicy(() -> candidates, NodeClientConfig.defaultConfig()), FakeRangePeer.MAGIC,
                 RangeSettings.of(3, 4, 2L << 20), new BlockFetchAgentListenerAdapter(queue), queue, () -> false,
@@ -254,7 +254,8 @@ class DeliveryQueueTest {
             }
         };
         sync = windowed(LeiosConfig.builder().securityParameter(3).windowBlocks(4).windowBytes(4_000)
-                .headersInFlight(4).deliveryBudgetBytes(14_000)); //8 headers and one window of four 1 KB blocks
+                .headersInFlight(4).deliveryBudgetBytes(22_000).prefetchBudgetPercent(0)); //16 headers (the buffer
+        //of 8 and two windows' worth) and one window of four 1 KB blocks
         sync.start(listener);
 
         sync.fetch(c.get(0).point(), c.get(399).point());
@@ -296,11 +297,13 @@ class DeliveryQueueTest {
         waitUntil(() -> !sync.isRunning(), 20_000); //halted while the listener is still in the first RETRYING
         release.countDown();
         waitUntil(() -> listener.calls.contains("unavailable SYNC_HALTED"), 10_000);
-        Thread.sleep(300);
+        Thread.sleep(1_000);
 
-        List<String> calls = listener.withoutDisconnects();
-        assertThat(calls.get(0)).isEqualTo("batchStarted");
-        assertThat(calls.subList(1, calls.size() - 1)).allMatch("unavailable RETRYING"::equals);
+        List<String> calls = listener.calls; //raw: nothing after SYNC_HALTED, not even the halt's close (C25)
+        int started = calls.indexOf("batchStarted");
+        assertThat(calls.subList(0, started)).allMatch("disconnect"::equals);
+        assertThat(calls.subList(started + 1, calls.size() - 1))
+                .allMatch(call -> call.equals("unavailable RETRYING") || call.equals("disconnect"));
         assertThat(calls).last().isEqualTo("unavailable SYNC_HALTED");
     }
 

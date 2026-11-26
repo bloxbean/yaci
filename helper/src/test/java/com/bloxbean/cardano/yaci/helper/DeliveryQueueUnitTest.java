@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static com.bloxbean.cardano.yaci.helper.EndorserBlockResolverTest.waitUntil;
 import static com.bloxbean.cardano.yaci.helper.DeliveryQueue.Grant.CLOSED;
 import static com.bloxbean.cardano.yaci.helper.DeliveryQueue.Grant.GRANTED;
+import static com.bloxbean.cardano.yaci.helper.DeliveryQueue.Grant.TOO_LARGE;
 import static com.bloxbean.cardano.yaci.helper.DeliveryQueue.Grant.WAIT;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -54,8 +55,8 @@ class DeliveryQueueUnitTest {
     void startsSharingAListenerUnderContentionNeverStall() throws Exception {
         for (int round = 0; round < 10; round++) {
             Slots listener = new Slots();
-            List<DeliveryQueue> queues = List.of(new DeliveryQueue(listener, BUDGET),
-                    new DeliveryQueue(listener, BUDGET), new DeliveryQueue(listener, BUDGET));
+            List<DeliveryQueue> queues = List.of(new DeliveryQueue(listener, BUDGET, 50),
+                    new DeliveryQueue(listener, BUDGET, 50), new DeliveryQueue(listener, BUDGET, 50));
             List<Thread> producers = queues.stream().map(queue -> new Thread(() -> {
                 for (int i = 0; i < 500; i++)
                     queue.onRollback(slot(i));
@@ -71,8 +72,8 @@ class DeliveryQueueUnitTest {
     void aStartWaitingAtTheGateGetsTheNextTurn() throws Exception {
         Slots listener = new Slots();
         listener.blockAt = 1;
-        DeliveryQueue a = new DeliveryQueue(listener, BUDGET);
-        DeliveryQueue b = new DeliveryQueue(listener, BUDGET);
+        DeliveryQueue a = new DeliveryQueue(listener, BUDGET, 50);
+        DeliveryQueue b = new DeliveryQueue(listener, BUDGET, 50);
         a.onRollback(slot(1));
         assertThat(listener.blocked.await(10, TimeUnit.SECONDS)).isTrue();
         a.onRollback(slot(2));
@@ -97,7 +98,7 @@ class DeliveryQueueUnitTest {
                 seen.add("inside A " + self.get().inTerminalCallbackOf(rangeA) + ", B "
                         + self.get().inTerminalCallbackOf(rangeB));
             }
-        }, BUDGET);
+        }, BUDGET, 50);
         self.set(queue);
         AtomicReference<Object> ended = new AtomicReference<>();
         queue.afterTerminal(ended::set);
@@ -132,7 +133,7 @@ class DeliveryQueueUnitTest {
             public void onRollback(Point point) {
                 calls.add("rollback");
             }
-        }, BUDGET);
+        }, BUDGET, 50);
 
         queue.onBlock(Era.Babbage, block, List.of());
         queue.batchDone();
@@ -146,7 +147,7 @@ class DeliveryQueueUnitTest {
     void aHaltDeliversWhatWasQueuedUpToItsReportAStopDeliversNothingMore() throws Exception {
         Slots halting = new Slots();
         halting.blockAt = 1;
-        DeliveryQueue queue = new DeliveryQueue(halting, BUDGET);
+        DeliveryQueue queue = new DeliveryQueue(halting, BUDGET, 50);
         queue.onRollback(slot(1)); //the listener is busy in this one
         assertThat(halting.blocked.await(10, TimeUnit.SECONDS)).isTrue();
         queue.onRollback(slot(2));
@@ -160,12 +161,12 @@ class DeliveryQueueUnitTest {
 
         Slots stopping = new Slots();
         stopping.blockAt = 1;
-        DeliveryQueue stopQueue = new DeliveryQueue(stopping, BUDGET);
+        DeliveryQueue stopQueue = new DeliveryQueue(stopping, BUDGET, 50);
         stopQueue.onRollback(slot(1));
         assertThat(stopping.blocked.await(10, TimeUnit.SECONDS)).isTrue();
         stopQueue.onRollback(slot(2));
         stopQueue.close(); //stop(): no callback is admitted after it returns
-        assertThat(stopQueue.reserve(1, () -> {
+        assertThat(stopQueue.reserve(1, new Object(), () -> {
         })).as("a closed queue grants nothing").isEqualTo(CLOSED);
         stopping.release.countDown();
         Thread.sleep(300);
@@ -176,7 +177,7 @@ class DeliveryQueueUnitTest {
     void aStopAfterAHaltWinsAndALateHaltCannotReopenTheQueue() throws Exception {
         Slots listener = new Slots();
         listener.blockAt = 1;
-        DeliveryQueue queue = new DeliveryQueue(listener, BUDGET);
+        DeliveryQueue queue = new DeliveryQueue(listener, BUDGET, 50);
         queue.onRollback(slot(1));
         assertThat(listener.blocked.await(10, TimeUnit.SECONDS)).isTrue();
         queue.onRollback(slot(2));
@@ -225,7 +226,7 @@ class DeliveryQueueUnitTest {
             public void onDisconnect() {
                 calls.add("disconnect");
             }
-        }, BUDGET);
+        }, BUDGET, 50);
         queue.block(Era.Babbage, block, List.of(), bytes);
         assertThat(inBlock.await(10, TimeUnit.SECONDS)).isTrue();
         queue.close();
@@ -241,17 +242,17 @@ class DeliveryQueueUnitTest {
     @Test
     void aRefusedRequestIsWokenOnlyWhenItsOwnSizeFits() {
         DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
-        }, 1_000);
+        }, 1_000, 0);
         AtomicInteger woken = new AtomicInteger();
-        assertThat(queue.reserve(600, woken::incrementAndGet)).isEqualTo(GRANTED);
-        assertThat(queue.reserve(500, woken::incrementAndGet)).as("0 < charged < budget, and it does not fit")
+        assertThat(queue.reserve(600, new Object(), woken::incrementAndGet)).isEqualTo(GRANTED);
+        assertThat(queue.reserve(500, new Object(), woken::incrementAndGet)).as("0 < charged < budget, and it does not fit")
                 .isEqualTo(WAIT);
         assertThat(woken.get()).as("refused: not run at once").isZero();
         queue.release(50); //550 charged: 500 still does not fit
         assertThat(woken.get()).isZero();
         queue.release(50); //500 charged: it fits
         assertThat(woken.get()).isEqualTo(1);
-        assertThat(queue.reserve(500, woken::incrementAndGet)).isEqualTo(GRANTED);
+        assertThat(queue.reserve(500, new Object(), woken::incrementAndGet)).isEqualTo(GRANTED);
         queue.release(5_000);
         assertThat(woken.get()).as("woken once").isEqualTo(1);
     }
@@ -262,7 +263,7 @@ class DeliveryQueueUnitTest {
                 RangeTestBlock.babbage(7, 121, "99".repeat(32), 1000, 0).blockBytes());
         Slots busy = new Slots();
         busy.blockAt = 1;
-        DeliveryQueue queue = new DeliveryQueue(busy, 10_000_000, 50, 3_000);
+        DeliveryQueue queue = new DeliveryQueue(busy, 10_000_000, 50);
         queue.onRollback(slot(1)); //holds the drain: the block below stays queued
         assertThat(busy.blocked.await(10, TimeUnit.SECONDS)).isTrue();
         List<com.bloxbean.cardano.yaci.helper.model.Transaction> twoThousand = java.util.Collections.nCopies(2_000,
@@ -270,7 +271,7 @@ class DeliveryQueueUnitTest {
 
         queue.block(Era.Babbage, block, twoThousand, new byte[1_000]); //1 kB on the wire, 2,000 transactions
 
-        assertThat(queue.reserve(5_000_000, () -> {
+        assertThat(queue.reserve(5_000_000, new Object(), () -> {
         })).as("6 MB of heap estimated for the queued block").isEqualTo(WAIT);
         busy.release.countDown();
     }
@@ -279,9 +280,9 @@ class DeliveryQueueUnitTest {
     void aStartWaitingAtTheGateKeepsItsTurnFirstComeFirstServed() throws Exception {
         Slots listener = new Slots();
         listener.blockAt = 1;
-        DeliveryQueue a = new DeliveryQueue(listener, BUDGET);
-        DeliveryQueue b = new DeliveryQueue(listener, BUDGET);
-        DeliveryQueue c = new DeliveryQueue(listener, BUDGET);
+        DeliveryQueue a = new DeliveryQueue(listener, BUDGET, 50);
+        DeliveryQueue b = new DeliveryQueue(listener, BUDGET, 50);
+        DeliveryQueue c = new DeliveryQueue(listener, BUDGET, 50);
         a.onRollback(slot(1));
         assertThat(listener.blocked.await(10, TimeUnit.SECONDS)).isTrue();
         for (int i = 2; i <= 4; i++)
@@ -302,9 +303,9 @@ class DeliveryQueueUnitTest {
     void aTurnKeptForAPrunedStartPassesOn() throws Exception {
         Slots listener = new Slots();
         listener.blockAt = 1;
-        DeliveryQueue a = new DeliveryQueue(listener, BUDGET);
-        DeliveryQueue b = new DeliveryQueue(listener, BUDGET);
-        DeliveryQueue c = new DeliveryQueue(listener, BUDGET);
+        DeliveryQueue a = new DeliveryQueue(listener, BUDGET, 50);
+        DeliveryQueue b = new DeliveryQueue(listener, BUDGET, 50);
+        DeliveryQueue c = new DeliveryQueue(listener, BUDGET, 50);
         a.onRollback(slot(1));
         assertThat(listener.blocked.await(10, TimeUnit.SECONDS)).isTrue();
         b.onRollback(slot(100));
@@ -322,7 +323,7 @@ class DeliveryQueueUnitTest {
     void aBusyStartGivesUpItsPoolThreadAfterEachQuantum() throws Exception {
         Slots listener = new Slots();
         listener.blockAt = 0;
-        DeliveryQueue queue = new DeliveryQueue(listener, BUDGET);
+        DeliveryQueue queue = new DeliveryQueue(listener, BUDGET, 50);
         queue.onRollback(slot(0));
         assertThat(listener.blocked.await(10, TimeUnit.SECONDS)).isTrue();
         for (int i = 1; i < 1_000; i++)
@@ -337,16 +338,16 @@ class DeliveryQueueUnitTest {
     @Test
     void creditIsReservedBeforeARequestAndNeverWaitedFor() {
         DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
-        }, 1_000);
+        }, 1_000, 0); //windows only: the whole budget is the window part
         AtomicInteger room = new AtomicInteger();
-        assertThat(queue.reserve(5_000, room::incrementAndGet)).as("an empty queue admits one request")
+        assertThat(queue.reserve(5_000, new Object(), room::incrementAndGet)).as("an empty queue admits one request")
                 .isEqualTo(GRANTED);
-        assertThat(queue.reserve(1, room::incrementAndGet)).isEqualTo(WAIT);
+        assertThat(queue.reserve(1, new Object(), room::incrementAndGet)).isEqualTo(WAIT);
         queue.release(5_000);
         assertThat(room.get()).isEqualTo(1);
-        assertThat(queue.reserve(600, room::incrementAndGet)).isEqualTo(GRANTED);
-        assertThat(queue.reserve(400, room::incrementAndGet)).isEqualTo(GRANTED);
-        assertThat(queue.reserve(1, room::incrementAndGet)).isEqualTo(WAIT);
+        assertThat(queue.reserve(600, new Object(), room::incrementAndGet)).isEqualTo(GRANTED);
+        assertThat(queue.reserve(400, new Object(), room::incrementAndGet)).isEqualTo(GRANTED);
+        assertThat(queue.reserve(1, new Object(), room::incrementAndGet)).isEqualTo(WAIT);
     }
 
 
@@ -356,32 +357,32 @@ class DeliveryQueueUnitTest {
     void anOversizedRequestWaitsForQueuedMarkersAndIsWokenByTheLastOnesRemoval() throws Exception {
         Slots listener = new Slots();
         listener.blockAt = 1;
-        DeliveryQueue queue = new DeliveryQueue(listener, 1_000);
+        DeliveryQueue queue = new DeliveryQueue(listener, 1_000, 50);
         queue.onRollback(slot(1)); //being delivered: blocked
         assertThat(listener.blocked.await(10, TimeUnit.SECONDS)).isTrue();
         queue.onRollback(slot(2)); //a marker still queued: nothing charged, but the queue is not empty
         AtomicInteger woken = new AtomicInteger();
 
-        assertThat(queue.reserve(5_000, woken::incrementAndGet)).as("larger than the budget, markers queued")
+        assertThat(queue.reserve(5_000, new Object(), woken::incrementAndGet)).as("larger than the budget, markers queued")
                 .isEqualTo(WAIT);
         listener.release.countDown();
         waitUntil(() -> woken.get() == 1, 10_000);
-        assertThat(queue.reserve(5_000, woken::incrementAndGet)).as("the queue is empty now").isEqualTo(GRANTED);
+        assertThat(queue.reserve(5_000, new Object(), woken::incrementAndGet)).as("the queue is empty now").isEqualTo(GRANTED);
     }
 
     @Test
     void aClosedQueueGrantsNeitherCreditNorDirectDeliveryAndWakesNoHeldRequest() {
         DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
-        }, 1_000);
+        }, 1_000, 50);
         AtomicInteger woken = new AtomicInteger();
-        assertThat(queue.reserve(900, woken::incrementAndGet)).isEqualTo(GRANTED);
-        assertThat(queue.reserve(900, woken::incrementAndGet)).isEqualTo(WAIT);
+        assertThat(queue.reserve(900, new Object(), woken::incrementAndGet)).isEqualTo(GRANTED);
+        assertThat(queue.reserve(900, new Object(), woken::incrementAndGet)).isEqualTo(WAIT);
 
         queue.close();
         queue.release(900);
 
         assertThat(woken.get()).as("the held request is not woken").isZero();
-        assertThat(queue.reserve(1, woken::incrementAndGet)).isEqualTo(CLOSED);
+        assertThat(queue.reserve(1, new Object(), woken::incrementAndGet)).isEqualTo(CLOSED);
         assertThat(queue.deliverDirectlyIfDrained()).isEqualTo(CLOSED);
         AtomicInteger drained = new AtomicInteger();
         queue.whenDrained(drained::incrementAndGet);
@@ -391,9 +392,9 @@ class DeliveryQueueUnitTest {
     @Test
     void aGrantMadeAfterADrainEndedStaysWithThatStart() throws Exception {
         Slots listener = new Slots();
-        DeliveryQueue a = new DeliveryQueue(listener, BUDGET);
-        DeliveryQueue c = new DeliveryQueue(listener, BUDGET);
-        DeliveryQueue x = new DeliveryQueue(listener, BUDGET); //holds the gate, from the test, with no entries
+        DeliveryQueue a = new DeliveryQueue(listener, BUDGET, 50);
+        DeliveryQueue c = new DeliveryQueue(listener, BUDGET, 50);
+        DeliveryQueue x = new DeliveryQueue(listener, BUDGET, 50); //holds the gate, from the test, with no entries
         DeliveryQueue.Gate gate = DeliveryQueue.Gate.of(listener);
         CountDownLatch done = new CountDownLatch(1);
         a.idleHook = idle -> { //a's drain ended empty; its idle notification has not run yet
@@ -420,13 +421,13 @@ class DeliveryQueueUnitTest {
     void aHaltDropsARegisteredDrainWait() throws Exception {
         Slots listener = new Slots();
         listener.blockAt = 1;
-        DeliveryQueue queue = new DeliveryQueue(listener, BUDGET);
+        DeliveryQueue queue = new DeliveryQueue(listener, BUDGET, 50);
         queue.onRollback(slot(1));
         assertThat(listener.blocked.await(10, TimeUnit.SECONDS)).isTrue();
         AtomicInteger drained = new AtomicInteger();
         queue.whenDrained(drained::incrementAndGet); //D4c waiting for the drain
         AtomicInteger room = new AtomicInteger();
-        queue.reserve(BUDGET + 1, room::incrementAndGet); //a window waiting for credit
+        queue.reserve(BUDGET + 1, room, room::incrementAndGet); //a window waiting for credit
 
         queue.haltAtCurrentPosition();
         listener.release.countDown();
@@ -479,7 +480,7 @@ class DeliveryQueueUnitTest {
     /** A queue whose front is {@code waiting}, once it got there (its budget then runs). */
     private static DeliveryQueue queueWithFront(BlockChainDataListener listener, WaitingBlock waiting)
             throws Exception {
-        DeliveryQueue queue = new DeliveryQueue(listener, BUDGET);
+        DeliveryQueue queue = new DeliveryQueue(listener, BUDGET, 50);
         CountDownLatch atFront = new CountDownLatch(1);
         queue.onFrontReached(reached -> atFront.countDown());
         queue.waitFor(waiting, new byte[100]);
@@ -544,19 +545,19 @@ class DeliveryQueueUnitTest {
         Thread.sleep(200);
 
         assertThat(listener.calls).containsExactly("RETRYING", "RETRYING", "SYNC_HALTED");
-        assertThat(queue.reserve(1, () -> {
+        assertThat(queue.reserve(1, new Object(), () -> {
         })).isEqualTo(CLOSED);
     }
 
     @Test
     void anAbandonedRequestsCreditIsReleasedOnlyOnceItHasSettled() {
         DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
-        }, 1_000);
+        }, 1_000, 50);
         assertThat(queue.reserveFront(900)).isEqualTo(GRANTED);
-        LeiosFetchEndorserBlocks.Credit credit = new LeiosFetchEndorserBlocks.Credit(queue, 900, false);
+        LeiosFetchEndorserBlocks.Credit credit = new LeiosFetchEndorserBlocks.Credit(queue, 900);
         credit.requests(2);
         AtomicInteger woken = new AtomicInteger();
-        assertThat(queue.reserve(500, woken::incrementAndGet)).isEqualTo(WAIT);
+        assertThat(queue.reservePrefetch(500, new Object(), woken::incrementAndGet)).isEqualTo(WAIT);
 
         credit.used(); //the attempt was given up: two requests are still written
         credit.settled();
@@ -565,12 +566,14 @@ class DeliveryQueueUnitTest {
         assertThat(woken.get()).isEqualTo(1);
         credit.settled();
         credit.used();
-        assertThat(queue.reserve(1_000, () -> {
+        assertThat(queue.reservePrefetch(500, new Object(), () -> {
         })).as("released once").isEqualTo(GRANTED);
+        assertThat(queue.reservePrefetch(1, new Object(), () -> {
+        })).as("and not twice").isEqualTo(WAIT);
     }
 
     @Test
-    void theFrontsFetchIsAlwaysAdmittedAndFetchesAheadKeepToTheirShare() {
+    void theFrontsFetchIsAlwaysAdmittedAndFetchesAheadKeepToTheirPart() {
         DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
         }, 1_000, 50);
         assertThat(queue.reservePrefetch(400, this, () -> {
@@ -578,55 +581,68 @@ class DeliveryQueueUnitTest {
         assertThat(queue.reservePrefetch(200, this, () -> {
         })).as("beyond the prefetch half").isEqualTo(WAIT);
         assertThat(queue.reserveFront(5_000)).as("the front, over the budget").isEqualTo(GRANTED);
-        queue.release(400, true);
-        queue.release(5_000);
+        queue.releasePrefetch(400);
+        queue.releasePrefetch(5_000);
         assertThat(queue.reservePrefetch(450, this, () -> {
         })).isEqualTo(GRANTED);
+        assertThat(queue.reservePrefetch(501, new Object(), () -> {
+        })).as("larger than the whole part: never ahead, and no wait").isEqualTo(TOO_LARGE);
+    }
+
+    @Test
+    void neitherPartTakesTheOthersRoom() {
+        DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
+        }, 1_000, 40);
+        List<String> woken = new CopyOnWriteArrayList<>();
+        assertThat(queue.reservePrefetch(400, this, () -> {
+        })).isEqualTo(GRANTED); //the whole prefetch part
+        assertThat(queue.reservePrefetch(100, this, () -> woken.add("EB stage"))).isEqualTo(WAIT);
+        assertThat(queue.reserve(600, new Object(), () -> {
+        })).as("a window: its part is untouched by the waiting EB stage").isEqualTo(GRANTED);
+        assertThat(queue.reserve(1, new Object(), () -> woken.add("window"))).isEqualTo(WAIT);
+
+        queue.release(600);
+        assertThat(woken).as("a window's room wakes windows only").containsExactly("window");
+        queue.releasePrefetch(400);
+        assertThat(woken).containsExactly("window", "EB stage");
+    }
+
+    @Test
+    void atAZeroShareNothingGoesAheadAndNoWaitIsLeft() {
+        DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
+        }, 1_000, 0);
+        assertThat(queue.reservePrefetch(1, this, () -> {
+        })).isEqualTo(TOO_LARGE);
+        assertThat(queue.reserve(1_000, new Object(), () -> {
+        })).as("windows keep the whole budget").isEqualTo(GRANTED);
+        assertThat(queue.reserveFront(700)).as("the front is still fetched").isEqualTo(GRANTED);
     }
 
     @Test
     void theHeaderReservationNeverHoldsBackARangesOneOversizedWindow() {
         DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
-        }, 4_324);
+        }, 4_324, 50);
         assertThat(queue.reserveFixed(3_300)).isEqualTo(GRANTED); //k = 1: three headers
-        assertThat(queue.reserve(2_048, () -> {
+        assertThat(queue.reserve(2_048, new Object(), () -> {
         })).as("a legal one-block window beyond what is left").isEqualTo(GRANTED);
         queue.release(2_048);
         queue.releaseFixed(3_300);
-        assertThat(queue.reserve(4_324, () -> {
+        assertThat(queue.reserve(4_324, new Object(), () -> {
         })).isEqualTo(GRANTED);
     }
 
     @Test
     void anIsolatedAttemptFailingAfterItsFirstBatchReleasesItsWholeReservation() {
         DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
-        }, 1_000);
+        }, 1_000, 50);
         assertThat(queue.reserveFront(900)).isEqualTo(GRANTED); //the transaction stage, three batches
-        LeiosFetchEndorserBlocks.Credit credit = new LeiosFetchEndorserBlocks.Credit(queue, 900, false);
+        LeiosFetchEndorserBlocks.Credit credit = new LeiosFetchEndorserBlocks.Credit(queue, 900);
         credit.requests(1); //one at a time: only the first batch was submitted
         credit.settled(); //the connection closed under it
         credit.used(); //the attempt failed: the other two were never submitted
 
-        assertThat(queue.reserve(1_000, () -> {
-        })).as("nothing left charged").isEqualTo(GRANTED);
-    }
-
-    @Test
-    void aWindowWaitsWhileAQueuedBlocksEndorserBlockStageWaitsForRoom() {
-        DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
-        }, 1_000, 100);
-        assertThat(queue.reserve(900, () -> {
-        })).isEqualTo(GRANTED); //a window in flight
-        List<String> woken = new CopyOnWriteArrayList<>();
-        assertThat(queue.reservePrefetch(500, this, () -> woken.add("EB stage"))).isEqualTo(WAIT);
-        queue.release(900);
-
-        assertThat(woken).as("the EB stage is woken first").containsExactly("EB stage");
-        assertThat(queue.reservePrefetch(500, this, () -> {
-        })).isEqualTo(GRANTED);
-        assertThat(queue.reservePrefetch(600, this, () -> woken.add("next EB stage"))).isEqualTo(WAIT);
-        assertThat(queue.reserve(100, () -> woken.add("window"))).as("room left, but an EB stage waits")
-                .isEqualTo(WAIT);
+        assertThat(queue.reservePrefetch(500, new Object(), () -> {
+        })).as("nothing left charged in the prefetch part").isEqualTo(GRANTED);
     }
 
     private static void waitUntilQuietly(java.util.function.BooleanSupplier condition) {

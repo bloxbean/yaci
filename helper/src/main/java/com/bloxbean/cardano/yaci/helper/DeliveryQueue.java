@@ -47,15 +47,22 @@ import java.util.function.Consumer;
  *       delivered. {@link #close()} (stop or replacement): no ordinary entry enters or is delivered from then on,
  *       and the backlog goes at once. {@link #haltAtCurrentPosition()}: what was queued up to and including the
  *       halt's report is still delivered, nothing later enters. An explicit close wins over a halt, also a late
- *       one. Two callbacks pass: a close's {@code onDisconnect}, and an admitted block's {@code onParsingError}
- *       (part of the same entry).</li>
+ *       one. Two callbacks pass: a close's {@code onDisconnect} (never after a halt: a halted start delivers
+ *       nothing after its {@code SYNC_HALTED} report), and an admitted block's {@code onParsingError} (part of the
+ *       same entry).</li>
  *   <li><b>Listener throwables.</b> A block's exception becomes its {@code onParsingError}, in its place, with the
  *       block's original bytes; a marker's goes to the start's error handling; an {@code Error} is logged. The
  *       drain goes on.</li>
- *   <li><b>Credit</b> (D5, staged). Each entry is charged what it retains: its wire bytes, plus K bytes of heap for
- *       each transaction (so the budget bounds heap). A request reserves its credit first ({@link #reserve}): if
- *       refused, the same step registers its wake-up, one per owner, run once that much credit can be had. The
- *       front's own fetch is always admitted; fetches ahead of it keep within the prefetch share. Nothing waits.</li>
+ *   <li><b>Credit</b> (D5, staged). Each entry is charged what it retains: its wire bytes, plus
+ *       {@link #HEAP_BYTES_PER_TRANSACTION} of heap for each transaction (so the budget bounds heap). The budget has
+ *       two parts, fixed at start, and neither takes the other's room: the <i>prefetch part</i>
+ *       ({@code prefetchBudgetPercent}) holds endorser blocks: EB requests, EB transaction stages, and a completed
+ *       block's EB transactions until it is delivered; the <i>window part</i>, the rest, holds windows, headers,
+ *       anchors and the blocks they queued. A request reserves its credit first ({@link #reserve},
+ *       {@link #reservePrefetch}): if refused, the same step registers its wake-up, one per owner, run once that
+ *       much credit can be had in its part. A prefetch request larger than its whole part is refused for good
+ *       ({@code TOO_LARGE}, no wait): its block is fetched when it reaches the front. The front's own fetch is always
+ *       admitted, as are anchors and the header stage: they may overshoot their part. Nothing waits.</li>
  *   <li><b>Direct delivery</b> (D4c): once drained, D4c switches delivery to direct in the same step that checks
  *       the drain ({@link #deliverDirectlyIfDrained()}): synchronously, on the calling thread, as today's path.</li>
  * </ul>
@@ -95,11 +102,18 @@ final class DeliveryQueue implements BlockChainDataListener {
     private enum Closure {OPEN, HALTED, CLOSED}
 
     /**
-     * The answer to a request for credit or for direct delivery: {@code GRANTED}; {@code WAIT}, not now (a wake-up
-     * is arranged); {@code CLOSED}, never: the start is stopped, replaced or halted, so nothing is written and no
-     * wait is registered.
+     * K (D5): the heap a queued transaction is charged beyond its wire bytes. Measured on Musashi: about 2.8 kB of heap
+     * per transaction after mapping (the decoded body, witnesses, auxiliary data and the listener's transaction view).
      */
-    enum Grant {GRANTED, WAIT, CLOSED}
+    static final long HEAP_BYTES_PER_TRANSACTION = 3_000;
+
+    /**
+     * The answer to a request for credit or for direct delivery: {@code GRANTED}; {@code WAIT}, not now (a wake-up
+     * is arranged); {@code TOO_LARGE}, a prefetch larger than the whole prefetch part, never ahead of the front (no
+     * wait is registered); {@code CLOSED}, never: the start is stopped, replaced or halted, so nothing is written and
+     * no wait is registered.
+     */
+    enum Grant {GRANTED, WAIT, TOO_LARGE, CLOSED}
 
     /**
      * One callback, in order. {@code passesRetirement}: a close's {@code onDisconnect}; {@code ends}: the range a
@@ -107,25 +121,20 @@ final class DeliveryQueue implements BlockChainDataListener {
      */
     private record Entry(long seq, Kind kind, long bytes, boolean passesRetirement, Object ends, Runnable callback,
                          WaitingBlock waiting) {
-        /** What the entry holds of the credit: its bytes, and a completed certifying block's EB transactions. */
-        long charge() {
-            return waiting != null ? bytes + waiting.endorserBlockBytes : bytes;
-        }
     }
 
     /**
-     * A request refused credit: woken once {@code bytes} fit (within the prefetch share, if {@code prefetch}). One per
-     * {@code owner}: a refused owner asking again replaces its wait.
+     * A request refused credit: woken once {@code bytes} fit its part (the prefetch part if {@code prefetch}, else the
+     * window part). One per {@code owner}: a refused owner asking again replaces its wait.
      */
     private record RoomWait(Object owner, long bytes, boolean prefetch, Runnable task) {
     }
 
     private final BlockChainDataListener listener;
-    private final long budget;
-    /** The share of {@link #budget} that EB fetches ahead of the front may hold (D5 "prefetch"). */
+    /** The prefetch part of the budget (D5 "prefetch"): endorser blocks, ahead of the front and queued. */
     private final long prefetchBudget;
-    /** K: the heap each queued transaction is charged beyond its wire bytes (D5). */
-    private final long heapPerTransaction;
+    /** The window part: the rest of the budget, for windows, headers, anchors and the blocks they queued. */
+    private final long windowBudget;
     private final Gate gate;
     private final ArrayDeque<Entry> entries = new ArrayDeque<>();
     private long nextSeq;
@@ -133,11 +142,13 @@ final class DeliveryQueue implements BlockChainDataListener {
     private Closure closure = Closure.OPEN;
     /** {@code HALTED}: the last entry still delivered (its {@code SYNC_HALTED} report). */
     private long haltedAfter = -1;
-    /** Queued entries' bytes plus reserved credit. */
-    private long charged;
-    /** The part of {@link #charged} reserved by EB fetches ahead of the front. */
+    /** Once halted, also after a later close: nothing is delivered after the halt's report, not even a close. */
+    private boolean wasHalted;
+    /** The prefetch part held: EB requests and transaction stages reserved, and completed blocks' EB transactions. */
     private long prefetchCharged;
-    /** The part of {@link #charged} held by fixed reservations ({@link #reserveFixed}). */
+    /** The window part held: queued entries' bytes, and windows, headers and anchors reserved. */
+    private long windowCharged;
+    /** The part of {@link #windowCharged} held by fixed reservations ({@link #reserveFixed}). */
     private long fixedCharged;
     /** Set once a release was larger than what was charged: logged once (accounting is then off). */
     private boolean underflowLogged;
@@ -161,22 +172,18 @@ final class DeliveryQueue implements BlockChainDataListener {
     /** Runs the gate's idle notification of an ended drain; tests put a barrier before it. */
     volatile Consumer<Runnable> idleHook = Runnable::run;
 
-    /** @param budget the credit: queued and reserved bytes up to which requests are admitted (D5) */
-    DeliveryQueue(BlockChainDataListener listener, long budget) {
-        this(listener, budget, LeiosConfig.defaultConfig().getPrefetchBudgetPercent());
-    }
-
-    /** @param prefetchPercent the share of {@code budget}, in percent, that EB fetches ahead of the front may hold */
+    /**
+     * @param budget          the credit: queued and reserved bytes up to which requests are admitted (D5)
+     * @param prefetchPercent the prefetch part of {@code budget}, in percent: endorser blocks ahead of the front and
+     *                        queued; the rest is the window part
+     */
     DeliveryQueue(BlockChainDataListener listener, long budget, int prefetchPercent) {
-        this(listener, budget, prefetchPercent, LeiosConfig.defaultConfig().getHeapBytesPerTransaction());
-    }
-
-    /** @param heapPerTransaction K: the heap a queued transaction takes beyond its wire bytes (D5's estimate) */
-    DeliveryQueue(BlockChainDataListener listener, long budget, int prefetchPercent, long heapPerTransaction) {
+        if (budget < 1 || prefetchPercent < 0 || prefetchPercent > 100)
+            throw new IllegalArgumentException("A delivery budget of " + budget + " with a prefetch part of "
+                    + prefetchPercent + "%");
         this.listener = listener;
-        this.budget = budget;
-        this.heapPerTransaction = heapPerTransaction;
         this.prefetchBudget = budget / 100 * prefetchPercent;
+        this.windowBudget = budget - prefetchBudget;
         this.gate = Gate.of(listener);
     }
 
@@ -192,7 +199,13 @@ final class DeliveryQueue implements BlockChainDataListener {
     }
 
     void byronBlock(ByronMainBlock block, byte[] bytes) {
-        enqueueBlock(null, bytes, 0, () -> listener.onByronBlock(block));
+        enqueueBlock(null, bytes, byronTransactions(block), () -> listener.onByronBlock(block));
+    }
+
+    /** A Byron main block's transactions, charged as any (an epoch-boundary block has none). */
+    private static int byronTransactions(ByronMainBlock block) {
+        return block.getBody() != null && block.getBody().getTxPayload() != null
+                ? block.getBody().getTxPayload().size() : 0;
     }
 
     void byronEbBlock(ByronEbBlock block, byte[] bytes) {
@@ -241,20 +254,16 @@ final class DeliveryQueue implements BlockChainDataListener {
     }
 
     /**
-     * Reserves {@code bytes} of credit for a request (D5), or, in the same step, registers {@code whenRoom} to run
-     * once that much credit can be had. Granted when the queue is empty with nothing reserved, or when the credit
-     * stays within the budget. Never waits.
+     * Reserves {@code bytes} of the window part for a window (D5), or, in the same step, registers {@code whenRoom}
+     * to run once that much can be had. Granted within the window part, or when nothing is queued or reserved there
+     * but the header stage (a range's own oversized window). One wait per {@code owner}: asking again replaces it.
+     * Never waits.
      */
-    synchronized Grant reserve(long bytes, Runnable whenRoom) {
-        return reserve(bytes, whenRoom, whenRoom);
-    }
-
-    /** As {@link #reserve(long, Runnable)}, with one wait per {@code owner}: asking again replaces it. */
     synchronized Grant reserve(long bytes, Object owner, Runnable whenRoom) {
         if (closure != Closure.OPEN)
             return Grant.CLOSED;
-        if (fits(bytes) && !endorserBlocksWait()) {
-            charged = Math.addExact(charged, bytes);
+        if (fitsWindow(bytes)) {
+            windowCharged = Math.addExact(windowCharged, bytes);
             return Grant.GRANTED;
         }
         await(new RoomWait(owner, bytes, false, whenRoom));
@@ -266,17 +275,6 @@ final class DeliveryQueue implements BlockChainDataListener {
         roomWaits.removeIf(wait -> wait.owner() == owner);
     }
 
-    /**
-     * Under the lock: an EB stage of a block already queued waits for room. A window then waits too: the bodies it
-     * would add cannot be delivered before those EBs, and its bytes would take the room they need.
-     */
-    private boolean endorserBlocksWait() {
-        for (RoomWait wait : roomWaits)
-            if (wait.prefetch())
-                return true;
-        return false;
-    }
-
     /** Under the lock: {@code wait} replaces its owner's earlier one, if any. */
     private void await(RoomWait wait) {
         roomWaits.removeIf(earlier -> earlier.owner() == wait.owner());
@@ -284,14 +282,16 @@ final class DeliveryQueue implements BlockChainDataListener {
     }
 
     /**
-     * As {@link #reserve}, for an EB fetch ahead of the front (D5 "prefetch"): also within the prefetch share of the
-     * budget, which always admits one. Released with {@link #release(long, boolean)}.
+     * As {@link #reserve}, in the prefetch part, for an EB stage ahead of the front (D5 "prefetch"). {@code TOO_LARGE}
+     * if {@code bytes} exceed the whole part (always at a share of 0): no wait is registered, and the block is fetched
+     * when it reaches the front. Released with {@link #releasePrefetch}.
      */
     synchronized Grant reservePrefetch(long bytes, Object owner, Runnable whenRoom) {
         if (closure != Closure.OPEN)
             return Grant.CLOSED;
+        if (bytes > prefetchBudget)
+            return Grant.TOO_LARGE;
         if (fitsPrefetch(bytes)) {
-            charged = Math.addExact(charged, bytes);
             prefetchCharged = Math.addExact(prefetchCharged, bytes);
             return Grant.GRANTED;
         }
@@ -299,23 +299,34 @@ final class DeliveryQueue implements BlockChainDataListener {
         return Grant.WAIT;
     }
 
-    /** The front block's own fetch: always admitted while the queue is open (D5), so it can free the budget. */
+    /**
+     * The front block's own EB stages, in the prefetch part: always admitted while the queue is open (D5), so the
+     * front can free the budget. Released with {@link #releasePrefetch}.
+     */
     synchronized Grant reserveFront(long bytes) {
         if (closure != Closure.OPEN)
             return Grant.CLOSED;
-        charged = Math.addExact(charged, bytes);
+        prefetchCharged = Math.addExact(prefetchCharged, bytes);
+        return Grant.GRANTED;
+    }
+
+    /** An anchor's body (D5, singleton fetches), in the window part: always admitted while the queue is open. */
+    synchronized Grant reserveAnchor(long bytes) {
+        if (closure != Closure.OPEN)
+            return Grant.CLOSED;
+        windowCharged = Math.addExact(windowCharged, bytes);
         return Grant.GRANTED;
     }
 
     /**
-     * A fixed reservation held while a range runs, its header stage (D5): always granted while open, and not counted
-     * against the one oversized request an otherwise empty queue admits, so it cannot hold back a range's own window.
-     * Released with {@link #releaseFixed}.
+     * A fixed reservation held while a range runs, its header stage (D5), in the window part: always granted while
+     * open, and not counted against the one oversized window an otherwise empty queue admits, so it cannot hold back
+     * a range's own window. Released with {@link #releaseFixed}.
      */
     synchronized Grant reserveFixed(long bytes) {
         if (closure != Closure.OPEN)
             return Grant.CLOSED;
-        charged = Math.addExact(charged, bytes);
+        windowCharged = Math.addExact(windowCharged, bytes);
         fixedCharged = Math.addExact(fixedCharged, bytes);
         return Grant.GRANTED;
     }
@@ -327,18 +338,21 @@ final class DeliveryQueue implements BlockChainDataListener {
         release(bytes);
     }
 
-    /** Returns reserved credit: its request was answered, or abandoned. */
+    /** Returns window-part credit: its request was answered, or abandoned. */
     void release(long bytes) {
-        release(bytes, false);
-    }
-
-    /** Returns reserved credit, reserved ahead of the front if {@code prefetch}. */
-    void release(long bytes, boolean prefetch) {
         List<Runnable> room;
         synchronized (this) {
-            charged = subtract(charged, bytes, "credit");
-            if (prefetch)
-                prefetchCharged = subtract(prefetchCharged, bytes, "prefetch credit");
+            windowCharged = subtract(windowCharged, bytes, "window credit");
+            room = takeRoomTasks();
+        }
+        room.forEach(DeliveryQueue::runQuietly);
+    }
+
+    /** Returns prefetch-part credit: an EB stage settled, or its data moved into its block's entry. */
+    void releasePrefetch(long bytes) {
+        List<Runnable> room;
+        synchronized (this) {
+            prefetchCharged = subtract(prefetchCharged, bytes, "prefetch credit");
             room = takeRoomTasks();
         }
         room.forEach(DeliveryQueue::runQuietly);
@@ -368,7 +382,7 @@ final class DeliveryQueue implements BlockChainDataListener {
                 return;
             }
             entries.add(new Entry(nextSeq++, Kind.BLOCK, charge, false, null, callback, waiting));
-            charged = Math.addExact(charged, charge);
+            windowCharged = Math.addExact(windowCharged, charge);
         }
         schedule();
     }
@@ -389,8 +403,8 @@ final class DeliveryQueue implements BlockChainDataListener {
             waiting.complete = complete;
             waiting.completeTransactions = transactions;
             waiting.transactions = null; //as received: kept for a skip only
-            waiting.endorserBlockBytes = endorserBlockBytes + heapPerTransaction * endorserTransactions;
-            charged = Math.addExact(charged, waiting.endorserBlockBytes);
+            waiting.endorserBlockBytes = endorserBlockBytes + HEAP_BYTES_PER_TRANSACTION * endorserTransactions;
+            prefetchCharged = Math.addExact(prefetchCharged, waiting.endorserBlockBytes); //until it is delivered
             waiting.state = WaitingBlock.State.READY;
         }
         schedule();
@@ -435,13 +449,14 @@ final class DeliveryQueue implements BlockChainDataListener {
                     if (!after)
                         continue;
                     it.remove();
-                    charged = subtract(charged, entry.charge(), "an entry's charge");
+                    discharge(entry);
                     if (entry.waiting() != null && entry.waiting() != waiting)
                         entry.waiting().state = WaitingBlock.State.CANCELLED;
                 }
                 Entry halt = reportEntry(report);
                 entries.add(halt);
                 closure = Closure.HALTED;
+                wasHalted = true;
                 haltedAfter = halt.seq();
                 roomWaits.clear();
                 onDrained = null;
@@ -512,11 +527,6 @@ final class DeliveryQueue implements BlockChainDataListener {
         return lastCallbackEndNanos;
     }
 
-    /** K: the heap a queued transaction is charged beyond its wire bytes (D5). */
-    long heapPerTransaction() {
-        return heapPerTransaction;
-    }
-
     /** True while delivery is direct (D4c). */
     boolean isDirect() {
         return direct;
@@ -535,6 +545,7 @@ final class DeliveryQueue implements BlockChainDataListener {
         if (closure != Closure.OPEN)
             return;
         closure = Closure.HALTED;
+        wasHalted = true;
         haltedAfter = nextSeq - 1;
         roomWaits.clear(); //halted: no window is requested any more, and D4c does not start
         onDrained = null;
@@ -551,7 +562,7 @@ final class DeliveryQueue implements BlockChainDataListener {
             entries.removeIf(entry -> {
                 if (admitted(entry))
                     return false;
-                charged = subtract(charged, entry.charge(), "an entry's charge");
+                discharge(entry);
                 if (entry.waiting() != null)
                     entry.waiting().state = WaitingBlock.State.CANCELLED;
                 return true;
@@ -573,17 +584,24 @@ final class DeliveryQueue implements BlockChainDataListener {
     }
 
     /**
-     * Within the budget; or nothing queued or reserved but fixed reservations, which admits one request of any size
-     * (a range's own oversized window).
+     * Under the lock: within the window part; or nothing queued, and nothing reserved there but the header stage,
+     * which admits one window of any size (a range's own oversized window).
      */
-    private boolean fits(long bytes) {
-        return charged == fixedCharged && entries.isEmpty() || bytes <= budget && charged <= budget - bytes;
+    private boolean fitsWindow(long bytes) {
+        return windowCharged == fixedCharged && entries.isEmpty()
+                || bytes <= windowBudget && windowCharged <= windowBudget - bytes;
     }
 
-    /** Within the budget and the prefetch share (none at a share of 0); a block too large waits for the front. */
+    /** Under the lock: within the prefetch part. */
     private boolean fitsPrefetch(long bytes) {
-        return bytes <= budget && charged <= budget - bytes && bytes <= prefetchBudget
-                && prefetchCharged <= prefetchBudget - bytes;
+        return bytes <= prefetchBudget && prefetchCharged <= prefetchBudget - bytes;
+    }
+
+    /** Under the lock: a delivered or dropped entry gives back what it held, each part its own. */
+    private void discharge(Entry entry) {
+        windowCharged = subtract(windowCharged, entry.bytes(), "an entry's charge");
+        if (entry.waiting() != null)
+            prefetchCharged = subtract(prefetchCharged, entry.waiting().endorserBlockBytes, "an entry's EB charge");
     }
 
     /** Under the lock: {@code value − bytes}, never below 0; an underflow means wrong accounting, logged once. */
@@ -628,8 +646,8 @@ final class DeliveryQueue implements BlockChainDataListener {
 
     /** Under the lock: may this entry still be delivered? */
     private boolean admitted(Entry entry) {
-        return entry.passesRetirement() || closure == Closure.OPEN
-                || closure == Closure.HALTED && entry.seq() <= haltedAfter;
+        return closure == Closure.OPEN || !wasHalted && entry.passesRetirement()
+                || wasHalted && entry.seq() <= haltedAfter;
     }
 
     private void enqueue(Kind kind, long bytes, boolean passesRetirement, Runnable callback) {
@@ -644,13 +662,13 @@ final class DeliveryQueue implements BlockChainDataListener {
                          Runnable callback) {
         Entry now;
         synchronized (this) {
-            if (closure != Closure.OPEN && !passesRetirement)
-                return; //stopped, replaced or halted: nothing new enters (I-Stop)
+            if (closure != Closure.OPEN && (!passesRetirement || wasHalted))
+                return; //stopped, replaced or halted: nothing new enters (I-Stop); after a halt, not even a close
             if (atOnce || direct) { //a start-up notification, or D4c: at once, on this thread, as today
                 now = new Entry(Long.MAX_VALUE, kind, bytes, passesRetirement, ends, callback, null);
             } else {
                 entries.add(new Entry(nextSeq++, kind, bytes, passesRetirement, ends, callback, null));
-                charged = Math.addExact(charged, bytes);
+                windowCharged = Math.addExact(windowCharged, bytes);
                 now = null;
             }
         }
@@ -750,7 +768,7 @@ final class DeliveryQueue implements BlockChainDataListener {
             if (!deliverable(null))
                 return null; //pruned meanwhile, or a waiting front
             entry = entries.poll();
-            charged = subtract(charged, entry.charge(), "an entry's charge");
+            discharge(entry);
             room = takeRoomTasks();
         }
         room.forEach(DeliveryQueue::runQuietly);
@@ -781,24 +799,17 @@ final class DeliveryQueue implements BlockChainDataListener {
         }
     }
 
-    /** Under the lock: the refused requests' tasks whose own size fits now, in order; each is woken once. */
+    /** Under the lock: the refused requests' tasks whose own size fits their part now, in order; each woken once. */
     private List<Runnable> takeRoomTasks() {
         if (roomWaits.isEmpty())
             return List.of();
         List<Runnable> woken = new ArrayList<>();
-        roomWaits.removeIf(wait -> { //EB stages first: they run before a window can take the room again
-            if (!wait.prefetch() || !fitsPrefetch(wait.bytes()))
+        roomWaits.removeIf(wait -> {
+            if (!(wait.prefetch() ? fitsPrefetch(wait.bytes()) : fitsWindow(wait.bytes())))
                 return false;
             woken.add(wait.task());
             return true;
         });
-        if (woken.isEmpty())
-            roomWaits.removeIf(wait -> {
-                if (wait.prefetch() || !fits(wait.bytes()))
-                    return false;
-                woken.add(wait.task());
-                return true;
-            });
         return woken;
     }
 
@@ -853,7 +864,23 @@ final class DeliveryQueue implements BlockChainDataListener {
 
     /** D5: what an entry holds of the credit: its wire bytes, and K bytes of heap per transaction. */
     private long charge(byte[] bytes, int transactions) {
-        return (bytes != null ? bytes.length : 0) + heapPerTransaction * transactions;
+        return (bytes != null ? bytes.length : 0) + HEAP_BYTES_PER_TRANSACTION * transactions;
+    }
+
+    /**
+     * D4c: the listener threw for a block delivered directly. Its {@code onParsingError} is part of that admitted
+     * block, so it passes a stop made inside the failing callback (I-Stop's second exception), but not a halt.
+     */
+    void admittedBlockFailed(BlockParseRuntimeException e) {
+        synchronized (this) {
+            if (wasHalted)
+                return;
+        }
+        try {
+            listener.onParsingError(e);
+        } catch (Exception again) {
+            markerFailure.accept(again);
+        }
     }
 
     /** D4c's direct path and any listener without the explicit methods: at once if admitted, exceptions propagate. */

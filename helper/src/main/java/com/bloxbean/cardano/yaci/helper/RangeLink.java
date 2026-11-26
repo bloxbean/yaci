@@ -32,8 +32,6 @@ import java.net.SocketAddress;
  */
 final class RangeLink {
     final int generation;
-    private static final int CHAIN_SYNC_PROTOCOL = 2;
-    private static final int BLOCK_FETCH_PROTOCOL = 3;
     final HandshakeAgent handshake;
     final KeepAliveAgent keepAlive = new KeepAliveAgent();
     final BlockfetchAgent blockfetch = new BlockfetchAgent();
@@ -110,9 +108,9 @@ final class RangeLink {
      */
     private void segmentReceived(int protocol) {
         long now = System.nanoTime();
-        if (protocol == BLOCK_FETCH_PROTOCOL)
+        if (protocol == blockfetch.getProtocolId())
             blockFetch.clock.bytesReceived(now);
-        else if (protocol == CHAIN_SYNC_PROTOCOL)
+        else if (protocol == chainSync.getProtocolId())
             chainSyncClock.bytesReceived(now);
     }
 

@@ -93,8 +93,8 @@ final class WindowedRange {
         /** Returns credit: the reserved bytes arrived, or were abandoned. */
         void release(long bytes);
 
-        /** Credit that is always granted while the start is open (an anchor body's, D5). */
-        DeliveryQueue.Grant reserveAlways(long bytes);
+        /** An anchor body's credit (D5): always granted while the start is open. */
+        DeliveryQueue.Grant reserveAnchor(long bytes);
 
         /** The header stage's fixed reservation (D5): always granted, and never holding back a range's own window. */
         DeliveryQueue.Grant reserveFixed(long bytes);
@@ -406,8 +406,8 @@ final class WindowedRange {
     private void stream(RangeHeader startHeader, boolean held) {
         path = new RangeHeaderPath(startHeader, held, toHeader, settings);
         state = State.STREAM;
-        if (headerCredit == 0) { //D5: the header buffer, k + 2 at least, is reserved while headers stream
-            headerCredit = (long) settings.headerBuffer() * RangeSettings.MAX_HEADER_BYTES;
+        if (headerCredit == 0) { //D5: every header the range holds, buffered or in windows, is reserved while it streams
+            headerCredit = settings.retainedHeaders() * RangeSettings.MAX_HEADER_BYTES;
             if (connection.reserveFixed(headerCredit) != DeliveryQueue.Grant.GRANTED) {
                 headerCredit = 0;
                 stop();
@@ -727,7 +727,7 @@ final class WindowedRange {
     /** An anchor's body credit, before its request; false: the start is stopped (then the range stopped too). */
     private boolean holdAnchor() {
         releaseAnchor();
-        if (connection.reserveAlways(ANCHOR_BYTES) != DeliveryQueue.Grant.GRANTED) {
+        if (connection.reserveAnchor(ANCHOR_BYTES) != DeliveryQueue.Grant.GRANTED) {
             stop();
             return false;
         }

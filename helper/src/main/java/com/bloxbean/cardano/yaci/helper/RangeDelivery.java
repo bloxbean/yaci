@@ -20,6 +20,14 @@ interface RangeDelivery {
 
     void parsingError(BlockParseRuntimeException e);
 
+    /**
+     * The listener threw for a block {@link #block} delivered: its {@code onParsingError}, part of that delivery. It
+     * is not a new callback to admit, so a {@code stop()} from inside the failing callback does not drop it (I-Stop).
+     */
+    default void blockFailed(BlockParseRuntimeException e) {
+        parsingError(e);
+    }
+
     /** The range's last callback; {@code range} is the range it ends (terminal identity, D2). */
     void batchDone(Object range);
 

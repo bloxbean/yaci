@@ -123,10 +123,12 @@ public class LeiosConfig {
 
     /**
      * The credit of a windowed start's delivery queue (ADR 0018 D2, D5, {@link #oneConnection}): what queued blocks
-     * and requests in flight hold, as wire bytes plus {@link #heapBytesPerTransaction} per transaction, so it bounds
-     * the heap they take. Requests are made only within it (an empty queue always admits one); nothing waits for it.
-     * It must hold the header buffer and one window. Default 128 MB: a listener slowed to 2 ms a block then keeps
-     * about 240 to 290 MB of live heap on Musashi, and a 512 MB heap suffices.
+     * and requests in flight hold, as wire bytes plus 3,000 bytes of heap per transaction (ADR 0018 D5's K), so it
+     * bounds the heap they take. It has two parts, fixed at start ({@link #prefetchBudgetPercent}): endorser blocks,
+     * and the rest for windows, headers and anchors; neither takes the other's room. Requests are made only within
+     * their part (an empty queue always admits one window); nothing waits for it. The window part must hold the
+     * headers a range holds and one window. Default 128 MB: a listener slowed to 2 ms a block then keeps about 240 to
+     * 290 MB of live heap on Musashi, and a 512 MB heap suffices.
      */
     @Builder.Default
     private long deliveryBudgetBytes = 128L * 1024 * 1024;
@@ -143,22 +145,15 @@ public class LeiosConfig {
     private long leiosFetchMaxInFlightBytes = 5L * 1024 * 1024;
 
     /**
-     * The share of {@link #deliveryBudgetBytes}, in percent, that EB fetches ahead of the delivery queue's front may
-     * hold (ADR 0018 D5, "prefetch"); 0: none ahead. The front's own fetch is always admitted, and a window waits
-     * while a queued block's EB stage waits for room. Default 100: a peer 200 ms away needs about 20 EBs in flight.
+     * The prefetch part of {@link #deliveryBudgetBytes}, in percent (ADR 0018 D5): what endorser blocks may hold, EB
+     * requests and transaction stages ahead of the delivery queue's front and completed blocks' EB transactions until
+     * they are delivered. The rest is for windows, headers and anchors; neither part takes the other's room. 0: no EB
+     * is fetched ahead, and windows are unaffected. An EB larger than the whole part is fetched when its block reaches
+     * the front, whose own fetch is always admitted. Default 50: an even split, the share of the fastest build in the
+     * phase 3 interleaved runs on the public Musashi relay.
      */
     @Builder.Default
-    private int prefetchBudgetPercent = 100;
-
-    /**
-     * K, the heap a queued transaction is charged beyond its wire bytes (ADR 0018 D5): an entry holds its wire bytes
-     * plus K for each transaction, known when it is queued, and an EB's transactions reserve as much before they are
-     * requested. So {@link #deliveryBudgetBytes} bounds heap. Measured on Musashi: about 2.8 kB of heap per
-     * transaction after mapping (the decoded body, witnesses, auxiliary data and the listener's transaction view).
-     * Default 3,000.
-     */
-    @Builder.Default
-    private long heapBytesPerTransaction = 3_000;
+    private int prefetchBudgetPercent = 50;
 
     /**
      * @return the default settings: inline EB transactions, and halt when they cannot be had

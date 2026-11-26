@@ -41,6 +41,16 @@ record RangeSettings(int securityParameter, int windowBlocks, long windowBytes, 
             throw new IllegalArgumentException("prefetchBudgetPercent must be 0 to 100: " + prefetchBudgetPercent);
     }
 
+    /**
+     * The most headers a range holds at once, which its header stage reserves (D5). The buffer and the requests in
+     * flight together stay within {@link #headerBuffer()} ({@code RangeHeaderPath.headersWanted}); headers taken
+     * into windows leave the buffer, and at most {@link #windowsInFlight()} windows hold them: those in flight, and
+     * one refused while fewer are (it is only taken then), of at most {@link #windowBlocks()} headers each.
+     */
+    long retainedHeaders() {
+        return headerBuffer + (long) windowsInFlight * windowBlocks;
+    }
+
     static RangeSettings of(LeiosConfig config) {
         RangeSettings settings = of(config.getSecurityParameter(), config.getWindowBlocks(), config.getWindowBytes(),
                 config.getWindowsInFlight(), config.getHeadersInFlight()).withLeiosFetch(
@@ -50,18 +60,26 @@ record RangeSettings(int securityParameter, int windowBlocks, long windowBytes, 
         return settings;
     }
 
-    /** @throws IllegalArgumentException if {@code budget} cannot hold the mutable zone's headers and one window */
+    /**
+     * The window part of {@code budget} (D5: what the prefetch part leaves) must hold the header buffer and one window,
+     * so the header stage's fixed reservation always fits there.
+     *
+     * @throws IllegalArgumentException if it cannot
+     */
     void checkBudget(long budget) {
         long needed;
         try {
-            needed = Math.addExact(Math.multiplyExact(MAX_HEADER_BYTES, headerBuffer), windowBytes);
+            needed = Math.addExact(Math.multiplyExact(MAX_HEADER_BYTES, retainedHeaders()), windowBytes);
         } catch (ArithmeticException e) {
             throw new IllegalArgumentException("securityParameter and windowBytes are too large", e);
         }
-        if (budget <= 0 || budget < needed)
-            throw new IllegalArgumentException("deliveryBudgetBytes " + budget + " must be at least " + needed
-                    + " (the header buffer, headersInFlight + windowBlocks headers and at least k + 2, of "
-                    + MAX_HEADER_BYTES + " bytes each, and one window of windowBytes)");
+        long windowPart = budget - budget / 100 * prefetchBudgetPercent;
+        if (budget <= 0 || windowPart < needed)
+            throw new IllegalArgumentException("The window part of deliveryBudgetBytes (" + windowPart + " of "
+                    + budget + ", with prefetchBudgetPercent " + prefetchBudgetPercent + ") must be at least "
+                    + needed + " (the headers a range holds: the header buffer, headersInFlight + windowBlocks and at "
+                    + "least k + 2, and windowsInFlight windows of windowBlocks; " + MAX_HEADER_BYTES
+                    + " bytes each, and one window of windowBytes)");
     }
 
     /** With the default windows and headers in flight. */

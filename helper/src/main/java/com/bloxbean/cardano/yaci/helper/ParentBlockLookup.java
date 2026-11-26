@@ -71,6 +71,7 @@ class ParentBlockLookup {
         Connection connection = new Connection(deadline.remainingMillis());
         try {
             connection.start();
+            deadline.checkLive("while opening the parent lookup"); //stopped meanwhile: closed below, nothing asked
             deadline.await(connection.ready, connection.closed, "handshake for the parent lookup",
                     EndorserBlockResolver.HANDSHAKE_CAP_MILLIS);
             Point point = knownPoint != null && parentHash.equals(knownPoint.getHash())
