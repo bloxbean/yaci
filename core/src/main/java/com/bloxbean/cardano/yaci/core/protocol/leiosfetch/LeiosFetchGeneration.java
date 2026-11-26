@@ -94,7 +94,10 @@ final class LeiosFetchGeneration {
     /** Queues {@code requests} together, in order, and writes what the caps allow. */
     void submit(List<LeiosFetchRequest> requests) {
         if (phase == Phase.ENDED) {
-            requests.forEach(request -> fail(request, false));
+            requests.forEach(request -> {
+                fail(request, false);
+                request.settle();
+            });
             return;
         }
         waiting.addAll(requests);
@@ -149,8 +152,11 @@ final class LeiosFetchGeneration {
         List<LeiosFetchRequest> notWritten = new ArrayList<>(waiting);
         List<LeiosFetchRequest> written = new ArrayList<>(fifo);
         waiting.clear();
-        notWritten.forEach(request -> fail(request, false));
-        written.forEach(request -> fail(request, true));
+        notWritten.forEach(request -> {
+            fail(request, false);
+            request.settle(); //never written: it holds nothing
+        });
+        written.forEach(request -> fail(request, true)); //settled when drained, or when the connection closes
         if (closeChannel)
             channel.close();
     }
@@ -158,6 +164,7 @@ final class LeiosFetchGeneration {
     /** The connection closed: the generation ends, and the credit of its written requests is released. */
     void closed() {
         end("The connection closed", false);
+        fifo.forEach(LeiosFetchRequest::settle);
         fifo.clear();
         fifoBytes = 0;
         stallClock.disarm();
@@ -184,6 +191,7 @@ final class LeiosFetchGeneration {
             LeiosFetchRequest next = waiting.peek();
             if (next.reply().isDone()) { //given up before it was written: nothing to send
                 waiting.poll();
+                next.settle();
                 continue;
             }
             if (!fitsCaps(next))
@@ -221,6 +229,7 @@ final class LeiosFetchGeneration {
         fifoBytes -= request.expectedBytes();
         if (fifo.isEmpty())
             stallClock.disarm();
+        request.settle(); //its reply is in (or was drained and discarded): it holds nothing on the connection
     }
 
     private void fail(LeiosFetchRequest request, boolean written) {

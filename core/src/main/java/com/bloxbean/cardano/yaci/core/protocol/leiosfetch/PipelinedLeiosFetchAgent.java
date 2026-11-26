@@ -18,6 +18,7 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.LongConsumer;
 
 /**
  * LeiosFetch on the main connection, pipelined like the Haskell client {@code leiosFetchClientPeerPipelined}
@@ -87,7 +88,17 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
      * ends first
      */
     public CompletableFuture<LeiosRawCbor> fetchBlock(LeiosPoint point, long expectedBytes) {
-        return submit(List.of(new LeiosFetchRequest(new MsgLeiosBlockRequest(point), expectedBytes))).get(0);
+        return fetchBlock(point, expectedBytes, null);
+    }
+
+    /**
+     * As {@link #fetchBlock(LeiosPoint, long)}; {@code settled} is told, once, with {@code expectedBytes}, when the
+     * request no longer holds anything on the connection: answered (or drained and discarded after its caller gave
+     * up), the connection closed, or never written. A caller's budget releases the request's credit there (D5).
+     */
+    public CompletableFuture<LeiosRawCbor> fetchBlock(LeiosPoint point, long expectedBytes, LongConsumer settled) {
+        return submit(List.of(new LeiosFetchRequest(new MsgLeiosBlockRequest(point), expectedBytes, settled)))
+                .get(0);
     }
 
     /**
@@ -96,12 +107,18 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
      * @return one future per batch, in batch order, each completing with that batch's transaction list as received
      */
     public List<CompletableFuture<LeiosRawCbor>> fetchBlockTxs(LeiosPoint point, List<TxsBatch> batches) {
+        return fetchBlockTxs(point, batches, null);
+    }
+
+    /** As {@link #fetchBlockTxs(LeiosPoint, List)}; {@code settled} is told once per batch request, as for blocks. */
+    public List<CompletableFuture<LeiosRawCbor>> fetchBlockTxs(LeiosPoint point, List<TxsBatch> batches,
+                                                               LongConsumer settled) {
         List<LeiosFetchRequest> requests = new ArrayList<>(batches.size());
         for (TxsBatch batch : batches) {
             if (batch.bitmap().isEmpty())
                 throw new IllegalArgumentException("An empty transactions bitmap requests nothing");
             requests.add(new LeiosFetchRequest(new MsgLeiosBlockTxsRequest(point, batch.bitmap()),
-                    batch.expectedBytes()));
+                    batch.expectedBytes(), settled));
         }
         return submit(requests);
     }
@@ -317,7 +334,9 @@ public class PipelinedLeiosFetchAgent extends Agent<LeiosFetchAgentListener> imp
     }
 
     private static void failAll(List<LeiosFetchRequest> requests, String reason) {
-        requests.forEach(request -> request.reply().completeExceptionally(
-                new LeiosFetchAbortedException(reason, false)));
+        requests.forEach(request -> {
+            request.reply().completeExceptionally(new LeiosFetchAbortedException(reason, false));
+            request.settle();
+        });
     }
 }

@@ -71,6 +71,48 @@ class PipelinedLeiosFetchAgentTest {
     // --- handshake gate ---
 
     @Test
+    void aWrittenRequestGivenUpSettlesItsCreditOnlyWhenItsReplyIsDrained() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent();
+        Connection connection = connect(agent);
+        connection.acceptHandshake(15);
+        List<Long> settled = new ArrayList<>();
+        CompletableFuture<LeiosRawCbor> block = agent.fetchBlock(point(1), 700, settled::add);
+        assertEquals(1, connection.requestsWritten().size());
+
+        block.cancel(false); //the caller gave up: the request is written and cannot be taken back
+        assertEquals(List.of(), settled, "still held on the connection");
+        connection.reply(blockReply(1)); //drained and discarded
+
+        assertEquals(List.of(700L), settled);
+    }
+
+    @Test
+    void writtenRequestsSettleWhenTheConnectionClosesAndUnwrittenOnesAtOnce() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent(1, 1_000_000);
+        Connection connection = connect(agent);
+        connection.acceptHandshake(15);
+        List<Long> settled = new ArrayList<>();
+        agent.fetchBlock(point(1), 100, settled::add); //written
+        CompletableFuture<LeiosRawCbor> waiting = agent.fetchBlock(point(2), 200, settled::add); //behind the cap
+        waiting.cancel(false);
+        assertEquals(List.of(), settled, "skipped only when the writer reaches it");
+
+        connection.channel.close();
+
+        assertEquals(java.util.Set.of(100L, 200L), new java.util.HashSet<>(settled));
+        assertEquals(2, settled.size(), "each once");
+    }
+
+    @Test
+    void requestsWithNoConnectionSettleAtOnce() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent();
+        List<Long> settled = new ArrayList<>();
+        agent.fetchBlockTxs(point(1), List.of(new PipelinedLeiosFetchAgent.TxsBatch(
+                LeiosTxBitmap.fromIndices(new int[]{0}), 50)), settled::add);
+        assertEquals(List.of(50L), settled);
+    }
+
+    @Test
     void writesNothingUntilARequestIsSubmitted() {
         PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent();
         Connection connection = connect(agent);
