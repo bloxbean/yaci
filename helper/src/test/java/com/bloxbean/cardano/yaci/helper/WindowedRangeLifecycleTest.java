@@ -278,6 +278,104 @@ class WindowedRangeLifecycleTest {
     }
 
     @Test
+    void aStopDuringAHeaderBatchCountsOnlyTheRequestNextSubmittedBeforeIt() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(20);
+        peer.select(c);
+        DeliveryQueue queue = new DeliveryQueue(listener, 32L << 20);
+        client = windowedClient(queue, RangeSettings.of(3, 4, 2L * 1024 * 1024, 2, 2));
+        java.util.concurrent.atomic.AtomicInteger offered = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger outstandingAtSecond =
+                new java.util.concurrent.atomic.AtomicInteger(-1);
+        CountDownLatch done = new CountDownLatch(1);
+        client.writeHook = (request, write) -> {
+            boolean refill = request.equals("headers") && List.of(Thread.currentThread().getStackTrace()).stream()
+                    .anyMatch(frame -> frame.getMethodName().equals("rollBackward"));
+            if (!refill)
+                return write;
+            int n = offered.incrementAndGet();
+            if (n == 1) //the first RequestNext of the refill batch: written, then the start is stopped
+                return () -> {
+                    write.run();
+                    stopFromAnotherThread(queue);
+                };
+            if (n == 2) { //the second is offered after stop() returned: refused, and not counted
+                outstandingAtSecond.set(client.lifecycle().current() != null
+                        ? client.lifecycle().current().chainSync.getOutstanding() : -2);
+                done.countDown();
+            }
+            return write;
+        };
+        DeliveryQueue.startingOnThisThread(client::start);
+
+        client.fetch(c.get(0).point(), c.get(19).point());
+        assertThat(done.await(20, TimeUnit.SECONDS)).as("a second RequestNext of the batch was offered").isTrue();
+        waitUntil(() -> client.lifecycle().isTerminated(), 10_000);
+
+        assertThat(outstandingAtSecond.get()).as("only the submitted RequestNext is outstanding").isEqualTo(1);
+        assertThat(offered.get()).isEqualTo(2);
+    }
+
+    @Test
+    void aWriteThatClosesTheConnectionInlineEndsTheTransitionAndTheRangeResumes() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(20);
+        peer.select(c);
+        DeliveryQueue queue = new DeliveryQueue(listener, 32L << 20);
+        client = windowedClient(queue, RangeSettings.of(3, 4, 2L * 1024 * 1024, 2, 2));
+        AtomicBoolean fired = new AtomicBoolean();
+        List<Throwable> channelErrors = new java.util.concurrent.CopyOnWriteArrayList<>();
+        client.writeHook = (request, write) -> {
+            boolean refill = request.equals("headers") && List.of(Thread.currentThread().getStackTrace()).stream()
+                    .anyMatch(frame -> frame.getMethodName().equals("rollForward"));
+            if (!refill || !fired.compareAndSet(false, true))
+                return write;
+            RangeLink link = client.lifecycle().current();
+            link.channel().pipeline().addLast(new io.netty.channel.ChannelInboundHandlerAdapter() {
+                @Override
+                public void exceptionCaught(io.netty.channel.ChannelHandlerContext ctx, Throwable cause) {
+                    channelErrors.add(cause);
+                }
+            });
+            return () -> { //accepted, then the write fails and closes the connection inline, on the loop
+                write.run();
+                link.channel().close();
+            };
+        };
+        DeliveryQueue.startingOnThisThread(client::start);
+
+        client.fetch(c.get(0).point(), c.get(19).point());
+        waitUntil(listener::ended, 20_000);
+        Thread.sleep(200);
+
+        assertThat(fired.get()).isTrue();
+        assertThat(channelErrors).as("the transition did not go on over the cleared path").isEmpty();
+        assertThat(listener.withoutDisconnects()).as("resumed on the reconnect").isEqualTo(batch(c));
+        assertThat(peer.connections.get()).isEqualTo(2);
+    }
+
+    private WindowedRangeClient windowedClient(DeliveryQueue queue, RangeSettings settings) {
+        return new WindowedRangeClient("127.0.0.1", peer.port(), FakeRangePeer.MAGIC, settings,
+                com.bloxbean.cardano.yaci.core.network.NodeClientConfig.builder()
+                        .initialRetryDelayMs((int) RECONNECT_MILLIS).build(),
+                new BlockFetchAgentListenerAdapter(queue), queue, () -> false,
+                new StartConnection.Timings(StartConnection.Timings.DEFAULT.promotionMillis(),
+                        HANDSHAKE_TIMEOUT_MILLIS));
+    }
+
+    /** stop() as SyncControl does it, from another thread, returned before this one goes on. */
+    private void stopFromAnotherThread(DeliveryQueue queue) {
+        Thread stopper = new Thread(() -> {
+            queue.close();
+            client.shutdown();
+        });
+        stopper.start();
+        try {
+            stopper.join(5_000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    @Test
     void aStopDuringTheReplacementGapLeavesNoConnection() throws Exception {
         List<RangeTestBlock> c = WindowedRangeTest.chain(20);
         peer.select(c);

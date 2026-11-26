@@ -468,4 +468,50 @@ class DeliveryQueueTest {
         assertThat(threadOf.get("block " + c.get(20).hash())).as("B: queued again").startsWith("yaci-delivery");
         assertThat(threadOf.get("block " + c.get(29).hash())).startsWith("yaci-delivery");
     }
+
+    // ---- review round 10 ----
+
+    @Test
+    void aFetchAfterASecondConcurrentStopReturnedWritesNothing() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(6);
+        peer.select(c);
+        sync = windowed(LeiosConfig.builder().securityParameter(3).windowBlocks(4));
+        sync.start(listener);
+        sync.fetch(c.get(0).point(), c.get(2).point());
+        waitUntil(listener::ended, 20_000);
+        CountDownLatch paused = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean first = new AtomicBoolean();
+        ClientRetirement.beforeShutdown = client -> {
+            if (client instanceof WindowedRangeClient && first.compareAndSet(false, true)) {
+                paused.countDown(); //stop A claimed the shutdown, and pauses before running it
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        Thread stopA = new Thread(sync::stop);
+        try {
+            stopA.start();
+            assertThat(paused.await(10, TimeUnit.SECONDS)).isTrue();
+            sync.stop(); //stop B sees A's claim and returns
+            long chainSyncBefore = peer.received.stream().filter(r -> r.protocol() == 2).count();
+
+            try {
+                sync.fetch(c.get(2).point(), c.get(5).point());
+            } catch (IllegalStateException expected) { //refused: the start is retired
+            }
+            Thread.sleep(500);
+
+            assertThat(peer.received.stream().filter(r -> r.protocol() == 2).count())
+                    .as("no FindIntersect after stop() returned").isEqualTo(chainSyncBefore);
+        } finally {
+            release.countDown();
+            ClientRetirement.beforeShutdown = client -> {
+            };
+            stopA.join(10_000);
+        }
+    }
 }

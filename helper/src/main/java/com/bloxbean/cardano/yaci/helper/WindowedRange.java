@@ -94,8 +94,9 @@ final class WindowedRange {
         boolean isCurrent(RangeLink link);
 
         /**
-         * Submits a request ({@code write}, labelled {@code what}) unless the start is retired, atomically with its
-         * retirement: once {@code stop()} returns, nothing more is sent. False: retired, nothing sent.
+         * Submits a request ({@code write}, labelled {@code what}) unless the start is retired: a lock-free check
+         * ({@link StartConnection#submit}). A request already being handed to Netty when {@code stop()} runs may
+         * still be written; its reply is discarded and no callback follows (I-Stop). False: retired, nothing sent.
          */
         boolean send(String what, Runnable write);
     }
@@ -435,7 +436,11 @@ final class WindowedRange {
         if (awaitingFirstReply)
             return true;
         int more = path.headersWanted() - link.chainSync.getOutstanding();
-        return more <= 0 || send("headers", () -> link.chainSync.requestNext(more));
+        for (int i = 0; i < more; i++) { //one RequestNext per submission: each checks retirement, each is counted
+            if (!send("headers", () -> link.chainSync.requestNext(1)))
+                return false;
+        }
+        return true;
     }
 
     /**
@@ -644,14 +649,19 @@ final class WindowedRange {
     }
 
     /**
-     * Sends a request unless the start is retired (a lock-free check); if it is, the range stops here, and the
-     * transition that asked must return at once (its state is cleared).
+     * Sends a request unless the start is retired (a lock-free check). True only if the transition that asked may
+     * go on: the write was accepted, and the range is still in the same generation and state. False: retired (the
+     * range stops here), or the write failed and closed the connection inline ({@link #connectionLost()} already
+     * froze the range for its reconnect, which is kept). Either way the caller returns at once.
      */
     private boolean send(String what, Runnable write) {
-        if (connection.send(what, write))
-            return true;
-        stop();
-        return false;
+        int gen = generation;
+        State before = state;
+        if (!connection.send(what, write)) {
+            stop();
+            return false;
+        }
+        return gen == generation && state == before;
     }
 
     // ---- common ----

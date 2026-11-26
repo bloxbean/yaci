@@ -33,7 +33,8 @@ import java.util.function.Consumer;
  * </ul>
  */
 @Slf4j
-final class WindowedRangeClient implements RangeClient, StartConnection.Owner, WindowedRange.Connection {
+final class WindowedRangeClient implements RangeClient, StartConnection.Owner, WindowedRange.Connection,
+        SyncControl.RetiresAtOnce {
     private final VersionTable versionTable;
     private final RangeSettings settings;
     private final RangeDelivery delivery;
@@ -175,6 +176,12 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     /** Retires the start at once; its connection closes on the start's loop (D1, I-Stop). Never waits. */
     @Override
     public void shutdown() {
+        lifecycle.retire();
+    }
+
+    /** As {@link #shutdown()}: retirement is a flag and a posted close, so every stop() publishes it now. */
+    @Override
+    public void retireAtOnce() {
         lifecycle.retire();
     }
 

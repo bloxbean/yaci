@@ -217,7 +217,18 @@ final class SyncControl<C extends Fetcher<Block>> {
         if (start.source != null)
             start.source.close();
         C client = start.client;
+        if (client instanceof RetiresAtOnce logical)
+            logical.retireAtOnce(); //published by every stop() call, before a shutdown in progress is deduplicated
         ClientRetirement.retire(client, client::shutdown, client::isRunning, () -> start.starting);
+    }
+
+    /**
+     * A client whose retirement is a flag and a posted close, never a wait: every {@link #retire} publishes it at
+     * once, so a {@code fetch()} after any {@code stop()} returns is refused, also while another caller's shutdown of
+     * the same client is still in progress.
+     */
+    interface RetiresAtOnce {
+        void retireAtOnce();
     }
 
     /** The current start, or null before the first one. */
