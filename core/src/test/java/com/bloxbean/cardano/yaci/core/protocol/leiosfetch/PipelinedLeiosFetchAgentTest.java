@@ -516,6 +516,26 @@ class PipelinedLeiosFetchAgentTest {
     }
 
     @Test
+    void anUnwantedHeadOverTheCapsDoesNotHoldBackASmallerRequest() {
+        PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent(3, 100);
+        Connection connection = connected(agent);
+        java.util.concurrent.atomic.AtomicBoolean wanted = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.atomic.AtomicInteger settled = new java.util.concurrent.atomic.AtomicInteger();
+        agent.fetchBlock(point(1), 80);
+        var b = agent.fetchBlock(point(2), 30, bytes -> settled.incrementAndGet(), wanted::get); //over the cap
+        assertEquals(1, connection.requestsWritten().size());
+        wanted.set(false); //given up while it waits
+
+        agent.fetchBlock(point(3), 10);
+
+        List<Message> written = connection.requestsWritten();
+        assertEquals(1, written.size(), "Codex F47: C fits beside A");
+        assertEquals(point(3), ((MsgLeiosBlockRequest) written.get(0)).getPoint());
+        assertTrue(b.isCompletedExceptionally());
+        assertEquals(1, settled.get());
+    }
+
+    @Test
     void aSettleHookThrowingAnErrorStopsNeitherTheReplyNorTheNextWrite() {
         PipelinedLeiosFetchAgent agent = new PipelinedLeiosFetchAgent(1, 1_000);
         Connection connection = connected(agent);

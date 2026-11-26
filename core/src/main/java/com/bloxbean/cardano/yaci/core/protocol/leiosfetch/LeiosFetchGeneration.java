@@ -213,18 +213,19 @@ final class LeiosFetchGeneration {
                     dropUnwritten(next);
                     continue;
                 }
-                if (!fitsCaps(next))
-                    return;
-                if (!channel.isActive()) { //closing; nothing more can be written on it
-                    end("The connection is not active", false);
-                    return;
-                }
+                //asked before the caps: an unwanted head must not hold back a smaller request behind it
                 boolean wanted = next.stillWanted(); //the caller's code: it may have changed anything here
                 if (phase != Phase.READY || waiting.peek() != next || next.reply().isDone())
                     continue; //looked at again as it now is
                 if (!wanted) {
                     dropUnwritten(next);
                     continue;
+                }
+                if (!fitsCaps(next))
+                    return;
+                if (!channel.isActive()) { //closing; nothing more can be written on it
+                    end("The connection is not active", false);
+                    return;
                 }
                 waiting.poll();
                 write(next);
