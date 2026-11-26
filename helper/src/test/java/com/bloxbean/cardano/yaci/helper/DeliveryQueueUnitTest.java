@@ -608,6 +608,24 @@ class DeliveryQueueUnitTest {
     }
 
     @Test
+    void aTransactionStageThatCannotFitBesideItsOwnEbRequestIsTooLargeNotAWait() {
+        DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
+        }, 1_000, 50);
+        assertThat(queue.reservePrefetch(300, this, () -> {
+        })).isEqualTo(GRANTED); //the EB request, held until its attempt ends
+        assertThat(queue.reservePrefetch(250, 300, new Object(), () -> {
+        })).as("300 + 250 > 500: no release could admit it (Codex F41)").isEqualTo(TOO_LARGE);
+        assertThat(queue.reservePrefetch(200, 300, new Object(), () -> {
+        })).isEqualTo(GRANTED);
+    }
+
+    @Test
+    void thePartIsRoundedDownOnceNotBeforeMultiplying() {
+        assertThat(DeliveryQueue.prefetchPart(10_099, 50)).as("Codex F44").isEqualTo(5_049);
+        assertThat(DeliveryQueue.prefetchPart(Long.MAX_VALUE, 100)).isEqualTo(Long.MAX_VALUE);
+    }
+
+    @Test
     void atAZeroShareNothingGoesAheadAndNoWaitIsLeft() {
         DeliveryQueue queue = new DeliveryQueue(new BlockChainDataListener() {
         }, 1_000, 0);

@@ -215,6 +215,13 @@ final class WindowedRange {
 
     /** A connection loss: freeze; classify again on the next connection. D4c stays D4c. */
     void connectionLost() {
+        RangeHeader resume = publisher.lastQueued();
+        if (!isFinished() && resume != null && resume.is(to)) {
+            freeze(); //delivered up to `to`: only batchDone was missing, whether or not a connection comes again
+            link = null;
+            finish(); //queued before the loss's onDisconnect, as a reconnect would (classify)
+            return;
+        }
         switch (state) {
             case CLASSIFY_TO, CLASSIFY_FROM, ANCHOR_TO, ANCHOR_FROM, STREAM -> {
                 freeze();

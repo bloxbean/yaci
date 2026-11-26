@@ -48,7 +48,10 @@ import java.util.function.BooleanSupplier;
  *       Success, retry, skip and halt are decided by the queue's commit rule, against the deadline and a stop.</li>
  *   <li><b>Transaction credit</b> is granted in queue order: a later block never takes the room an earlier one waits
  *       for, nor asks while an earlier one is still checking its EB. The front's is always granted. Grants run on the
- *       loop after the stage attached its requests, so the requests go out in queue order too.</li>
+ *       loop after the stage attached its requests, so the requests go out in queue order too. A stage that cannot fit
+ *       the prefetch part beside its own EB request waits for the front, and holds no one back. A block whose fetch
+ *       ahead failed is fetched again in queue order by the next pass ahead; transaction stages already under way
+ *       for later blocks are not held back for it, and if the part is full it waits for the front.</li>
  *   <li><b>Front isolation</b> (D3): after a close with LeiosFetch outstanding, or from the front's second attempt,
  *       only the front's EB is fetched, one request at a time, until the front's outcome is decided.</li>
  *   <li><b>Today's path</b> (D4c), or a parent this start never read: the front is completed over the side
@@ -105,6 +108,10 @@ final class WaitingBlocks {
         final boolean side;
         /** False once given up. */
         volatile boolean live = true;
+        /** Completed when it is given up: a side attempt then opens no connection. */
+        final CompletableFuture<Void> givenUp = new CompletableFuture<>();
+        /** Its EB request's credit, held until it ends: its transaction stage must fit the part beside it. */
+        long ebBytes;
         /** The transaction stage's credit, and its grant (null until the stage asks). */
         long txsBytes;
         CompletableFuture<LeiosFetchEndorserBlocks.Credit> txsGrant;
@@ -199,13 +206,18 @@ final class WaitingBlocks {
             fetchAhead();
             return;
         }
-        for (WaitingBlock waiting : blocks)
-            if (waiting.fetch == WaitingBlock.Fetch.RETRY_PAUSE
-                    || waiting.fetch == WaitingBlock.Fetch.FETCHING && !waiting.attempt.side)
-                to(waiting, WaitingBlock.Fetch.QUEUED, null);
         WaitingBlock waiting = front;
-        if (waiting != null && waiting.fetch == WaitingBlock.Fetch.QUEUED)
+        //a pending retry is replaced by the next numbered attempt; an attempt in flight is handed over as it is
+        boolean retryPending = waiting != null && waiting.fetch == WaitingBlock.Fetch.RETRY_PAUSE;
+        for (WaitingBlock each : blocks)
+            if (each.fetch == WaitingBlock.Fetch.RETRY_PAUSE
+                    || each.fetch == WaitingBlock.Fetch.FETCHING && !each.attempt.side)
+                to(each, WaitingBlock.Fetch.QUEUED, null);
+        if (waiting != null && waiting.fetch == WaitingBlock.Fetch.QUEUED) {
+            if (retryPending)
+                waiting.attempts++;
             sideAttempt(waiting);
+        }
     }
 
     /**
@@ -218,6 +230,9 @@ final class WaitingBlocks {
             return;
         }
         whenNoneLeft = end;
+        for (WaitingBlock waiting : blocks) //a late result must not change an outcome S3 prescribes
+            if (waiting.fetch == WaitingBlock.Fetch.FETCHING || waiting.fetch == WaitingBlock.Fetch.RETRY_PAUSE)
+                to(waiting, WaitingBlock.Fetch.QUEUED, null);
         WaitingBlock waiting = front;
         if (waiting != null)
             expire(waiting);
@@ -275,6 +290,7 @@ final class WaitingBlocks {
         Attempt previous = waiting.attempt;
         if (previous != null) {
             previous.live = false;
+            previous.givenUp.complete(null);
             if (previous.txsGrant != null && !previous.txsGrant.isDone())
                 previous.txsGrant.completeExceptionally(new CancellationException("The attempt was given up"));
         }
@@ -384,6 +400,8 @@ final class WaitingBlocks {
             return;
         }
         to(waiting, WaitingBlock.Fetch.QUEUED, null); //its attempt is given up: its requests keep credit to settlement
+        if (whenNoneLeft != null)
+            waiting.lastReason = "the connection policy gave up: no connection will come";
         boolean skip = assembler.skipsUnavailable();
         EndorserBlockUnavailableEvent event = assembler.event(waiting.header(), waiting.lastReason,
                 waiting.attempts, skip ? Outcome.DELIVERED_WITHOUT_EB_TXS : Outcome.SYNC_HALTED);
@@ -441,10 +459,11 @@ final class WaitingBlocks {
 
     /** Starts fetches ahead of the front, in queue order, while there is credit and nothing isolates the front. */
     private void fetchAhead() {
-        if (isolated || sideOnly || retired || whenNoneLeft != null)
-            return;
-        for (WaitingBlock waiting : new ArrayList<>(blocks)) {
-            if (waiting == front || waiting.fetch != WaitingBlock.Fetch.QUEUED
+        if (isolated || sideOnly || retired || whenNoneLeft != null || !queue.prefetches())
+            return; //at a share of 0 nothing goes ahead: no scan
+        for (int i = 0; i < blocks.size(); i++) { //starting a fetch only posts its result: the list stays as it is
+            WaitingBlock waiting = blocks.get(i);
+            if (waiting == front || waiting.fetch != WaitingBlock.Fetch.QUEUED || waiting.frontOnly
                     || waiting.state != WaitingBlock.State.WAITING)
                 continue;
             if (startAhead(waiting) == Ahead.NOT_NOW)
@@ -455,8 +474,10 @@ final class WaitingBlocks {
     /** QUEUED → FETCHING ahead of the front, if the main connection and the prefetch part admit it now. */
     private Ahead startAhead(WaitingBlock waiting) {
         EbAnnouncementCache.Announced parent = announcedParent(waiting);
-        if (parent == null)
-            return Ahead.PASSED; //only the front goes to the side connection
+        if (parent == null) {
+            waiting.frontOnly = true; //only the front goes to the side connection
+            return Ahead.PASSED;
+        }
         if (main.state() != Main.READY)
             return Ahead.NOT_NOW;
         long ebBytes = LeiosFetchEndorserBlocks.requestBytes(parent.announcement());
@@ -464,7 +485,8 @@ final class WaitingBlocks {
             case GRANTED -> {
             }
             case TOO_LARGE -> {
-                return Ahead.PASSED; //larger than the whole prefetch part: fetched when it reaches the front
+                waiting.frontOnly = true; //larger than the whole prefetch part: fetched when it reaches the front
+                return Ahead.PASSED;
             }
             default -> {
                 return Ahead.NOT_NOW; //WAIT (woken when there is room), or CLOSED
@@ -480,12 +502,13 @@ final class WaitingBlocks {
     /** An attempt over LeiosFetch on the main connection; its EB request's credit is reserved. */
     private void fetchOnMain(WaitingBlock waiting, EbAnnouncementCache.Announced parent, long ebBytes, boolean ahead) {
         Attempt attempt = begin(waiting, ahead, false);
+        attempt.ebBytes = ebBytes;
         LeiosFetchEndorserBlocks.Credit ebCredit = new LeiosFetchEndorserBlocks.Credit(queue, ebBytes);
         CompletableFuture<LeiosFetchEndorserBlocks.Resolved> result;
         try {
             result = main.fetch(waiting.block, parent, ebCredit, txsCredits(attempt), isolated && !ahead,
                     () -> wanted(attempt));
-        } catch (RuntimeException e) {
+        } catch (Throwable e) { //any exceptional exit gives the credit back
             ebCredit.used();
             result = CompletableFuture.failedFuture(e);
         }
@@ -533,14 +556,18 @@ final class WaitingBlocks {
             if (attempt.txsGrant.isDone())
                 continue;
             DeliveryQueue.Grant grant = waiting == front ? queue.reserveFront(attempt.txsBytes)
-                    : queue.reservePrefetch(attempt.txsBytes, txsRoom, () -> loop.execute(this::grantTxs));
+                    : queue.reservePrefetch(attempt.txsBytes, attempt.ebBytes, txsRoom,
+                    () -> loop.execute(this::grantTxs));
             switch (grant) {
                 case GRANTED -> attempt.txsGrant.complete(new LeiosFetchEndorserBlocks.Credit(queue,
                         attempt.txsBytes));
                 case CLOSED -> attempt.txsGrant.completeExceptionally(
                         new CancellationException("The start was stopped"));
+                case TOO_LARGE -> {
+                    //beside its own EB it can never fit ahead: granted at the front; it waits for no room
+                }
                 default -> {
-                    return; //WAIT, or TOO_LARGE (granted at the front): the later ones wait behind it
+                    return; //WAIT: the later ones wait behind it
                 }
             }
         }
@@ -550,7 +577,9 @@ final class WaitingBlocks {
     /** D4c, or a parent this start never read: the front completes over the side connection, off the loop. */
     private void sideAttempt(WaitingBlock waiting) {
         Attempt attempt = begin(waiting, false, true);
-        AttemptDeadline deadline = new AttemptDeadline(waiting.deadlineNanos, cancelled);
+        //ends with the start, or as soon as this attempt is given up (a skip, a halt, a retire)
+        AttemptDeadline deadline = new AttemptDeadline(waiting.deadlineNanos,
+                CompletableFuture.anyOf(cancelled, attempt.givenUp));
         int ownTransactions = waiting.block.getTransactionBodies() != null
                 ? waiting.block.getTransactionBodies().size() : 0;
         SIDE.execute(() -> {
@@ -593,6 +622,8 @@ final class WaitingBlocks {
                 decided(waiting);
             else if (waiting == front)
                 expire(waiting); //the deadline beat the result: the timer may not have run yet
+            else
+                to(waiting, WaitingBlock.Fetch.QUEUED, null); //not committed ahead: fetched again later
             return;
         }
         String reason = reasonOf(failure);

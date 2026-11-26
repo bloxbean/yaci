@@ -365,8 +365,9 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
         if (!forwarding)
             return;
         String cbor = block.getCbor(); //the block's bytes when YaciConfig.returnBlockCbor is on
+        Exception cause = e instanceof DeliveryQueue.AdmittedBlockFailure failure ? failure.listenerException() : e;
         listener.onParsingError(new BlockParseRuntimeException(block.getHeader().getHeaderBody().getBlockNumber(),
-                cbor != null ? HexUtil.decodeHexString(cbor) : null, e));
+                cbor != null ? HexUtil.decodeHexString(cbor) : null, cause));
     }
 
     private void runMarker(Runnable marker) {

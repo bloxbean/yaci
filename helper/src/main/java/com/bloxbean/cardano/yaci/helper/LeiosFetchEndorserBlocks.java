@@ -97,7 +97,7 @@ final class LeiosFetchEndorserBlocks {
                     .thenApplyAsync(raw -> check(raw, announcement), CPU)
                     .thenComposeAsync(entries -> transactions(agent, certifying, ref, point, entries, txsCredits,
                             oneAtATime, mayWrite, loop), loop);
-        } catch (RuntimeException e) { //thrown before any stage was attached
+        } catch (Throwable e) { //thrown before any stage was attached
             result = CompletableFuture.failedFuture(e);
         }
         return result.whenComplete((resolved, failure) -> ebCredit.used()); //the references go with the attempt
@@ -118,7 +118,7 @@ final class LeiosFetchEndorserBlocks {
             try {
                 mapped = batches(agent, point, entries, batches, credit, oneAtATime, mayWrite, loop)
                         .thenApplyAsync(txs -> map(certifying, ref, txs, credit), CPU);
-            } catch (RuntimeException e) {
+            } catch (Throwable e) { //the credit is dropped below, also for an Error
                 mapped = CompletableFuture.failedFuture(e);
             }
             return mapped.whenComplete((resolved, failure) -> {
@@ -137,11 +137,14 @@ final class LeiosFetchEndorserBlocks {
         if (!wanted.getAsBoolean())
             return CompletableFuture.failedFuture(new CancellationException("The attempt was given up"));
         credit.requests(1);
+        boolean accepted = false;
         try {
-            return request.get();
-        } catch (RuntimeException e) {
-            credit.settled(); //not accepted: never counted
-            throw e;
+            CompletableFuture<T> reply = request.get();
+            accepted = true;
+            return reply;
+        } finally {
+            if (!accepted)
+                credit.settled(); //not accepted (any throwable): it holds nothing
         }
     }
 
@@ -172,13 +175,13 @@ final class LeiosFetchEndorserBlocks {
             if (!mayWrite.getAsBoolean())
                 return CompletableFuture.failedFuture(new CancellationException("The attempt was given up"));
             credit.requests(requests.size());
-            List<CompletableFuture<LeiosRawCbor>> replies;
+            List<CompletableFuture<LeiosRawCbor>> replies = null;
             try {
                 replies = agent.fetchBlockTxs(point, requests, bytes -> credit.settled(), mayWrite);
-            } catch (RuntimeException e) {
-                for (int i = 0; i < requests.size(); i++)
-                    credit.settled(); //not accepted: never counted
-                throw e;
+            } finally {
+                if (replies == null)
+                    for (int i = 0; i < requests.size(); i++)
+                        credit.settled(); //not accepted (any throwable): they hold nothing
             }
             for (int i = 0; i < batches.size(); i++) {
                 int[] batch = batches.get(i);

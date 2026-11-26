@@ -73,7 +73,7 @@ record RangeSettings(int securityParameter, int windowBlocks, long windowBytes, 
         } catch (ArithmeticException e) {
             throw new IllegalArgumentException("securityParameter and windowBytes are too large", e);
         }
-        long windowPart = budget - budget / 100 * prefetchBudgetPercent;
+        long windowPart = budget - DeliveryQueue.prefetchPart(budget, prefetchBudgetPercent);
         if (budget <= 0 || windowPart < needed)
             throw new IllegalArgumentException("The window part of deliveryBudgetBytes (" + windowPart + " of "
                     + budget + ", with prefetchBudgetPercent " + prefetchBudgetPercent + ") must be at least "

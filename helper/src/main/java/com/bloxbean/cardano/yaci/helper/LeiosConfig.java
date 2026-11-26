@@ -149,8 +149,9 @@ public class LeiosConfig {
      * requests and transaction stages ahead of the delivery queue's front and completed blocks' EB transactions until
      * they are delivered. The rest is for windows, headers and anchors; neither part takes the other's room. 0: no EB
      * is fetched ahead, and windows are unaffected. An EB larger than the whole part is fetched when its block reaches
-     * the front, whose own fetch is always admitted. Default 50: an even split, the share of the fastest build in the
-     * phase 3 interleaved runs on the public Musashi relay.
+     * the front, whose own fetch is always admitted. The window part must still hold the headers a range holds and one
+     * window, so 100 is refused. Default 50: an even split, the share of the fastest build in the phase 3 interleaved
+     * runs on the public Musashi relay.
      */
     @Builder.Default
     private int prefetchBudgetPercent = 50;

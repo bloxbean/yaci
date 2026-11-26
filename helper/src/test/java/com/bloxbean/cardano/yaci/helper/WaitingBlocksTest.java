@@ -263,6 +263,49 @@ class WaitingBlocksTest {
     }
 
     @Test
+    void aStopFromInsideD4csSyncHaltedLetsNoTrailingDisconnectThrough() throws Exception {
+        RangeTestBlock stranger = RangeTestBlock.babbage(1, 1, "00".repeat(32), 500, 0);
+        java.util.concurrent.atomic.AtomicBoolean wrong = new java.util.concurrent.atomic.AtomicBoolean();
+        peer.rangeHook = (connection, number, path) -> number == 1 && wrong.compareAndSet(false, true)
+                ? new FakeRangePeer.Reply(List.of(stranger), FakeRangePeer.Ending.BATCH_DONE) //the `to` anchor: D4c
+                : new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
+        listener.onCall = call -> {
+            if (call.equals("unavailable SYNC_HALTED"))
+                sync.stop();
+        };
+        start(LeiosConfig.builder(), StartConnection.Timings.DEFAULT); //strict: 10026 halts on today's path
+
+        sync.fetch(c.get(0).point(), c.get(1).point());
+        waitUntil(() -> listener.calls.contains("unavailable SYNC_HALTED"), 20_000);
+        Thread.sleep(1_500);
+
+        assertThat(sync.d4cRanges()).as("halted on D4c's direct path").isEqualTo(1);
+        assertThat(listener.calls).as("raw (Codex F32)").last().isEqualTo("unavailable SYNC_HALTED");
+    }
+
+    @Test
+    void whenThePolicyGivesUpAfterEveryBlockThroughToWasQueuedTheRangeStillEndsWithBatchDone() throws Exception {
+        List<RangeTestBlock> chain = WindowedRangeTest.chain(10);
+        peer.select(chain);
+        peer.rangeHook = (connection, number, path) -> number > 1 && path.contains(chain.get(9))
+                ? new FakeRangePeer.Reply(path, FakeRangePeer.Ending.CLOSE) //the last window, then a close: no BatchDone
+                : new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
+                LeiosConfig.builder().oneConnection(true).securityParameter(3).windowBlocks(4).build(),
+                NodeClientConfig.builder().autoReconnect(false).build(), 1_500, 200);
+        sync.start(listener);
+
+        sync.fetch(chain.get(0).point(), chain.get(9).point());
+        waitUntil(() -> !sync.isRunning(), 20_000);
+        Thread.sleep(500);
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(WindowedRangeTest.batch(chain));
+        assertThat(listener.calls.subList(listener.calls.size() - 2, listener.calls.size()))
+                .as("the range's end before the trailing disconnect (Codex F33)").containsExactly("batchDone",
+                        "disconnect");
+    }
+
+    @Test
     void aStalledChainSyncReplyIsReplacedPrivately() throws Exception {
         List<RangeTestBlock> chain = WindowedRangeTest.chain(10);
         peer.select(chain);

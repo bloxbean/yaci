@@ -182,9 +182,19 @@ final class DeliveryQueue implements BlockChainDataListener {
             throw new IllegalArgumentException("A delivery budget of " + budget + " with a prefetch part of "
                     + prefetchPercent + "%");
         this.listener = listener;
-        this.prefetchBudget = budget / 100 * prefetchPercent;
+        this.prefetchBudget = prefetchPart(budget, prefetchPercent);
         this.windowBudget = budget - prefetchBudget;
         this.gate = Gate.of(listener);
+    }
+
+    /** The prefetch part of {@code budget}: {@code percent} of it, rounded down once, overflow-safe. */
+    static long prefetchPart(long budget, int percent) {
+        return budget / 100 * percent + budget % 100 * percent / 100;
+    }
+
+    /** False at a share of 0: nothing is ever fetched ahead, so there is nothing to look for. */
+    boolean prefetches() {
+        return prefetchBudget > 0;
     }
 
     // ---- a windowed range's callbacks, with the facts the listener interface has no room for ----
@@ -287,9 +297,17 @@ final class DeliveryQueue implements BlockChainDataListener {
      * when it reaches the front. Released with {@link #releasePrefetch}.
      */
     synchronized Grant reservePrefetch(long bytes, Object owner, Runnable whenRoom) {
+        return reservePrefetch(bytes, 0, owner, whenRoom);
+    }
+
+    /**
+     * As {@link #reservePrefetch(long, Object, Runnable)} for a stage whose own earlier stage holds {@code held} of the
+     * part until this one ends: {@code TOO_LARGE} if both cannot fit the whole part, as no release could admit it.
+     */
+    synchronized Grant reservePrefetch(long bytes, long held, Object owner, Runnable whenRoom) {
         if (closure != Closure.OPEN)
             return Grant.CLOSED;
-        if (bytes > prefetchBudget)
+        if (bytes > prefetchBudget - Math.min(held, prefetchBudget))
             return Grant.TOO_LARGE;
         if (fitsPrefetch(bytes)) {
             prefetchCharged = Math.addExact(prefetchCharged, bytes);
@@ -660,11 +678,18 @@ final class DeliveryQueue implements BlockChainDataListener {
      */
     private void enqueue(Kind kind, long bytes, boolean passesRetirement, Object ends, boolean atOnce,
                          Runnable callback) {
+        enqueue(kind, bytes, passesRetirement, ends, atOnce, false, callback);
+    }
+
+    /** {@code haltReport}: a {@code SYNC_HALTED} report; delivered directly, it records the halt as it is admitted. */
+    private void enqueue(Kind kind, long bytes, boolean passesRetirement, Object ends, boolean atOnce,
+                         boolean haltReport, Runnable callback) {
         Entry now;
         synchronized (this) {
             if (closure != Closure.OPEN && (!passesRetirement || wasHalted))
                 return; //stopped, replaced or halted: nothing new enters (I-Stop); after a halt, not even a close
             if (atOnce || direct) { //a start-up notification, or D4c: at once, on this thread, as today
+                wasHalted |= haltReport && direct;
                 now = new Entry(Long.MAX_VALUE, kind, bytes, passesRetirement, ends, callback, null);
             } else {
                 entries.add(new Entry(nextSeq++, kind, bytes, passesRetirement, ends, callback, null));
@@ -883,6 +908,24 @@ final class DeliveryQueue implements BlockChainDataListener {
         }
     }
 
+    /**
+     * A block's listener exception on D4c's direct path, thrown out of the admitted delivery: the range's publisher
+     * reports it as that block's {@code onParsingError}, with its bytes ({@link #admittedBlockFailed}). Any other
+     * exception was thrown before a callback was admitted, and is reported in order, as any callback.
+     */
+    static final class AdmittedBlockFailure extends RuntimeException {
+        private final Exception listenerException;
+
+        AdmittedBlockFailure(Exception cause) {
+            super(cause);
+            this.listenerException = cause;
+        }
+
+        Exception listenerException() {
+            return listenerException;
+        }
+    }
+
     /** D4c's direct path and any listener without the explicit methods: at once if admitted, exceptions propagate. */
     private void direct(Runnable callback, Runnable queued) {
         boolean deliverNow;
@@ -891,10 +934,15 @@ final class DeliveryQueue implements BlockChainDataListener {
                 return;
             deliverNow = direct;
         }
-        if (deliverNow)
-            callback.run(); //the range's publisher reports a block's exception with its bytes, as today
-        else
+        if (!deliverNow) {
             queued.run();
+            return;
+        }
+        try {
+            callback.run();
+        } catch (Exception e) { //checked too: a listener may throw one undeclared
+            throw new AdmittedBlockFailure(e);
+        }
     }
 
     // ---- BlockChainDataListener: every callback is an entry ----
@@ -925,9 +973,14 @@ final class DeliveryQueue implements BlockChainDataListener {
         marker(Kind.MARKER, e.getBlockCbor() != null ? e.getBlockCbor().length : 0, () -> listener.onParsingError(e));
     }
 
+    /**
+     * A {@code SYNC_HALTED} report delivered directly (D4c) records the halt in the same step that admits it, before
+     * the listener runs: a {@code stop()} from inside that callback then lets no close's {@code onDisconnect} through.
+     */
     @Override
     public void onEndorserBlockUnavailable(EndorserBlockUnavailableEvent event) {
-        marker(Kind.MARKER, 0, () -> listener.onEndorserBlockUnavailable(event));
+        boolean halt = event.getOutcome() == EndorserBlockUnavailableEvent.Outcome.SYNC_HALTED;
+        enqueue(Kind.MARKER, 0, false, null, false, halt, callback(() -> listener.onEndorserBlockUnavailable(event)));
     }
 
     @Override

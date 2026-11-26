@@ -144,7 +144,8 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
         long started = System.nanoTime();
         EbAnnouncementCache.Announced parent = cache.get(header.getPrevHash());
         if (parent == null) {
-            deadline.checkLive("before a parent lookup"); //a stopped start opens no connection
+            deadline.checkLive("before a parent lookup"); //a stopped start or a given-up attempt opens no connection
+            deadline.check("before a parent lookup");
             parent = parentLookup.find(header.getPrevHash(), header.getSlot(), knownParent, deadline);
             cache.put(header.getPrevHash(), parent.slot(), parent.announcement());
             timings.parentLookupNanos = System.nanoTime() - started;
@@ -296,7 +297,7 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
         return side.get();
     }
 
-    private Side sideFor(AttemptDeadline deadline, Timings timings) {
+    private Side sideFor(AttemptDeadline deadline, Timings timings) throws java.util.concurrent.TimeoutException {
         long magic = mainMagic.getAsLong();
         PeerAddress address = peer.get();
         Side current = side.get();
@@ -313,7 +314,8 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
             }
         }
         if (current == null) {
-            deadline.checkLive("before opening a side connection"); //a stopped start opens no connection
+            deadline.checkLive("before opening a side connection"); //a stopped start or a given-up attempt opens none
+            deadline.check("before opening a side connection");
             current = new Side(address, magic, deadline.remainingMillis());
             side.set(current);
             current.start();

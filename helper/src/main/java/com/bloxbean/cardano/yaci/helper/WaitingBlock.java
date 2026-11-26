@@ -50,6 +50,8 @@ final class WaitingBlock {
     WaitingBlocks.Attempt attempt;
     /** {@code RETRY_PAUSE}: cancels the pause's timer (null otherwise). */
     Runnable cancelPause;
+    /** Its EB can never be fetched ahead (too large for the prefetch part, or no parent read): only at the front. */
+    boolean frontOnly;
     /** Attempts counted at the front, as {@code CompleteBlockAssembler} counts them. */
     int attempts;
     String lastReason = "the budget ran out";

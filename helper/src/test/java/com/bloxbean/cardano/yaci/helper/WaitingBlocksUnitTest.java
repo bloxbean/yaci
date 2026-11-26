@@ -371,6 +371,7 @@ class WaitingBlocksUnitTest {
         AtomicInteger ended = new AtomicInteger();
 
         onLoop(() -> waiting.policyGaveUp(ended::incrementAndGet));
+        main.fetches.forEach(Fetch::succeed); //late results ahead: they only release credit (Codex F36)
         Thread.sleep(200);
         assertThat(ended.get()).as("both waiting blocks are still ahead of the listener (F19, C19)").isZero();
         listener.release.countDown();

@@ -348,6 +348,67 @@ class DeliveryQueueTest {
         assertThat(sync.d4cRanges()).isEqualTo(1);
     }
 
+    /** D4c from 7 (10 in 9's place), then the D4c request's connection closes right after block 12. */
+    private FakeRangePeer.RangeHook d4cThenCloseAfter12(List<RangeTestBlock> c) {
+        AtomicBoolean wrong = new AtomicBoolean();
+        AtomicBoolean closed = new AtomicBoolean();
+        return (connection, number, path) -> {
+            if (path.contains(c.get(8)) && wrong.compareAndSet(false, true)) {
+                List<RangeTestBlock> served = new ArrayList<>(path.subList(0, path.indexOf(c.get(8))));
+                served.add(c.get(9));
+                return new FakeRangePeer.Reply(served, FakeRangePeer.Ending.BATCH_DONE);
+            }
+            if (connection == 2 && path.contains(c.get(12)) && closed.compareAndSet(false, true))
+                return new FakeRangePeer.Reply(path.subList(0, path.indexOf(c.get(12)) + 1),
+                        FakeRangePeer.Ending.CLOSE);
+            return new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
+        };
+    }
+
+    @Test
+    void onD4cABlockWhoseListenerThrewIsNotDeliveredAgainAfterAReconnect() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(20);
+        peer.select(c);
+        peer.rangeHook = d4cThenCloseAfter12(c);
+        listener.throwOnBlock = c.get(12).hash();
+        listener.throwOnce = true; //a replay would not throw again, but would show twice
+        sync = windowed(LeiosConfig.builder().securityParameter(3).windowBlocks(4));
+        sync.start(listener);
+
+        sync.fetch(c.get(0).point(), c.get(19).point());
+        waitUntil(listener::ended, 20_000);
+
+        assertThat(sync.d4cRanges()).isEqualTo(1);
+        assertThat(listener.count("block " + c.get(12).hash())).as("C22: not replayed").isEqualTo(1);
+        List<String> calls = listener.withoutDisconnects();
+        assertThat(calls.get(calls.indexOf("block " + c.get(12).hash()) + 1)).isEqualTo("parsingError");
+        assertThat(calls).last().isEqualTo("batchDone");
+    }
+
+    @Test
+    void onD4cAListenerThatStopsAndThrowsStillGetsItsParsingError() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(20);
+        peer.select(c);
+        peer.rangeHook = d4cThenCloseAfter12(c);
+        listener.throwOnBlock = c.get(12).hash();
+        listener.onCall = call -> {
+            if (call.equals("block " + c.get(12).hash()))
+                sync.stop(); //then throws: the error is part of the admitted block
+        };
+        sync = windowed(LeiosConfig.builder().securityParameter(3).windowBlocks(4));
+        sync.start(listener);
+
+        sync.fetch(c.get(0).point(), c.get(19).point());
+        waitUntil(() -> listener.calls.contains("parsingError"), 20_000);
+        Thread.sleep(500);
+
+        List<String> calls = listener.calls;
+        int failed = calls.indexOf("block " + c.get(12).hash());
+        assertThat(calls.subList(failed + 1, calls.size())).as("C22: after the stop, only its error and the close")
+                .containsExactly("parsingError", "disconnect");
+        assertThat(listener.parsingErrors.get(0).getBlockCbor()).as("with its bytes").isNotNull();
+    }
+
     // ---- review round 6 ----
 
     @Test

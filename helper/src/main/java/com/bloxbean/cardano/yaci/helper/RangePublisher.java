@@ -80,13 +80,20 @@ final class RangePublisher {
         exposeBatchStarted();
         if (retired.getAsBoolean())
             return; //stopped from inside batchStarted
-        lastQueued = block.header(); //admitted: a continuation never delivers it again, also if its listener throws
+        lastQueued = block.header(); //a continuation never delivers it again, also if it fails below
         try {
             delivery.block(block); //with its bytes: kept for its onParsingError
-        } catch (Exception e) { //checked too: a listener may throw one undeclared (today's direct path, D4c)
-            log.error("Error in delivering block {}", block.header().point(), e);
+        } catch (DeliveryQueue.AdmittedBlockFailure e) { //its listener threw, inside the admitted delivery (D4c)
+            log.error("Error in delivering block {}", block.header().point(), e.listenerException());
             try {
-                delivery.blockFailed(block.parsingError(e)); //part of the admitted block: even if that callback stopped
+                delivery.blockFailed(block.parsingError(e.listenerException())); //part of that block: passes a stop inside it
+            } catch (Exception again) {
+                markerFailure.accept(again);
+            }
+        } catch (Exception e) { //preparing it failed (checked too): no callback of it was admitted
+            log.error("Error in preparing block {}", block.header().point(), e);
+            try {
+                delivery.parsingError(block.parsingError(e)); //ordered, admitted as any callback
             } catch (Exception again) {
                 markerFailure.accept(again);
             }
