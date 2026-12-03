@@ -22,7 +22,10 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
     // The state leaves Propose only when the write completes (Agent.sendNextMessage), and Session.handshake() polls
     // every 100 ms: a write still queued on a busy event loop must not be proposed again, or the peer gets a second
     // ProposedVersions after the handshake and closes the connection (UnknownMiniProtocol 0).
-    private volatile boolean proposalSent;
+    // Kept per connection, not as a flag: on a reconnect the agents are reset before the new channel is attached, and
+    // a poll in between (the old session's handshake loop keeps polling while it waits for the reconnect) would mark
+    // a proposal that writeMessage then drops for want of a live channel, leaving the new connection with none.
+    private volatile Channel proposedOn;
     private boolean suppressConnectionInfoLog = false;
 
     private ProposedVersions proposedVersions;
@@ -41,14 +44,26 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
         return 0;
     }
 
+    /**
+     * Holds the agent's lock, which {@link #setChannel} also takes, while the next message is built and handed to its
+     * channel: the proposal is then written to the very connection it was recorded for.
+     */
+    @Override
+    public synchronized void sendNextMessage() {
+        super.sendNextMessage();
+    }
+
     @Override
     public Message buildNextMessage() {
         switch ((HandshkeState)currentState) {
-            case Propose:
-                if (proposalSent)
+            case Propose: {
+                // Only on a live connection, and once per connection.
+                Channel channel = getChannel();
+                if (channel == null || !channel.isActive() || channel == proposedOn)
                     return null;
-                proposalSent = true;
+                proposedOn = channel;
                 return new ProposedVersions(versionTable);
+            }
             case Confirm:
                 return prepareConfirmMessage();
             default:
@@ -199,7 +214,7 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
     }
 
     public void reset() {
-        proposalSent = false;
+        proposedOn = null;
         if (isAppOnly()) {
             handshakeFinished = false;
             setProtocolVersion(null);
