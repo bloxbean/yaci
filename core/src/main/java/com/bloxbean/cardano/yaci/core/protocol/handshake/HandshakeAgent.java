@@ -19,6 +19,10 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
     private final VersionTable versionTable;
     // The protocol state reaches Done before processResponse validates the peer.
     private volatile boolean handshakeFinished;
+    // The state leaves Propose only when the write completes (Agent.sendNextMessage), and Session.handshake() polls
+    // every 100 ms: a write still queued on a busy event loop must not be proposed again, or the peer gets a second
+    // ProposedVersions after the handshake and closes the connection (UnknownMiniProtocol 0).
+    private volatile boolean proposalSent;
     private boolean suppressConnectionInfoLog = false;
 
     private ProposedVersions proposedVersions;
@@ -41,7 +45,10 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
     public Message buildNextMessage() {
         switch ((HandshkeState)currentState) {
             case Propose:
-                return new ProposedVersions(versionTable); //TODO
+                if (proposalSent)
+                    return null;
+                proposalSent = true;
+                return new ProposedVersions(versionTable);
             case Confirm:
                 return prepareConfirmMessage();
             default:
@@ -192,6 +199,7 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
     }
 
     public void reset() {
+        proposalSent = false;
         if (isAppOnly()) {
             handshakeFinished = false;
             setProtocolVersion(null);
