@@ -57,6 +57,9 @@ public enum TransactionOutputSerializer implements Serializer<TransactionOutput>
         Array datumOptionsItem = (Array) ouptutItem.get(new UnsignedInteger(2));
         if (datumOptionsItem != null) {
             List<DataItem> datumOptionsList = datumOptionsItem.getDataItems();
+            // An indefinite-length array is decoded with its closing BREAK as the last item
+            if (!datumOptionsList.isEmpty() && Special.BREAK.equals(datumOptionsList.get(datumOptionsList.size() - 1)))
+                datumOptionsList = datumOptionsList.subList(0, datumOptionsList.size() - 1);
             if (datumOptionsList.size() != 2)
                 throw new CborRuntimeException("Invalid size for datum_options : " + datumOptionsList.size());
 
