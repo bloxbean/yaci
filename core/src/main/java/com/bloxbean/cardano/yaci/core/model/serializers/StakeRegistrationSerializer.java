@@ -1,5 +1,7 @@
 package com.bloxbean.cardano.yaci.core.model.serializers;
 
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
+
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.DataItem;
 import co.nstant.in.cbor.model.UnsignedInteger;
@@ -17,7 +19,7 @@ public enum StakeRegistrationSerializer implements Serializer<StakeRegistration>
     public StakeRegistration deserializeDI(DataItem stRegArrayDI) throws CborRuntimeException {
         Array stRegArray = (Array) stRegArrayDI;
 
-        List<DataItem> dataItemList = stRegArray.getDataItems();
+        List<DataItem> dataItemList = CborSerializationUtil.arrayItems(stRegArray);
         if (dataItemList == null || dataItemList.size() != 2) {
             throw new CborRuntimeException("StakeRegistration deserialization failed. Invalid number of DataItem(s) : "
                     + (dataItemList != null ? String.valueOf(dataItemList.size()) : null));

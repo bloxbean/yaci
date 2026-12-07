@@ -55,7 +55,7 @@ public class StakeCredential {
     }
 
     public static StakeCredential deserialize(Array stakeCredArray)  {
-        List<DataItem> dataItemList = stakeCredArray.getDataItems();
+        List<DataItem> dataItemList = CborSerializationUtil.arrayItems(stakeCredArray);
         if (dataItemList == null || dataItemList.size() != 2)
             throw new CborRuntimeException("StakeCredential deserialization failed. Invalid number of DataItem(s) : "
                     + (dataItemList != null ? String.valueOf(dataItemList.size()) : null));

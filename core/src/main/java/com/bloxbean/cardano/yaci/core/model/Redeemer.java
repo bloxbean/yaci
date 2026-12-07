@@ -23,7 +23,7 @@ public class Redeemer {
     private String cbor;
 
     public static Redeemer deserializePreConway(Array redeemerDI) {
-        List<DataItem> redeemerDIList = redeemerDI.getDataItems();
+        List<DataItem> redeemerDIList = CborSerializationUtil.arrayItems(redeemerDI);
         if (redeemerDIList == null || redeemerDIList.size() != 4) {
             throw new CborRuntimeException(
                     "Redeemer deserialization error. Invalid no of DataItems");
@@ -39,8 +39,8 @@ public class Redeemer {
 
     @SneakyThrows
     public static Redeemer deserialize(Array keyDI, Array valueDI) { //Conway era
-        List<DataItem> keyDIList = keyDI.getDataItems();
-        List<DataItem> valueDIList = valueDI.getDataItems();
+        List<DataItem> keyDIList = CborSerializationUtil.arrayItems(keyDI);
+        List<DataItem> valueDIList = CborSerializationUtil.arrayItems(valueDI);
 
         if (keyDIList == null || keyDIList.size() != 2) {
             throw new CborRuntimeException(

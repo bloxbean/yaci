@@ -177,7 +177,7 @@ public enum WitnessesSerializer implements Serializer<Witnesses> {
     }
 
     private BootstrapWitness deserializeBootstrapWitness(Array bootstrapWitnessDI) {
-        List<DataItem> dataItemList = bootstrapWitnessDI.getDataItems();
+        List<DataItem> dataItemList = CborSerializationUtil.arrayItems(bootstrapWitnessDI);
         if (dataItemList == null || dataItemList.size() != 4)
             throw new CborRuntimeException("BootstrapWitness deserialization error. Invalid no of DataItem");
 
@@ -195,7 +195,7 @@ public enum WitnessesSerializer implements Serializer<Witnesses> {
     }
 
     private VkeyWitness deserializeVkWitness(Array vkWitness) {
-        List<DataItem> dataItemList = vkWitness.getDataItems();
+        List<DataItem> dataItemList = CborSerializationUtil.arrayItems(vkWitness);
         if (dataItemList == null || dataItemList.size() != 2)
             throw new CborRuntimeException("VkeyWitness deserialization error. Invalid no of DataItem");
 

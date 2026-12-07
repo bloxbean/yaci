@@ -1,5 +1,7 @@
 package com.bloxbean.cardano.yaci.core.model.serializers;
 
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
+
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.ByteString;
 import co.nstant.in.cbor.model.DataItem;
@@ -16,7 +18,7 @@ public enum StakeCredentialSerializer implements Serializer<StakeCredential> {
 
     public StakeCredential deserializeDI(DataItem stakeCredArrayDI)  {
         Array stakeCredArray = (Array) stakeCredArrayDI;
-        List<DataItem> dataItemList = stakeCredArray.getDataItems();
+        List<DataItem> dataItemList = CborSerializationUtil.arrayItems(stakeCredArray);
         if (dataItemList == null || dataItemList.size() != 2)
             throw new CborRuntimeException("StakeCredential deserialization failed. Invalid number of DataItem(s) : "
                     + (dataItemList != null ? String.valueOf(dataItemList.size()) : null));
