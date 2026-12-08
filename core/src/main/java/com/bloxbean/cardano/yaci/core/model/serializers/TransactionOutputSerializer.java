@@ -56,10 +56,7 @@ public enum TransactionOutputSerializer implements Serializer<TransactionOutput>
         String inlineDatum = null;
         Array datumOptionsItem = (Array) ouptutItem.get(new UnsignedInteger(2));
         if (datumOptionsItem != null) {
-            List<DataItem> datumOptionsList = datumOptionsItem.getDataItems();
-            // An indefinite-length array is decoded with its closing BREAK as the last item
-            if (!datumOptionsList.isEmpty() && Special.BREAK.equals(datumOptionsList.get(datumOptionsList.size() - 1)))
-                datumOptionsList = datumOptionsList.subList(0, datumOptionsList.size() - 1);
+            List<DataItem> datumOptionsList = CborSerializationUtil.arrayItems(datumOptionsItem);
             if (datumOptionsList.size() != 2)
                 throw new CborRuntimeException("Invalid size for datum_options : " + datumOptionsList.size());
 
@@ -84,7 +81,7 @@ public enum TransactionOutputSerializer implements Serializer<TransactionOutput>
     }
 
     private TransactionOutput deserializeAlonzo(Array ouptutItem)  {
-        List<DataItem> items = ouptutItem.getDataItems();
+        List<DataItem> items = CborSerializationUtil.arrayItems(ouptutItem);
         TransactionOutput.TransactionOutputBuilder outputBuilder = TransactionOutput.builder();
 
         if(items == null || (items.size() != 2 && items.size() != 3)) {

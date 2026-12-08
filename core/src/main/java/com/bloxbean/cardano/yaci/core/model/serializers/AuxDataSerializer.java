@@ -75,7 +75,7 @@ public enum AuxDataSerializer implements Serializer<AuxData> {
                     //plutus_v1_script
                     if (plutusV1ScriptsValueDI != null) {
                         Array plutusV1ScriptsArray = (Array) plutusV1ScriptsValueDI;
-                        plutusV1scripts = plutusV1ScriptsArray.getDataItems()
+                        plutusV1scripts = CborSerializationUtil.arrayItems(plutusV1ScriptsArray)
                                 .stream()
                                 .map(plutusV1ScriptDI -> new PlutusScript(PlutusScriptType.PlutusScriptV1, toHex(plutusV1ScriptDI)))
                                 .collect(Collectors.toList());
@@ -84,7 +84,7 @@ public enum AuxDataSerializer implements Serializer<AuxData> {
                     //plutus_v2_script
                     if (plutusV2ScriptsValueDI != null) {
                         Array plutusV2ScriptsArray = (Array) plutusV2ScriptsValueDI;
-                        plutusV2scripts = plutusV2ScriptsArray.getDataItems()
+                        plutusV2scripts = CborSerializationUtil.arrayItems(plutusV2ScriptsArray)
                                 .stream()
                                 .map(plutusV2ScriptDI -> new PlutusScript(PlutusScriptType.PlutusScriptV2, toHex(plutusV2ScriptDI)))
                                 .collect(Collectors.toList());
@@ -93,7 +93,7 @@ public enum AuxDataSerializer implements Serializer<AuxData> {
                     //plutus_v3_script
                     if (plutusV3ScriptsValueDI != null) {
                         Array plutusV3ScriptsArray = (Array) plutusV3ScriptsValueDI;
-                        plutusV3scripts = plutusV3ScriptsArray.getDataItems()
+                        plutusV3scripts = CborSerializationUtil.arrayItems(plutusV3ScriptsArray)
                                 .stream()
                                 .map(plutusV3ScriptDI -> new PlutusScript(PlutusScriptType.PlutusScriptV3, toHex(plutusV3ScriptDI)))
                                 .collect(Collectors.toList());
@@ -110,7 +110,8 @@ public enum AuxDataSerializer implements Serializer<AuxData> {
                 metadata = auxiliaryData.getMetadata();
 
                 Array auxiliaryScriptsArray = (Array)auxDIList.get(1);
-                if (auxiliaryScriptsArray != null && auxiliaryScriptsArray.getDataItems().size() > 0) {
+                if (auxiliaryScriptsArray != null
+                        && !CborSerializationUtil.arrayItems(auxiliaryScriptsArray).isEmpty()) {
                     nativeScripts = new ArrayList<>();
                     for (DataItem auxScriptDI : auxiliaryScriptsArray.getDataItems()) {
                         if (auxScriptDI == SimpleValue.BREAK)

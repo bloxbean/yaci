@@ -7,6 +7,7 @@ import co.nstant.in.cbor.model.DataItem;
 import co.nstant.in.cbor.model.MajorType;
 import co.nstant.in.cbor.model.Map;
 import co.nstant.in.cbor.model.Special;
+import co.nstant.in.cbor.model.SimpleValue;
 import co.nstant.in.cbor.model.UnsignedInteger;
 import com.bloxbean.cardano.client.exception.CborDeserializationException;
 import com.bloxbean.cardano.client.metadata.cbor.CBORMetadata;
@@ -105,8 +106,8 @@ class DatumMetadataIsolationTest {
 
     @Test
     void jsonOnlyMetadataFailureRetainsCbor() {
-        // The current display converter rejects BREAK in indefinite lists; its CBOR is still valid.
-        Map metadata = new Map().put(new UnsignedInteger(1), nestedList(1, true));
+        // The display converter rejects simple values such as true inside a list; the CBOR itself is still valid.
+        Map metadata = new Map().put(new UnsignedInteger(1), new Array().add(SimpleValue.TRUE));
         AuxData result = AuxDataSerializer.INSTANCE.deserializeDI(metadata);
         assertThat(result.getMetadataCbor()).isNotEmpty();
         assertThat(result.getMetadataJson()).isNull();

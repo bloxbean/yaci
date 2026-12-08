@@ -28,7 +28,7 @@ public enum BlockHeaderSerializer implements Serializer<BlockHeader> {
 
     public BlockHeader getBlockHeaderFromHeaderArray(Array headerArray) {
         //Assumption: Last two header parameters are for protocol version
-        List<DataItem> headerBodyArr = ((Array) headerArray.getDataItems().get(0)).getDataItems();
+        List<DataItem> headerBodyArr = CborSerializationUtil.arrayItems((Array) headerArray.getDataItems().get(0));
         DataItem protoVersionDI = headerBodyArr.get(headerBodyArr.size() - 1);
 
         if (protoVersionDI.getMajorType() == MajorType.UNSIGNED_INTEGER) { //pre Babbage

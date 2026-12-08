@@ -29,7 +29,7 @@ public enum PoolRegistrationSerializer implements Serializer<PoolRegistration> {
     public PoolRegistration deserializeDI(DataItem di) {
         Array poolRegistrationArr = (Array) di;
 
-        List<DataItem> dataItemList = poolRegistrationArr.getDataItems();
+        List<DataItem> dataItemList = CborSerializationUtil.arrayItems(poolRegistrationArr);
         if (dataItemList == null || dataItemList.size() != 10) {
             throw new CborRuntimeException("PoolRegistration deserialization failed. Invalid number of DataItem(s) : "
                     + (dataItemList != null ? String.valueOf(dataItemList.size()) : null));

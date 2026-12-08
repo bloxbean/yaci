@@ -1,5 +1,7 @@
 package com.bloxbean.cardano.yaci.core.model.serializers;
 
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
+
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.DataItem;
 import co.nstant.in.cbor.model.UnsignedInteger;
@@ -17,7 +19,7 @@ public enum GenesisKeyDelegationSerializer implements Serializer<GenesisKeyDeleg
     @Override
     public GenesisKeyDelegation deserializeDI(DataItem di) {
         Array genesisKeyDelegationArr = (Array) di;
-        List<DataItem> dataItemList = genesisKeyDelegationArr.getDataItems();
+        List<DataItem> dataItemList = CborSerializationUtil.arrayItems(genesisKeyDelegationArr);
         if (dataItemList == null || dataItemList.size() != 4) {
             throw new CborRuntimeException("GenesisKeyDelegation deserialization failed. Invalid number of DataItem(s) : "
                     + (dataItemList != null ? String.valueOf(dataItemList.size()) : null));

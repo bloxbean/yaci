@@ -1,5 +1,7 @@
 package com.bloxbean.cardano.yaci.core.model.serializers.governance;
 
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
+
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.ByteString;
 import co.nstant.in.cbor.model.DataItem;
@@ -35,11 +37,11 @@ public enum GovActionIdSerializer implements Serializer<GovActionId> {
     @Override
     public GovActionId deserializeDI(DataItem di) {
         Array actionIdArray = (Array) di;
-        if (actionIdArray != null && actionIdArray.getDataItems().size() != 2)
+        if (actionIdArray != null && CborSerializationUtil.arrayItems(actionIdArray).size() != 2)
             throw new IllegalArgumentException("Invalid gov_action_id array. Expected 2 items. Found : "
-                    + actionIdArray.getDataItems().size());
+                    + CborSerializationUtil.arrayItems(actionIdArray).size());
 
-        List<DataItem> diList = actionIdArray.getDataItems();
+        List<DataItem> diList = CborSerializationUtil.arrayItems(actionIdArray);
         String txId = HexUtil.encodeHexString(((ByteString) diList.get(0)).getBytes());
         int govActionIndex = ((UnsignedInteger) diList.get(1)).getValue().intValue();
 

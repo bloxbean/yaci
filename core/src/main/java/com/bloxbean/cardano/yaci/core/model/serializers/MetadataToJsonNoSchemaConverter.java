@@ -6,6 +6,7 @@ import co.nstant.in.cbor.model.*;
 import com.bloxbean.cardano.client.exception.CborDeserializationException;
 import com.bloxbean.cardano.client.metadata.exception.MetadataDeSerializationException;
 import com.bloxbean.cardano.client.util.HexUtil;
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
@@ -121,7 +122,7 @@ class MetadataToJsonNoSchemaConverter {
     }
 
     private static Object processArray(Array array) {
-        List<DataItem> dataItems = array.getDataItems();
+        List<DataItem> dataItems = CborSerializationUtil.arrayItems(array);
         List resultList = new ArrayList();
         for(DataItem valueItem: dataItems) {
             Object valueObj = processValue(valueItem);

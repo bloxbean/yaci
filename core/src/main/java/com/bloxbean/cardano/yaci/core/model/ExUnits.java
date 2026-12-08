@@ -1,5 +1,7 @@
 package com.bloxbean.cardano.yaci.core.model;
 
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
+
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.DataItem;
 import co.nstant.in.cbor.model.UnsignedInteger;
@@ -29,7 +31,7 @@ public class ExUnits {
     }
 
     public static ExUnits deserialize(Array exUnitDI) {
-        List<DataItem> dataItemList = exUnitDI.getDataItems();
+        List<DataItem> dataItemList = CborSerializationUtil.arrayItems(exUnitDI);
         if (dataItemList == null || dataItemList.size() != 2)
             throw new CborRuntimeException("ExUnits deserialization error. Invalid no of DataItem");
 

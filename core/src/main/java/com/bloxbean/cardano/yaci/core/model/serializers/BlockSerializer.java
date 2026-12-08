@@ -208,18 +208,18 @@ public enum BlockSerializer implements Serializer<Block> {
         }
         blockBuilder.auxiliaryDataMap(auxDataMap);
 
-        if (blockArray.getDataItems().size() > 4) {
+        // Shelley to Mary block bodies have 4 elements; Alonzo adds invalid transactions as the 5th
+        List<DataItem> blockItems = CborSerializationUtil.arrayItems(blockArray);
+        if (blockItems.size() > 4) {
             //Invalid transactions
             java.util.List<Integer> invalidTransactions = null;
-            List<DataItem> invalidTxnDIList = ((Array) blockArray.getDataItems().get(4)).getDataItems();
+            List<DataItem> invalidTxnDIList = CborSerializationUtil.arrayItems((Array) blockItems.get(4));
             if (invalidTxnDIList.size() > 0)
                 invalidTransactions = new ArrayList<>();
             else
                 invalidTransactions = Collections.EMPTY_LIST;
 
             for (DataItem txIndexDI : invalidTxnDIList) {
-                if (txIndexDI == SimpleValue.BREAK)
-                    continue;
                 invalidTransactions.add(toInt(txIndexDI));
             }
             blockBuilder.invalidTransactions(invalidTransactions);

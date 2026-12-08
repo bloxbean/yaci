@@ -1,5 +1,7 @@
 package com.bloxbean.cardano.yaci.core.model.serializers;
 
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
+
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.ByteString;
 import co.nstant.in.cbor.model.DataItem;
@@ -17,7 +19,7 @@ public enum TransactionInputSerializer implements Serializer<TransactionInput> {
     @Override
     public TransactionInput deserializeDI(DataItem di) {
         Array inputItems = (Array)di;
-        List<DataItem> items = inputItems.getDataItems();
+        List<DataItem> items = CborSerializationUtil.arrayItems(inputItems);
 
         if(items == null || items.size() != 2) {
             throw new CborRuntimeException("TransactionInput deserialization failed. Invalid no of DataItems");

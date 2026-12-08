@@ -1,5 +1,7 @@
 package com.bloxbean.cardano.yaci.core.model.serializers;
 
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
+
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.ByteString;
 import co.nstant.in.cbor.model.DataItem;
@@ -19,7 +21,7 @@ public enum StakeDelegationSerializer implements Serializer<StakeDelegation> {
     public StakeDelegation deserializeDI(DataItem stRegArrayDI) {
         Array stRegArray = (Array) stRegArrayDI;
 
-        List<DataItem> dataItemList = stRegArray.getDataItems();
+        List<DataItem> dataItemList = CborSerializationUtil.arrayItems(stRegArray);
         if (dataItemList == null || dataItemList.size() != 3) {
             throw new CborRuntimeException("StakeDelegation deserialization failed. Invalid number of DataItem(s) : "
                     + (dataItemList != null ? String.valueOf(dataItemList.size()) : null));
