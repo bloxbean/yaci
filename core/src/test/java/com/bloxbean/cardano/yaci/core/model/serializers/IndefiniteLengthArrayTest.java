@@ -11,6 +11,7 @@ import co.nstant.in.cbor.model.UnsignedInteger;
 import com.bloxbean.cardano.client.crypto.Blake2bUtil;
 import com.bloxbean.cardano.yaci.core.model.AuxData;
 import com.bloxbean.cardano.yaci.core.model.Block;
+import com.bloxbean.cardano.yaci.core.model.BlockHeader;
 import com.bloxbean.cardano.yaci.core.model.Redeemer;
 import com.bloxbean.cardano.yaci.core.model.RedeemerTag;
 import com.bloxbean.cardano.yaci.core.model.TransactionBody;
@@ -332,12 +333,103 @@ class IndefiniteLengthArrayTest {
         }
     }
 
+    // -- block body and header ----------------------------------------------------------------------------------
+
+    private static final String MARY_BLOCK = "preprod-mary-43245.txt";
+    private static final String MARY_BLOCK_HASH = "e5e19970aa093a9cf6df9f62aa263ceccc9b06a7a8456a9a3cc3270cd980d7ab";
+
+    @Test
+    void preAlonzoBlockBodyIndefinite() throws Exception {
+        // Shelley to Mary block bodies have 4 elements, without the invalid transactions of Alonzo:
+        // [_ header, transaction bodies, witness sets, auxiliary data]
+        byte[] source = CborLoader.getHexBytes("block/" + MARY_BLOCK);
+        Array envelope = (Array) CborSerializationUtil.deserializeOne(source);
+        Array body = (Array) envelope.getDataItems().get(1);
+        assertThat(body.getDataItems()).hasSize(4);
+        body.setChunked(true);
+        body.add(Special.BREAK);
+
+        Block expected = BlockSerializer.INSTANCE.deserialize(source);
+        Block actual = BlockSerializer.INSTANCE.deserialize(CborSerializationUtil.serialize(envelope, false));
+
+        assertThat(expected.getHeader().getHeaderBody().getBlockHash()).isEqualTo(MARY_BLOCK_HASH);
+        assertThat(actual.getHeader().getHeaderBody().getBlockHash()).isEqualTo(MARY_BLOCK_HASH);
+        assertThat(actual.getTransactionBodies()).hasSize(1);
+        assertThat(actual.getInvalidTransactions()).isNull();
+        assertThat(contents(actual)).isEqualTo(contents(expected));
+    }
+
+    @Test
+    void alonzoBlockBodyIndefinite() throws Exception {
+        // [_ header, transaction bodies, witness sets, auxiliary data, [_ invalid transaction indexes]]
+        byte[] source = CborLoader.getHexBytes("block/preprod4974660.txt");
+        Array envelope = (Array) CborSerializationUtil.deserializeOne(source);
+        Array body = (Array) envelope.getDataItems().get(1);
+        assertThat(body.getDataItems()).hasSize(5);
+        body.getDataItems().set(4, toIndefinite(array(uint(0)), false));
+        body.setChunked(true);
+        body.add(Special.BREAK);
+
+        Block block = BlockSerializer.INSTANCE.deserialize(CborSerializationUtil.serialize(envelope, false));
+
+        assertThat(block.getInvalidTransactions()).containsExactly(0);
+        assertThat(block.getTransactionBodies()).isNotEmpty();
+    }
+
+    @Test
+    void preBabbageHeaderBodyIndefinite() {
+        // Before Babbage the header body has 15 elements and ends with the protocol version as two integers;
+        // from Babbage on it has 10 and ends with the protocol version as an array.
+        Array envelope = (Array) CborSerializationUtil.deserializeOne(CborLoader.getHexBytes("block/" + MARY_BLOCK));
+        Array header = (Array) ((Array) envelope.getDataItems().get(1)).getDataItems().get(0);
+        Array definite = (Array) definite(header);
+        assertThat(((Array) definite.getDataItems().get(0)).getDataItems()).hasSize(15);
+
+        Array headerBody = (Array) header.getDataItems().get(0);
+        headerBody.setChunked(true);
+        headerBody.add(Special.BREAK);
+        Array indefinite = (Array) CborSerializationUtil.deserializeOne(CborSerializationUtil.serialize(header, false));
+
+        BlockHeader expected = BlockHeaderSerializer.INSTANCE.getBlockHeaderFromHeaderArray(definite);
+        BlockHeader actual = BlockHeaderSerializer.INSTANCE.getBlockHeaderFromHeaderArray(indefinite);
+
+        assertThat(expected.getHeaderBody().getBlockHash()).isEqualTo(MARY_BLOCK_HASH);
+        assertThat(expected.getHeaderBody().getNonceVrf()).isNotNull(); // read as a pre-Babbage header
+        assertThat(actual.getHeaderBody().getNonceVrf()).isEqualTo(expected.getHeaderBody().getNonceVrf());
+        assertThat(actual.getHeaderBody().getProtocolVersion())
+                .isEqualTo(expected.getHeaderBody().getProtocolVersion());
+        assertThat(withoutHash(actual)).isEqualTo(withoutHash(expected));
+        assertThat(actual.getBodySignature()).isEqualTo(expected.getBodySignature());
+        // The block hash is the hash of the header bytes as received
+        assertThat(actual.getHeaderBody().getBlockHash()).isEqualTo(HexUtil.encodeHexString(
+                Blake2bUtil.blake2bHash256(CborSerializationUtil.serialize(header, false))));
+    }
+
+    @Test
+    void headersWithEveryArrayIndefinite() {
+        for (String name : new String[]{MARY_BLOCK, "preprod286677.txt", "preprod4974660.txt"}) {
+            Array envelope = (Array) CborSerializationUtil.deserializeOne(CborLoader.getHexBytes("block/" + name));
+            Array header = (Array) ((Array) envelope.getDataItems().get(1)).getDataItems().get(0);
+            byte[] rewritten = CborSerializationUtil.serialize(toIndefinite(definite(header), false), false);
+
+            BlockHeader expected = BlockHeaderSerializer.INSTANCE.getBlockHeaderFromHeaderArray(header);
+            BlockHeader actual = BlockHeaderSerializer.INSTANCE.getBlockHeaderFromHeaderArray(
+                    (Array) CborSerializationUtil.deserializeOne(rewritten));
+
+            assertThat(withoutHash(actual)).as(name).isEqualTo(withoutHash(expected));
+            assertThat(actual.getBodySignature()).as(name).isEqualTo(expected.getBodySignature());
+            assertThat(actual.getHeaderBody().getBlockHash()).as(name)
+                    .isEqualTo(HexUtil.encodeHexString(Blake2bUtil.blake2bHash256(rewritten)));
+        }
+    }
+
     // -- whole blocks ------------------------------------------------------------------------------------------
 
     /**
-     * Rewrites every array (and, with {@code maps}, every map) inside each transaction body, witness set and
-     * auxiliary data of a block as indefinite-length. The block must parse to the same transactions; only values
-     * derived from the source bytes (transaction hash, CBOR, datum hash) may differ.
+     * Rewrites the block body array, the header and every array (and, with {@code maps}, every map) inside each
+     * transaction body, witness set and auxiliary data of a block as indefinite-length. The block must parse to the
+     * same header and transactions; only values derived from the source bytes (block hash, transaction hash, CBOR,
+     * datum hash) may differ.
      */
     @Test
     void blocksWithEveryArrayIndefinite() throws Exception {
@@ -350,7 +442,8 @@ class IndefiniteLengthArrayTest {
     }
 
     private static void assertBlocksParseTheSame(boolean maps) throws Exception {
-        for (String name : new String[]{"preprod286677", "preprod286853", "preprod287339", "preprod287361",
+        for (String name : new String[]{"preprod-mary-43245", "preprod286677", "preprod286853", "preprod287339",
+                "preprod287361",
                 "preprod292507", "preprod292683", "preprod4974660", "preprod4974662", "preprod4974666",
                 "preview_definite_length_4134992", "preview1300024", "preview2587542"}) {
             byte[] source = CborLoader.getHexBytes("block/" + name + ".txt");
@@ -362,6 +455,7 @@ class IndefiniteLengthArrayTest {
 
             assertThat(actual.getTransactionBodies()).as(name).hasSize(expected.getTransactionBodies().size());
             assertThat(contents(actual)).as(name).isEqualTo(contents(expected));
+            assertThat(withoutHash(actual.getHeader())).as(name).isEqualTo(withoutHash(expected.getHeader()));
         }
     }
 
@@ -421,7 +515,9 @@ class IndefiniteLengthArrayTest {
 
     private static byte[] rewriteBlock(byte[] blockBytes, boolean maps) {
         Array block = (Array) CborSerializationUtil.deserializeOne(blockBytes);
-        List<DataItem> parts = ((Array) block.getDataItems().get(1)).getDataItems();
+        Array body = (Array) block.getDataItems().get(1);
+        List<DataItem> parts = body.getDataItems();
+        parts.set(0, toIndefinite(parts.get(0), maps)); // header
         for (int part = 1; part <= 2; part++) { // transaction bodies, witness sets
             List<DataItem> items = ((Array) parts.get(part)).getDataItems();
             for (int i = 0; i < items.size(); i++) {
@@ -436,6 +532,10 @@ class IndefiniteLengthArrayTest {
             rewritten.put(key, toIndefinite(value, maps));
         }
         parts.set(3, rewritten);
+        if (parts.size() > 4) // invalid transactions, from Alonzo on
+            parts.set(4, toIndefinite(parts.get(4), maps));
+        body.setChunked(true);
+        body.add(Special.BREAK);
         return CborSerializationUtil.serialize(block, false);
     }
 
@@ -456,6 +556,10 @@ class IndefiniteLengthArrayTest {
                 + block.getInvalidTransactions();
         return text.replaceAll("(txHash|cbor)=[0-9a-f]*", "$1=*")
                 .replaceAll("Datum\\(hash=[0-9a-f]*", "Datum(hash=*");
+    }
+
+    private static String withoutHash(BlockHeader header) {
+        return header.toString().replaceAll("blockHash=[0-9a-f]*", "blockHash=*");
     }
 
     private static Block block(String file) {
