@@ -50,6 +50,16 @@ class Session implements Disposable {
         this.agents = agents;
     }
 
+    // A caller waiting for the first handshake must also see shutdown of a replacement.
+    Session(Session previous, Bootstrap clientBootstrap) {
+        this.socketAddressProvider = previous.socketAddressProvider;
+        this.clientBootstrap = clientBootstrap;
+        this.config = previous.config;
+        this.shouldReconnect = previous.shouldReconnect;
+        this.handshakeAgent = previous.handshakeAgent;
+        this.agents = previous.agents;
+    }
+
     /**
      * Constructor with NodeClientConfig for configurable connection behavior.
      *
@@ -107,6 +117,8 @@ class Session implements Disposable {
         long attempts = 0;
 
         while (connectFuture == null) {
+            if (disposed.get())
+                throw new IllegalStateException("Session disposed during connection");
             Exception lastFailure = null;
             List<SocketAddress> socketAddresses = null;
 
@@ -156,17 +168,9 @@ class Session implements Disposable {
             }
         }
 
-        handshakeAgent.reset();
-        for (Agent agent: agents) {
-            agent.disconnected();
-            agent.reset();
-        }
-
-        activeChannel = connectFuture.channel();
-
-        handshakeAgent.setChannel(activeChannel);
-        for (Agent agent: agents) {
-            agent.setChannel(activeChannel);
+        if (!attach(connectFuture.channel())) {
+            connectFuture.channel().close();
+            throw new IllegalStateException("Session disposed during connection");
         }
 
         connectFuture.addListeners((ChannelFuture cf) -> {
@@ -196,12 +200,33 @@ class Session implements Disposable {
         return this;
     }
 
+    private synchronized boolean attach(Channel channel) {
+        if (disposed.get())
+            return false;
+        handshakeAgent.reset();
+        for (Agent agent: agents) {
+            agent.disconnected();
+            agent.reset();
+        }
+
+        activeChannel = channel;
+
+        handshakeAgent.setChannel(activeChannel);
+        for (Agent agent: agents) {
+            agent.setChannel(activeChannel);
+        }
+        return true;
+    }
+
     /**
      * Call this to end the session
      */
     @Override
     public void dispose() {
-        disposed.set(true);
+        synchronized (this) {
+            if (disposed.getAndSet(true))
+                return;
+        }
         if (showConnectionLog())
             log.info("Disposing the session !!!");
         try {
@@ -330,7 +355,7 @@ class Session implements Disposable {
             if (disposed.get() && !shouldReconnect.get())
                 throw new IllegalStateException("Session disposed before the handshake completed");
             requireAppOnlyConnection();
-            if (handshakeAgent.hasAgency())
+            if (!disposed.get() && handshakeAgent.hasAgency())
                 handshakeAgent.sendNextMessage();
             try {
                 Thread.sleep(100);

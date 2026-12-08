@@ -19,11 +19,10 @@ import java.util.function.Supplier;
 
 @Slf4j
 public abstract class NodeClient {
-    private SessionListener sessionListener;
     private HandshakeAgent handshakeAgent;
     private Agent[] agents;
     private EventLoopGroup workerGroup;
-    private Session session;
+    private volatile Session session;
     protected NodeClientConfig config;
 
     public NodeClient() {
@@ -38,7 +37,6 @@ public abstract class NodeClient {
      * @param agents the protocol agents
      */
     public NodeClient(NodeClientConfig config, HandshakeAgent handshakeAgent, Agent... agents) {
-        this.sessionListener = new SessionListenerAdapter();
         this.config = config != null ? config : NodeClientConfig.defaultConfig();
 
         this.handshakeAgent = handshakeAgent;
@@ -77,56 +75,72 @@ public abstract class NodeClient {
     }
 
     public void start() {
-        if (session != null)
-            throw new RuntimeException("Session already available. Only one session is allowed per N2NClient. To start again, please call shutdown() first.");
+        start(null);
+    }
 
-        try {
-            if (workerGroup == null || workerGroup.isShuttingDown() || workerGroup.isShutdown()
-                    || workerGroup.isTerminated()) {
-                workerGroup = configureEventLoopGroup();
+    private void start(Session previous) {
+        Session attempt;
+        synchronized (this) {
+            if (previous != null && (session != previous || !previous.shouldReconnect()))
+                return;
+            if (previous == null && session != null)
+                throw new IllegalStateException("Session already available. Only one session is allowed per N2NClient. To start again, please call shutdown() first.");
+
+            try {
+                attempt = createSession(previous);
+                attempt.setSessionListener(new SessionListenerAdapter(attempt));
+                session = attempt;
+            } catch (Exception e) {
+                startupFailed(previous, e, previous != null);
+                return;
             }
-
-            Bootstrap b = createBootstrap();
-            b.group(workerGroup);
-            b.channel(getChannelClass());
-
-            configureChannel(b);
-
-            b.handler(new ChannelInitializer<>() {
-
-                @Override
-                public void initChannel(Channel ch)
-                        throws Exception {
-                    ch.pipeline().addLast(new MiniProtoRequestDataEncoder(),
-                            new MiniProtoStreamingByteToMessageDecoder(agents),
-                            new MiniProtoClientInboundHandler(handshakeAgent, agents));
-                }
-            });
-
-            session = new Session(this::createSocketAddressCandidates, b, config, handshakeAgent, agents);
-            session.setSessionListener(sessionListener);
-            session.start();
-        } catch (Exception e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-
-            if (session != null) {
-                session.disableReconnection();
-                session.dispose();
-                session = null;
-            }
-
-            if (config.isPropagateStartupFailure()) {
-                if (workerGroup != null) {
-                    workerGroup.shutdownGracefully();
-                    workerGroup = null;
-                }
-                throw new NodeClientException("Failed to start node client", e);
-            }
-
-            log.error("Error", e);
         }
+
+        // Shutdown must be able to cancel a connect or handshake in progress.
+        try {
+            attempt.start();
+        } catch (Exception e) {
+            startupFailed(attempt, e, previous != null);
+        }
+    }
+
+    private void startupFailed(Session attempt, Exception e, boolean reconnect) {
+        if (e instanceof InterruptedException)
+            Thread.currentThread().interrupt();
+
+        if (!stopSession(attempt, config.isPropagateStartupFailure()) && reconnect)
+            return; // A retired attempt no longer owns the client.
+        if (!reconnect && config.isPropagateStartupFailure())
+            throw new NodeClientException("Failed to start node client", e);
+        log.error("Error", e);
+    }
+
+    private Session createSession(Session previous) {
+        if (workerGroup == null || workerGroup.isShuttingDown() || workerGroup.isShutdown()
+                || workerGroup.isTerminated()) {
+            workerGroup = configureEventLoopGroup();
+        }
+
+        Bootstrap b = createBootstrap();
+        b.group(workerGroup);
+        b.channel(getChannelClass());
+
+        configureChannel(b);
+
+        b.handler(new ChannelInitializer<>() {
+
+            @Override
+            public void initChannel(Channel ch)
+                    throws Exception {
+                ch.pipeline().addLast(new MiniProtoRequestDataEncoder(),
+                        new MiniProtoStreamingByteToMessageDecoder(agents),
+                        new MiniProtoClientInboundHandler(handshakeAgent, agents));
+            }
+        });
+
+        return previous == null
+                ? new Session(this::createSocketAddressCandidates, b, config, handshakeAgent, agents)
+                : new Session(previous, b);
     }
 
     public boolean isRunning() {
@@ -147,23 +161,32 @@ public abstract class NodeClient {
         if (showConnectionLog())
             log.info("Shutdown connection !!!");
 
-        if (session != null) {
-            session.disableReconnection();
-            session.dispose();
-            session = null;
-        }
+        stopSession(null, true);
+    }
 
-        if (workerGroup != null) {
-            workerGroup.shutdownGracefully();
+    private boolean stopSession(Session expected, boolean shutdownGroup) {
+        Session current;
+        EventLoopGroup group;
+        synchronized (this) {
+            if (expected != null && session != expected)
+                return false;
+            current = session;
+            session = null;
+            if (current != null)
+                current.disableReconnection();
+            group = shutdownGroup ? workerGroup : null;
+            if (shutdownGroup)
+                workerGroup = null;
         }
+        if (current != null)
+            current.dispose();
+        if (group != null)
+            group.shutdownGracefully();
+        return true;
     }
 
     public void restartSession() {
-        if (session != null) {
-            session.disableReconnection();
-            session.dispose();
-            session = null;
-        }
+        stopSession(null, false);
 
         // Session.dispose() now properly waits for channel closure
         // Small delay to ensure any remaining event loop processing is complete
@@ -237,28 +260,28 @@ public abstract class NodeClient {
     protected abstract void configureChannel(Bootstrap bootstrap);
 
     class SessionListenerAdapter implements SessionListener {
-        public SessionListenerAdapter() {
+        private final Session source;
 
+        SessionListenerAdapter(Session source) {
+            this.source = source;
         }
 
         @Override
         public void disconnected() {
             if (showConnectionLog())
                 log.info("Connection closed !!!");
-            
-            if (session != null) {
-                session.dispose();
-            }
 
-            for (Agent agent: agents) {
+            if (session != source)
+                return;
+            source.dispose();
+            for (Agent agent: agents)
                 agent.disconnected();
-            }
 
-            // Try to start again
-            if (session != null && session.shouldReconnect()) {
+            if (source.shouldReconnect()) {
+                // Netty may complete closeFuture inside a handshake listener. Connecting and
+                // waiting for another handshake here would hold up that same event loop.
                 log.warn("Trying to reconnect !!!");
-                session = null; //reset session before creating a new one.
-                start();
+                Thread.ofVirtual().name("yaci-reconnect").start(() -> start(source));
             }
         }
 
