@@ -1,5 +1,7 @@
 package com.bloxbean.cardano.yaci.core.util;
 
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
+
 import co.nstant.in.cbor.CborBuilder;
 import co.nstant.in.cbor.CborEncoder;
 import co.nstant.in.cbor.CborException;
@@ -12,6 +14,7 @@ import lombok.NonNull;
 
 import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
+import java.util.List;
 
 public class CborSerializationUtil {
 
@@ -21,6 +24,19 @@ public class CborSerializationUtil {
      * @param valueItem
      * @return
      */
+    /**
+     * The logical elements of an array. cbor-java keeps the BREAK that closes an indefinite-length array as its
+     * last element; this returns a view without it. The array is not modified, so re-encoding it still writes
+     * the original 0x9f ... 0xff framing.
+     */
+    public static List<DataItem> arrayItems(Array array) {
+        List<DataItem> items = array.getDataItems();
+        int n = items.size();
+        if (array.isChunked() && n > 0 && Special.BREAK.equals(items.get(n - 1)))
+            return items.subList(0, n - 1);
+        return items;
+    }
+
     public static BigInteger toBigInteger(DataItem valueItem) {
         BigInteger value = null;
         if (MajorType.UNSIGNED_INTEGER.equals(valueItem.getMajorType())

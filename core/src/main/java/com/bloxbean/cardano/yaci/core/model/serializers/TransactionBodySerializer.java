@@ -1,5 +1,7 @@
 package com.bloxbean.cardano.yaci.core.model.serializers;
 
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
+
 import co.nstant.in.cbor.model.Map;
 import co.nstant.in.cbor.model.*;
 import com.bloxbean.cardano.client.api.util.AssetUtil;
@@ -74,7 +76,7 @@ public enum TransactionBodySerializer implements Serializer<TransactionBody> {
         //certs
         List<Certificate> certificates = null;
         Array certArray = (Array)bodyMap.get(new UnsignedInteger(4));
-        if (certArray != null && certArray.getDataItems() != null && certArray.getDataItems().size() > 0) {
+        if (certArray != null && !CborSerializationUtil.arrayItems(certArray).isEmpty()) {
             certificates = new ArrayList<>();
             for (DataItem dataItem: certArray.getDataItems()) {
                 if (dataItem == Special.BREAK)

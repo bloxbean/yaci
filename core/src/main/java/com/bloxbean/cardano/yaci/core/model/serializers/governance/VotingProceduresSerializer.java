@@ -1,5 +1,7 @@
 package com.bloxbean.cardano.yaci.core.model.serializers.governance;
 
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
+
 import co.nstant.in.cbor.model.*;
 import com.bloxbean.cardano.yaci.core.model.governance.*;
 import com.bloxbean.cardano.yaci.core.protocol.Serializer;
@@ -62,11 +64,11 @@ public enum VotingProceduresSerializer implements Serializer<VotingProcedures> {
      * @return
      */
     private Voter deserializeVoter(Array voterArray) {
-        if (voterArray != null && voterArray.getDataItems().size() != 2)
+        if (voterArray != null && CborSerializationUtil.arrayItems(voterArray).size() != 2)
             throw new IllegalArgumentException("Invalid voter array. Expected 2 items. Found : "
-                    + voterArray.getDataItems().size());
+                    + CborSerializationUtil.arrayItems(voterArray).size());
 
-        List<DataItem> diList = voterArray.getDataItems();
+        List<DataItem> diList = CborSerializationUtil.arrayItems(voterArray);
         int key = ((UnsignedInteger) diList.get(0)).getValue().intValue();
         String hash = HexUtil.encodeHexString(((ByteString) diList.get(1)).getBytes());
 
@@ -114,11 +116,11 @@ public enum VotingProceduresSerializer implements Serializer<VotingProcedures> {
      * @return
      */
     private VotingProcedure deserializeVotingProcedure(Array array) {
-        if (array != null && array.getDataItems().size() != 2)
+        if (array != null && CborSerializationUtil.arrayItems(array).size() != 2)
             throw new IllegalArgumentException("Invalid voting_procedure array. Expected 2 items. Found : "
-                    + array.getDataItems().size());
+                    + CborSerializationUtil.arrayItems(array).size());
 
-        List<DataItem> diList = array.getDataItems();
+        List<DataItem> diList = CborSerializationUtil.arrayItems(array);
         Vote vote = deserializeVote((UnsignedInteger) diList.get(0));
 
         //anchor
@@ -168,11 +170,11 @@ public enum VotingProceduresSerializer implements Serializer<VotingProcedures> {
         if (array == null)
             return null;
 
-        if (array != null && array.getDataItems().size() != 2)
+        if (array != null && CborSerializationUtil.arrayItems(array).size() != 2)
             throw new IllegalArgumentException("Invalid anchor array. Expected 2 items. Found : "
-                    + array.getDataItems().size());
+                    + CborSerializationUtil.arrayItems(array).size());
 
-        List<DataItem> diList = array.getDataItems();
+        List<DataItem> diList = CborSerializationUtil.arrayItems(array);
         String anchorUrl = toUnicodeString(diList.get(0));
         String anchorDataHash = toHex(diList.get(1));
 

@@ -1,5 +1,7 @@
 package com.bloxbean.cardano.yaci.core.model.serializers;
 
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
+
 import co.nstant.in.cbor.model.*;
 import com.bloxbean.cardano.yaci.core.exception.CborRuntimeException;
 import com.bloxbean.cardano.yaci.core.model.certs.MoveInstataneous;
@@ -20,7 +22,7 @@ public enum MoveInstantaneousRewardsSerializer implements Serializer<MoveInstata
     @Override
     public MoveInstataneous deserializeDI(DataItem di) {
         Array moveInstaDIArr = (Array) di;
-        List<DataItem> dataItemList = moveInstaDIArr.getDataItems();
+        List<DataItem> dataItemList = CborSerializationUtil.arrayItems(moveInstaDIArr);
         if (dataItemList == null || dataItemList.size() != 2) {
             throw new CborRuntimeException("MoveInstantaneous Rewards deserialization failed. Invalid number of DataItem(s) : "
                     + (dataItemList != null ? String.valueOf(dataItemList.size()) : null));

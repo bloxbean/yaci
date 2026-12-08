@@ -5,7 +5,10 @@ import co.nstant.in.cbor.CborException;
 import co.nstant.in.cbor.decoder.ArrayDecoder;
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.DataItem;
+import co.nstant.in.cbor.model.Number;
+import co.nstant.in.cbor.model.RationalNumber;
 import co.nstant.in.cbor.model.Special;
+import co.nstant.in.cbor.model.Tag;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -21,11 +24,24 @@ public final class ArrayCborDecoder extends CborDecoder {
     private final ArrayLengthDecoder lengths;
     // Keep allocation bounded even for an untrusted declared length.
     private int maxArrayPreallocationSize = 4096;
+    // Tag 30 (rational number) is decoded here instead of by the library, which counts the BREAK of an
+    // indefinite-length array as an element and so rejects #6.30([_ n, d]).
+    private boolean decodeRationalNumbers = true;
 
     @Override
     public void setMaxPreallocationSize(int size) {
         super.setMaxPreallocationSize(size);
         maxArrayPreallocationSize = size;
+    }
+
+    @Override
+    public boolean isAutoDecodeRationalNumbers() {
+        return decodeRationalNumbers;
+    }
+
+    @Override
+    public void setAutoDecodeRationalNumbers(boolean autoDecodeRationalNumbers) {
+        this.decodeRationalNumbers = autoDecodeRationalNumbers;
     }
 
     public ArrayCborDecoder(InputStream input) {
@@ -36,6 +52,7 @@ public final class ArrayCborDecoder extends CborDecoder {
         super(input);
         this.input = input;
         this.lengths = new ArrayLengthDecoder(this, input);
+        super.setAutoDecodeRationalNumbers(false);
     }
 
     public static List<DataItem> decode(byte[] bytes) throws CborException {
@@ -73,7 +90,7 @@ public final class ArrayCborDecoder extends CborDecoder {
                     input.unread(symbol);
                     // Maps, tags and scalar semantics remain those of the library. Its calls
                     // back into decodeNext also use this iterative array implementation.
-                    item = super.decodeNext();
+                    item = rationalNumber(super.decodeNext());
                 }
                 while (arrays != null && !arrays.isEmpty()) {
                     Frame frame = arrays.peek();
@@ -94,6 +111,45 @@ public final class ArrayCborDecoder extends CborDecoder {
         } catch (IOException e) {
             throw new CborException(e);
         }
+    }
+
+    /**
+     * Same result and checks as the library's rational number decoding, except that the elements are counted
+     * without the BREAK of an indefinite-length array. That framing is kept, so re-encoding writes it again.
+     * The library attaches the tag it has just read at the end of an item's tag chain; tag 30 there marks
+     * a rational number.
+     */
+    private DataItem rationalNumber(DataItem item) throws CborException {
+        if (!decodeRationalNumbers || item == null || !item.hasTag() || item instanceof RationalNumber) {
+            return item;
+        }
+        Tag outer = item.getTag();
+        while (outer.hasTag()) {
+            outer = outer.getTag();
+        }
+        if (outer.getValue() != 30) {
+            return item;
+        }
+        if (!(item instanceof Array)) {
+            throw new CborException("Error decoding RationalNumber: not an array");
+        }
+        Array array = (Array) item;
+        List<DataItem> items = CborSerializationUtil.arrayItems(array);
+        if (items.size() != 2) {
+            throw new CborException("Error decoding RationalNumber: array size is not 2");
+        }
+        if (!(items.get(0) instanceof Number)) {
+            throw new CborException("Error decoding RationalNumber: first data item is not a number");
+        }
+        if (!(items.get(1) instanceof Number)) {
+            throw new CborException("Error decoding RationalNumber: second data item is not a number");
+        }
+        RationalNumber rational = new RationalNumber((Number) items.get(0), (Number) items.get(1));
+        if (array.isChunked()) {
+            rational.setChunked(true);
+            rational.add(Special.BREAK);
+        }
+        return rational;
     }
 
     private static final class Frame {

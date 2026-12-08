@@ -1,5 +1,7 @@
 package com.bloxbean.cardano.yaci.core.model.serializers.governance;
 
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
+
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.DataItem;
 import co.nstant.in.cbor.model.SimpleValue;
@@ -32,11 +34,11 @@ public enum AnchorSerializer implements Serializer<Anchor> {
      * @return
      */
     private Anchor deserializeAnchor(Array array) {
-        if (array != null && array.getDataItems().size() != 2)
+        if (array != null && CborSerializationUtil.arrayItems(array).size() != 2)
             throw new IllegalArgumentException("Invalid anchor array. Expected 2 items. Found : "
-                    + array.getDataItems().size());
+                    + CborSerializationUtil.arrayItems(array).size());
 
-        List<DataItem> diList = array.getDataItems();
+        List<DataItem> diList = CborSerializationUtil.arrayItems(array);
         String anchorUrl = toUnicodeString(diList.get(0));
         String anchorDataHash = toHex(diList.get(1));
 

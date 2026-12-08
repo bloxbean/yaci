@@ -1,5 +1,7 @@
 package com.bloxbean.cardano.yaci.core.model.serializers.governance;
 
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
+
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.DataItem;
 import co.nstant.in.cbor.model.Map;
@@ -53,7 +55,7 @@ public enum GovActionSerializer implements Serializer<GovAction> {
     public GovAction deserializeDI(DataItem di) {
         Array govActionArray = (Array) di;
         DataItem fistItem = govActionArray.getDataItems().get(0);
-        List<DataItem> govActionDIList = govActionArray.getDataItems();
+        List<DataItem> govActionDIList = CborSerializationUtil.arrayItems(govActionArray);
         int actionType = toInt(fistItem);
         switch (actionType) {
             case 0:
@@ -94,7 +96,7 @@ public enum GovActionSerializer implements Serializer<GovAction> {
         DataItem actionIdDI = govActionArray.get(1);
         GovActionId govActionId = getGovActionId(actionIdDI);
 
-        List<DataItem> protocolVerDIList = ((Array) govActionArray.get(2)).getDataItems();
+        List<DataItem> protocolVerDIList = CborSerializationUtil.arrayItems((Array) govActionArray.get(2));
         if (protocolVerDIList.size() != 2)
             throw new IllegalArgumentException("Invalid protocol version array. Expected 2 items. Found : "
                     + protocolVerDIList.size());
@@ -136,7 +138,7 @@ public enum GovActionSerializer implements Serializer<GovAction> {
         GovActionId govActionId = getGovActionId(actionIdDI);
 
         //committee_cold_credentials
-        List<DataItem> committeeColdCredArray = ((Array) govActionArray.get(2)).getDataItems();
+        List<DataItem> committeeColdCredArray = CborSerializationUtil.arrayItems((Array) govActionArray.get(2));
         Set<Credential> committeeColdCredSet = new LinkedHashSet<>();
         committeeColdCredArray.stream()
                 .map(coldCredDI -> Credential.deserialize((Array) coldCredDI))
@@ -166,7 +168,7 @@ public enum GovActionSerializer implements Serializer<GovAction> {
         //  , scripthash / null
         //  ]
 
-        List<DataItem> constitutionDIList = ((Array) govActionArray.get(2)).getDataItems();
+        List<DataItem> constitutionDIList = CborSerializationUtil.arrayItems((Array) govActionArray.get(2));
         if (constitutionDIList.size() != 2)
             throw new IllegalArgumentException("Invalid constitution array. Expected 2 items. Found : "
                     + constitutionDIList.size());

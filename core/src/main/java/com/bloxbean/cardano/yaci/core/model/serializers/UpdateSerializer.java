@@ -97,7 +97,7 @@ public enum UpdateSerializer implements Serializer<Update> {
 //                $nonce /= [ 0 // 1, bytes .size 32 ]
         itemDI = genesisProtocolParamsMap.get(new UnsignedInteger(13)); //Removed
         if (itemDI != null) {
-            List<DataItem> extraEntropyDIList = ((Array) itemDI).getDataItems();
+            List<DataItem> extraEntropyDIList = CborSerializationUtil.arrayItems((Array) itemDI);
             int extraEntropy_1 = toInt(extraEntropyDIList.get(0));
             String extraEntropy_2 = "";
             if (extraEntropyDIList.size() == 2) {
