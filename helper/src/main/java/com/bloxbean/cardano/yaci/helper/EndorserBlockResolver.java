@@ -308,7 +308,7 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
         private Side(PeerAddress address, long magic, long connectTimeoutMillis) {
             this.address = address;
             this.magic = magic;
-            this.offered = N2NVersionTableConstant.v11AndAbove(magic);
+            this.offered = N2NVersionTableConstant.forLeiosFetch(magic);
             this.handshakeAgent = new HandshakeAgent(offered);
             this.handshakeAgent.setSuppressConnectionInfoLog(true);
             this.fetchAgent = new LeiosFetchAgent();

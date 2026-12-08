@@ -78,6 +78,18 @@ class EndorserBlockResolverTest {
         assertThat(fetched).containsExactlyElementsOf(FakeN2NPeer.dbSyncIds());
         //one request for the EB, one for all its transactions
         assertThat(peer.received(19)).extracting(FakeN2NPeer.Received::tag).containsExactly(1, 3);
+        assertThat(HexUtil.encodeHexString(peer.received(19).get(1).payload())).endsWith(
+                "bf001bffffffffffffffff011bffffffffffffffff021bffffffffffffffff031bfffffffffff80000ff");
+    }
+
+    @Test
+    void v16UsesByteStringsForEachTransactionWindow() throws Exception {
+        peer.acceptVersion = 16;
+        peer.ebTransactions = transactions;
+        assertThat(complete(announcement, deadline(5_000))).containsExactlyElementsOf(FakeN2NPeer.dbSyncIds());
+        byte[] request = peer.received(19).get(1).payload();
+        assertThat(HexUtil.encodeHexString(request)).endsWith(
+                "bf0048ffffffffffffffff0148ffffffffffffffff0248ffffffffffffffff0348fffffffffff80000ff");
     }
 
     @Test
@@ -370,7 +382,7 @@ class EndorserBlockResolverTest {
 
     @Test
     void aVersionThatWasNotOfferedOrBeforeV15OrAWrongMagicIsRejected() {
-        peer.acceptVersion = 16;
+        peer.acceptVersion = 17;
         assertThatThrownBy(() -> complete(announcement, deadline(5_000)))
                 .hasMessageContaining("not offered");
 

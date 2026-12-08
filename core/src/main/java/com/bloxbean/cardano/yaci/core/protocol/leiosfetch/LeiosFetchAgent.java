@@ -3,6 +3,7 @@ package com.bloxbean.cardano.yaci.core.protocol.leiosfetch;
 import com.bloxbean.cardano.yaci.core.protocol.Agent;
 import com.bloxbean.cardano.yaci.core.protocol.Message;
 import com.bloxbean.cardano.yaci.core.protocol.State;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant;
 import com.bloxbean.cardano.yaci.core.protocol.leios.LeiosPoint;
 import com.bloxbean.cardano.yaci.core.protocol.leios.LeiosProtocolConstants;
 import com.bloxbean.cardano.yaci.core.protocol.leios.LeiosTxBitmap;
@@ -264,7 +265,15 @@ public class LeiosFetchAgent extends Agent<LeiosFetchAgentListener> {
 
         writeInFlight = true;
         long generation = ++writeGeneration;
-        writeMessage(message, () -> completeWrite(message, generation));
+        // A caller may have queued this request before the handshake. Keep the original for queue removal.
+        Message wire = message;
+        var version = getProtocolVersion();
+        if (message instanceof MsgLeiosBlockTxsRequest txs && version != null
+                && version.getVersionNumber() == N2NVersionTableConstant.PROTOCOL_V16) {
+            wire = new MsgLeiosBlockTxsRequest(txs.getPoint(), txs.getBitmap(),
+                    MsgLeiosBlockTxsRequest.BitmapEncoding.BYTE_STRING);
+        }
+        writeMessage(wire, () -> completeWrite(message, generation));
         scheduleWriteTimeout(generation);
     }
 

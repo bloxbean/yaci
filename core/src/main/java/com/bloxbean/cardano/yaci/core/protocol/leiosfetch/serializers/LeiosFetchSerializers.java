@@ -5,6 +5,7 @@ import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.messages.MsgLeiosFetch
 import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.LeiosFetchStateBase;
 
 import co.nstant.in.cbor.model.Array;
+import co.nstant.in.cbor.model.ByteString;
 import co.nstant.in.cbor.model.DataItem;
 import co.nstant.in.cbor.model.UnsignedInteger;
 import com.bloxbean.cardano.yaci.core.protocol.Serializer;
@@ -19,10 +20,13 @@ import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.messages.MsgLeiosBlock
 import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
 
 import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.util.LinkedHashMap;
 import java.util.List;
 
 /**
- * LeiosFetch (mini-protocol 19) codecs of Musashi rc-2026w42: {@code LeiosDemoOnlyTestFetch.hs} at ouroboros-consensus
+ * LeiosFetch (mini-protocol 19) for V16 and the Musashi rc-2026w42 prototype. The prototype uses
+ * {@code LeiosDemoOnlyTestFetch.hs} at ouroboros-consensus
  * 840e789b, matching cardano-blueprint {@code main} @ 0460c5a6:
  * Done=0, BlockRequest=1, Block=2, BlockTxsRequest=3, BlockTxs=4.
  * {@code MsgLeiosBlockTxs} carries only the transactions; the reply is matched to the outstanding request.
@@ -80,7 +84,9 @@ public class LeiosFetchSerializers {
             return serializeArray(
                     unsigned(3),
                     CborSerializationUtil.serialize(LeiosCborUtil.serializePointArray(object.getPoint()), false),
-                    LeiosCborUtil.serializeTxBitmapBytes(object.getBitmap()));
+                    object.getEncoding() == MsgLeiosBlockTxsRequest.BitmapEncoding.BYTE_STRING
+                            ? serializeV16Bitmap(object.getBitmap())
+                            : LeiosCborUtil.serializeTxBitmapBytes(object.getBitmap()));
         }
 
         @Override
@@ -88,8 +94,58 @@ public class LeiosFetchSerializers {
             List<DataItem> items = messageItems(di, 3, "MsgLeiosBlockTxsRequest");
             requireArity(items, 3, "MsgLeiosBlockTxsRequest");
             LeiosPoint point = LeiosCborUtil.deserializePointArray(items.get(1));
-            LeiosTxBitmap bitmap = LeiosCborUtil.deserializeTxBitmap(items.get(2));
-            return new MsgLeiosBlockTxsRequest(point, bitmap);
+            if (!(items.get(2) instanceof co.nstant.in.cbor.model.Map map)) {
+                throw new IllegalArgumentException("Expected a Leios transaction bitmap map");
+            }
+            if (map.getValues().stream().anyMatch(ByteString.class::isInstance)) {
+                return new MsgLeiosBlockTxsRequest(point, deserializeV16Bitmap(map),
+                        MsgLeiosBlockTxsRequest.BitmapEncoding.BYTE_STRING);
+            }
+            return new MsgLeiosBlockTxsRequest(point, LeiosCborUtil.deserializeTxBitmap(map));
+        }
+
+        // Musashi w49 leiosFetch.cddl: 17,142 offsets, MSB first. The final window has 54 valid bits.
+        private static final int MAX_TXS = 17_142;
+
+        private static void checkWindow(int window, long mask) {
+            int remaining = MAX_TXS - window * Long.SIZE;
+            if (mask == 0 || remaining <= 0 || (remaining < Long.SIZE && (mask << remaining) != 0)) {
+                throw new IllegalArgumentException("Invalid V16 Leios bitmap window " + window);
+            }
+        }
+
+        private static byte[] serializeV16Bitmap(LeiosTxBitmap bitmap) {
+            if (bitmap.isEmpty()) {
+                throw new IllegalArgumentException("A V16 Leios bitmap must select at least one transaction");
+            }
+            var map = new co.nstant.in.cbor.model.Map();
+            map.setChunked(true);
+            bitmap.getWindows().forEach((window, mask) -> {
+                checkWindow(window, mask);
+                map.put(new UnsignedInteger(window), new ByteString(ByteBuffer.allocate(Long.BYTES).putLong(mask).array()));
+            });
+            return CborSerializationUtil.serialize(map, false);
+        }
+
+        private static LeiosTxBitmap deserializeV16Bitmap(co.nstant.in.cbor.model.Map map) {
+            var windows = new LinkedHashMap<Integer, Long>();
+            int previous = -1;
+            for (DataItem key : map.getKeys()) {
+                if (!(key instanceof UnsignedInteger index) || index.hasTag()
+                        || !(map.get(key) instanceof ByteString bytes) || bytes.hasTag()
+                        || bytes.getBytes().length != Long.BYTES) {
+                    throw new IllegalArgumentException("Expected a V16 Leios window index and an eight-byte mask");
+                }
+                int window = LeiosCborUtil.toInt(index, "bitmap window");
+                if (window <= previous || window > LeiosTxBitmap.MAX_WINDOW_INDEX) {
+                    throw new IllegalArgumentException("Expected ascending Leios bitmap windows in range");
+                }
+                long mask = ByteBuffer.wrap(bytes.getBytes()).getLong();
+                checkWindow(window, mask);
+                windows.put(window, mask);
+                previous = window;
+            }
+            return new LeiosTxBitmap(windows);
         }
     }
 
