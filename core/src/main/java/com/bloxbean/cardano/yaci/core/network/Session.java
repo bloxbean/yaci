@@ -11,6 +11,7 @@ import java.net.BindException;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
@@ -24,6 +25,7 @@ class Session implements Disposable {
     private Channel activeChannel;
     private final AtomicBoolean shouldReconnect;
     private final AtomicBoolean disposed = new AtomicBoolean();
+    private final CompletableFuture<Void> agentsDetached = new CompletableFuture<>();
     private final HandshakeAgent handshakeAgent;
     private final Agent[] agents;
     private final NodeClientConfig config;
@@ -180,7 +182,7 @@ class Session implements Disposable {
                 if (sessionListener != null)
                     sessionListener.connected();
                 //Listen to the channel closing
-                var closeFuture = activeChannel.closeFuture();
+                var closeFuture = cf.channel().closeFuture();
                 closeFuture.addListeners((ChannelFuture closeFut) -> {
                     if (log.isDebugEnabled())
                         log.warn("Channel closed !!!");
@@ -223,29 +225,40 @@ class Session implements Disposable {
      */
     @Override
     public void dispose() {
+        Channel closing;
         synchronized (this) {
             if (disposed.getAndSet(true))
                 return;
+            closing = activeChannel;
         }
         if (showConnectionLog())
             log.info("Disposing the session !!!");
         try {
-            if (activeChannel != null) {
-                // Clear agent channel references to prevent messages from closed channel
+            if (closing != null) {
                 handshakeAgent.setChannel(null);
-                for (Agent agent: agents) {
+                for (Agent agent: agents)
                     agent.setChannel(null);
-                }
-
-                // Wait for channel to actually close
-                activeChannel.close().sync();
-                if (showConnectionLog())
-                    log.info("Channel closed successfully");
             }
-        } catch (InterruptedException e) {
-            log.error("Interrupted while shutting down session", e);
-            Thread.currentThread().interrupt();
+            // Both a peer close and an explicit stop must finish this session's outstanding queries.
+            for (Agent agent: agents)
+                agent.disconnected();
+        } finally {
+            agentsDetached.complete(null);
+            if (closing != null) {
+                try {
+                    closing.close().sync();
+                    if (showConnectionLog())
+                        log.info("Channel closed successfully");
+                } catch (InterruptedException e) {
+                    log.error("Interrupted while shutting down session", e);
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
+    }
+
+    void whenAgentsDetached(Runnable action) {
+        agentsDetached.thenRun(action);
     }
 
     public void disableReconnection() {

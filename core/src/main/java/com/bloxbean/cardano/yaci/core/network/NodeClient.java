@@ -171,18 +171,29 @@ public abstract class NodeClient {
             if (expected != null && session != expected)
                 return false;
             current = session;
-            session = null;
             if (current != null)
                 current.disableReconnection();
             group = shutdownGroup ? workerGroup : null;
             if (shutdownGroup)
                 workerGroup = null;
         }
-        if (current != null)
-            current.dispose();
-        if (group != null)
-            group.shutdownGracefully();
+        try {
+            if (current != null) {
+                // Another close may already be notifying the shared agents. Keep them assigned
+                // to this session until those listeners have finished, including on a second shutdown.
+                current.whenAgentsDetached(() -> releaseSession(current));
+                current.dispose();
+            }
+        } finally {
+            if (group != null)
+                group.shutdownGracefully();
+        }
         return true;
+    }
+
+    private synchronized void releaseSession(Session retired) {
+        if (session == retired)
+            session = null;
     }
 
     public void restartSession() {
@@ -274,8 +285,6 @@ public abstract class NodeClient {
             if (session != source)
                 return;
             source.dispose();
-            for (Agent agent: agents)
-                agent.disconnected();
 
             if (source.shouldReconnect()) {
                 // Netty may complete closeFuture inside a handshake listener. Connecting and

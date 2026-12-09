@@ -4,6 +4,7 @@ dependencies {
 
     implementation libs.cardano.client.core
     testImplementation libs.project.reactor.test
+    testImplementation libs.netty
 
 }
 
