@@ -8,6 +8,7 @@ import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.ReasonVersionM
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.Refuse;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant;
+import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -47,6 +48,7 @@ class HandshakeDecodeErrorFallbackTest {
 
         //a later agent of the same client shares the table: it proposes up to V15
         HandshakeAgent next = new HandshakeAgent(table);
+        next.setChannel(new EmbeddedChannel());
         ProposedVersions proposal = (ProposedVersions) next.buildNextMessage();
         assertEquals(PROTOCOL_V15, proposal.getVersionTable().getVersionDataMap().keySet().stream()
                 .mapToLong(Long::longValue).max().orElseThrow());
@@ -62,6 +64,7 @@ class HandshakeDecodeErrorFallbackTest {
 
         agent.reset(); //a reconnect
         assertNull(agent.getDroppedVersion());
+        agent.setChannel(new EmbeddedChannel()); //the reconnect's new connection
         ProposedVersions proposal = (ProposedVersions) agent.buildNextMessage();
         assertFalse(proposal.getVersionTable().getVersionDataMap().containsKey(PROTOCOL_V16));
     }
@@ -112,6 +115,7 @@ class HandshakeDecodeErrorFallbackTest {
 
     /** The client proposes, and the peer's refusal arrives over the wire. */
     private static void refuse(HandshakeAgent client, Reason reason) {
+        client.setChannel(new EmbeddedChannel()); //a live connection to propose on
         client.sendRequest(client.buildNextMessage());
         client.receiveResponse(client.deserializeResponse(new Refuse(reason).serialize()));
     }
