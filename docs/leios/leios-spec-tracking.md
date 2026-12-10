@@ -7,6 +7,11 @@ Last updated: 2026-11-19 (branch `feat/leios-on-next`, ADR 0016). Network pin la
 
 ## Current
 
+> **w42-era prototype chains are no longer supported.** From CCL `0.8.0-pre9` (cardano-ledger `40ab7c1582`, Musashi
+> `rc-2026w49`), the hash of a Leios (12-item) header is Blake2b-256 of the header body and the KES signature, not of
+> the whole header. Chains made by the w42-era and earlier prototypes recorded whole-header hashes, so on them the
+> block hashes Yaci reports do not match the next block's `prev_hash`. Sync a network that runs `rc-2026w49` or later.
+
 Yaci targets what Musashi **`rc-2026w42`** runs (ouroboros-leios `49f7c4a2`: cardano-node `2d6a2a66`,
 ouroboros-consensus `840e789b`, cardano-ledger `9df9f98c`, ouroboros-network `96ee6e0e`).
 
