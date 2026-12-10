@@ -194,6 +194,11 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
         return currentState == BlockfetchState.Done;
     }
 
+    private void clearResumeState() {
+        lastDeliveredBlock = null;
+        resuming = false;
+    }
+
     public void shutdown() {
         this.shutDown = true;
     }
@@ -209,10 +214,5 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
         clearResumeState();
         this.from = from;
         this.to = to;
-    }
-
-    private void clearResumeState() {
-        lastDeliveredBlock = null;
-        resuming = false;
     }
 }
