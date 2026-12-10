@@ -149,9 +149,10 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
             //TODO -- Will be implemented for N2N 11,12 / N2C 15,16 with query attribute
             throw new UnsupportedOperationException("msgQueryReply is not supported yet");
         } else {
-            log.error("Handshake failed!!! {}", message);
             setProtocolVersion(null);
-            dropUndecodableVersion(message instanceof Refuse refuse ? refuse.getReason() : message);
+            //a refusal we recover from by offering lower versions is logged as a warning by the drop, not as an error
+            if (!dropUndecodableVersion(message instanceof Refuse refuse ? refuse.getReason() : message))
+                log.error("Handshake failed!!! {}", message);
             handshakeError(message);
         }
     }
@@ -167,19 +168,21 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
      * table, not only the one that refused. Only a version above V15 (one added on top of the base table) is
      * dropped, and only while a lower Cardano version is still offered, so a table never empties.
      */
-    private void dropUndecodableVersion(Object reason) {
+    private boolean dropUndecodableVersion(Object reason) {
         if (!(reason instanceof ReasonHandshakeDecodeError decodeError) || !isClient() || isAppOnly())
-            return;
+            return false;
         long version = decodeError.getVersionNumber();
         if (version <= N2NVersionTableConstant.PROTOCOL_V15 || N2NVersionTableConstant.isAppLayerVersion(version))
-            return;
+            return false;
         boolean lowerOffered = versionTable.getVersionDataMap().keySet().stream()
                 .anyMatch(offered -> offered < version && !N2NVersionTableConstant.isAppLayerVersion(offered));
         if (lowerOffered && versionTable.remove(version)) {
             droppedVersion = version;
             log.warn("The peer could not decode the version data of V{} ({}); it is no longer offered to this peer",
                     version, decodeError.getStr());
+            return true;
         }
+        return false;
     }
 
     /**

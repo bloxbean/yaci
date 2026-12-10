@@ -47,7 +47,8 @@ public class LeiosConfig {
     private boolean skipUnavailableEndorserBlocks = false;
 
     /**
-     * Experimental, being evaluated (ADR 0017 D4), {@link BlockRangeSync} only: the number of certifying blocks whose
+     * Experimental, being evaluated (ADR 0017 D4), {@link BlockRangeSync} on the side-connection path only
+     * ({@code oneConnection(false)}; ignored, with a warning, when {@link #oneConnection} is on): the number of certifying blocks whose
      * EB transactions are fetched ahead of delivery, each on its own side connection. Blocks are still delivered
      * complete, in chain order, on the main connection's thread. 0 (default): one at a time, as before.
      */
