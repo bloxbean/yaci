@@ -18,8 +18,11 @@ Musashi is the public Leios test network. It is respun whenever wire formats cha
 so everything here must be checked against the version that is **currently deployed**,
 not the newest release tag.
 
-**Deployed now: `rc-2026w42`** (respun 2026-10-20 about 04:10 +08; checked 2026-10-20). This is the base we change
-against. Until then Musashi ran `prototype-2026w40a` (history below).
+**Deployed now: `rc-2026w49`** (live since 2026-12-05; see the 2026-12-11 entry at the end). The w42 baseline below is
+kept as the record of the previous pin.
+
+**Previous baseline: `rc-2026w42`** (respun 2026-10-20 about 04:10 +08; checked 2026-10-20). Until then Musashi ran
+`prototype-2026w40a` (history below).
 
 | Item | Value | How it was checked (2026-10-20) |
 |---|---|---|
@@ -112,6 +115,7 @@ What changed since PRs #167/#171 were written (w27, July 2026):
 | 10 | Yaci Store changes for Leios on `develop/leios` | PRs open: #1274 (Plutus V4 reference scripts), #1275 (Alonzo genesis price keys) | bloxbean/yaci-store | reviewed |
 | 11 | N2C local state query results in the Dijkstra era (e.g. current protocol parameters) | todo: needs a local Musashi node | | |
 | 12 | Re-pin to Musashi `rc-2026w42` (transport, witness key 8, parameter keys 49–56, live fixtures, Haskell w42 vectors) | done (local): live range test, E2E (423 blocks) and smoke test pass on w42 | branch `feat/leios_w42` (stacked on #222) | review agent |
+| 13 | Re-pin to Musashi `rc-2026w49` (CCL `0.8.0-pre9-SNAPSHOT`, N2N V16, w49 fixtures, one connection by default) | done (local); open items in the 2026-12-11 entry | branch `feat/leios-w49` | |
 | 8 | Push / merge (each push or merge needs explicit approval) | push approved by owner 2026-10-19: rebased branches force-pushed to the PR #167 / #171 branches (old heads `1fa64f6` / `d7f538c` kept in local branches); **merge not done** | PRs #167, #171 | |
 
 ## Step notes
@@ -449,4 +453,35 @@ Evidence (2026-10-20):
     w42's `MsgCanceled` exists for) would need pipelining support in the agent.
   - Parameter update keys 49–56 have no Haskell CBOR vector (the w42 golden tx carries no update); tested by
     round trip only.
+
+## 2026-12-11: re-pin to `rc-2026w49` (step 13, branch `feat/leios-w49`)
+
+Musashi has run `rc-2026w49` since 2026-12-05. Upstream sources read: ouroboros-network `7732e7ec` (Leios),
+ouroboros-consensus `9a86feeb` (`leios-main`), cardano-ledger `4c43974d0e`. Current pins are in
+`docs/leios/leios-spec-tracking.md`.
+
+What changed:
+- Ledger CBOR: CCL `0.8.0-pre9-SNAPSHOT`. A Leios header's hash is blake2b-256(header_body ‖ raw KES signature),
+  following cardano-ledger `40ab7c1582`. w42-era chains no longer link up and are not supported.
+- Header: `HeaderBody` gains the `header_version_info` fields `highestSupportedMajorVersion` and `softwareTag`.
+- N2N V16 (4-item version data; Peras is V17 on ouroboros-network main and Leios) is offered on the side connection
+  and on the one-connection path. On V16, LeiosFetch carries the EB as tag 24 (#259) and transaction requests use
+  the bitmap `{uint16 => 8-byte MSB-first window}` (#272).
+- cardano-node 11.2.0 defines V16 with a fifth item, `perasSupport`. If the peer cannot decode a version above V15,
+  Yaci drops that version and reconnects at once.
+- Fixtures: `core/src/test/resources/leios/w49/` (see its README). The helper tests use w49.
+- `BlockRangeSync` syncs over one connection by default (ADR 0018). `-Dyaci.leios.oneConnection=false` switches
+  back to the side connection.
+
+Verified (2026-12-10/11):
+- Full Musashi `rc-2026w49` sync from genesis to tip over one connection: 31,942 blocks, every `prev_hash` link
+  valid, 6,093 certifying blocks, 0 EBs missing, about 11 to 17 minutes.
+- Side-connection path: PASS in 1 h 40 min.
+- Local 3-pool devnets on `rc-2026w49` (node 11.3.0.164) and on node 11.2.0 (Conway to Dijkstra at epoch 1): PASS.
+
+Open:
+- The WARN "An active channel is already attached to this agent" appears 6 times per full one-connection Musashi
+  run. Cause not traced.
+- Pin a released CCL `0.8.0-pre9` before release.
+- The `BlockSync` one-connection path (ADR 0018 D10) is not done.
 
