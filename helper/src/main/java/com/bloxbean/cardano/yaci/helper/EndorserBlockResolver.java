@@ -104,6 +104,8 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
      * could not decode, which the handshake drops from it, is not offered again by the next side connection.
      */
     private VersionTable offered;
+    /** The network magic {@link #offered} was built for. */
+    private long offeredMagic;
 
     /** @param peer where the side connection dials, read for each new connection (the main connection's address) */
     EndorserBlockResolver(Supplier<PeerAddress> peer, LongSupplier mainMagic, EbAnnouncementCache cache,
@@ -345,9 +347,10 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
 
     /** Under the resolver's lock (completeCounted): the table for {@code magic}, a new one when the magic changed. */
     private VersionTable offeredFor(long magic) {
-        if (offered == null || offered.getVersionDataMap().get(N2NVersionTableConstant.PROTOCOL_V15)
-                .getNetworkMagic() != magic)
+        if (offered == null || offeredMagic != magic) {
             offered = N2NVersionTableConstant.forLeiosFetch(magic);
+            offeredMagic = magic;
+        }
         return offered;
     }
 
