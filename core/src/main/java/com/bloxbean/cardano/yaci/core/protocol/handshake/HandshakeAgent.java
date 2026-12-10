@@ -161,13 +161,18 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
      * with a decode error that names the version, and does not fall back to a lower one. cardano-node 11.2.0 does so
      * for V16, whose data there carries a fifth field (perasSupport) that the Leios w49 nodes and ouroboros-network
      * main reject. The version is removed from the offered table, so the next proposal from this table, on a
-     * reconnect or by another agent sharing it, offers the versions below it; the table remembers it for its
-     * client. Only a version above another Cardano version still offered is removed, so a table never empties.
+     * reconnect or by another agent sharing it, offers the versions below it.
+     * <p>
+     * The caller's table is mutated: the drop lasts for the table's lifetime and applies to every peer that uses the
+     * table, not only the one that refused. Only a version above V15 (one added on top of the base table) is
+     * dropped, and only while a lower Cardano version is still offered, so a table never empties.
      */
     private void dropUndecodableVersion(Object reason) {
         if (!(reason instanceof ReasonHandshakeDecodeError decodeError) || !isClient() || isAppOnly())
             return;
         long version = decodeError.getVersionNumber();
+        if (version <= N2NVersionTableConstant.PROTOCOL_V15 || N2NVersionTableConstant.isAppLayerVersion(version))
+            return;
         boolean lowerOffered = versionTable.getVersionDataMap().keySet().stream()
                 .anyMatch(offered -> offered < version && !N2NVersionTableConstant.isAppLayerVersion(offered));
         if (lowerOffered && versionTable.remove(version)) {

@@ -80,13 +80,25 @@ class HandshakeDecodeErrorFallbackTest {
     }
 
     @Test
+    void aDecodeErrorForV15OrBelowDropsNothing() {
+        for (long version : new long[]{PROTOCOL_V15, N2NVersionTableConstant.PROTOCOL_V14}) {
+            VersionTable table = N2NVersionTableConstant.withV16(N2NVersionTableConstant.v4AndAbove(MAGIC));
+            HandshakeAgent agent = new HandshakeAgent(table);
+            refuse(agent, new ReasonHandshakeDecodeError(version, "cannot decode"));
+            assertNull(agent.getDroppedVersion());
+            assertTrue(table.getVersionDataMap().containsKey(version));
+            assertTrue(table.getVersionDataMap().containsKey(PROTOCOL_V16));
+        }
+    }
+
+    @Test
     void theLowestOfferedVersionIsNeverDropped() {
-        VersionTable table = N2NVersionTableConstant.v11AndAbove(MAGIC);
-        table.getVersionDataMap().keySet().removeIf(version -> version != PROTOCOL_V15);
+        VersionTable table = N2NVersionTableConstant.forLeiosFetch(MAGIC);
+        table.getVersionDataMap().keySet().removeIf(version -> version != PROTOCOL_V16);
         HandshakeAgent agent = new HandshakeAgent(table);
-        refuse(agent, new ReasonHandshakeDecodeError(PROTOCOL_V15, "cannot decode"));
+        refuse(agent, new ReasonHandshakeDecodeError(PROTOCOL_V16, NODE_11_2_0));
         assertNull(agent.getDroppedVersion());
-        assertTrue(table.getVersionDataMap().containsKey(PROTOCOL_V15));
+        assertTrue(table.getVersionDataMap().containsKey(PROTOCOL_V16));
     }
 
     @Test
