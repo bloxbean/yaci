@@ -169,6 +169,31 @@ class CompleteBlocksEndToEndTest {
     }
 
     @Test
+    void aSideConnectionRefusedForUndecodableV16IsReplacedWithoutV16AndTheBlockArrives() throws Exception {
+        peer.undecodableV16 = true; //cardano-node 11.2.0: the side connection's V16 is refused
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC);
+        CompleteBlockAssemblerTest.Recorder listener = recorder();
+        sync.start(listener);
+
+        sync.fetch(p31396, p31396);
+        waitForBatchDone(listener, 1, 40);
+
+        assertThat(listener.outcomes()).containsExactly(Outcome.RETRYING);
+        assertThat(listener.blocks).hasSize(1);
+        assertThat(listener.blocks.get(0).getTransactionBodies()).extracting(TransactionBody::getTxHash)
+                .containsExactlyElementsOf(FakeN2NPeer.txIds());
+        //the next side connection offered up to V15 and got it: the transactions request has V15's integer bitmap
+        List<java.util.Set<Long>> proposals = peer.received(0).stream()
+                .map(r -> FakeRangePeer.proposedVersions(r.payload())).toList();
+        assertThat(proposals).filteredOn(p -> p.contains(16L)).hasSize(1);
+        assertThat(proposals.get(proposals.size() - 1)).doesNotContain(16L).contains(15L);
+        FakeN2NPeer.Received txsRequest = peer.received(19).stream().filter(r -> r.tag() == 3).findFirst()
+                .orElseThrow();
+        assertThat(((MsgLeiosBlockTxsRequest) LeiosFetchStateBase.deserialize(txsRequest.payload())).getEncoding())
+                .isNotEqualTo(MsgLeiosBlockTxsRequest.BitmapEncoding.BYTE_STRING);
+    }
+
+    @Test
     void aFetchWhileARangeIsHeldOnACertifyingBlockIsRejectedAndTheRangeCompletes() throws Exception {
         sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC);
         CompleteBlockAssemblerTest.Recorder listener = recorder();

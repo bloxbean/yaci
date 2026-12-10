@@ -14,6 +14,7 @@ import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Tip;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.N2NVersionData;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.ReasonHandshakeDecodeError;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.ReasonVersionMismatch;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.Refuse;
 import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
@@ -63,6 +64,11 @@ final class FakeN2NPeer implements AutoCloseable {
      */
     volatile long acceptVersion = 0;
     volatile long acceptMagic = MAGIC;
+    /**
+     * As cardano-node 11.2.0, whose V16 data needs a fifth item (perasSupport): a proposal with V16 is refused with a
+     * decode error for V16 and the connection closed; one without it is answered as {@link #handshake} says.
+     */
+    volatile boolean undecodableV16;
     volatile Fetch fetch = Fetch.ANSWER;
     /** The full LeiosFetch replies sent as they are: {@code [2, eb]} and {@code [4, txs]}. */
     volatile byte[] blockReply;
@@ -183,6 +189,11 @@ final class FakeN2NPeer implements AutoCloseable {
     private boolean answer(Received message, OutputStream out) throws Exception {
         switch (message.protocol()) {
             case 0 -> {
+                if (undecodableV16 && FakeRangePeer.proposedVersions(message.payload()).contains(16L)) {
+                    send(out, 0, new Refuse(new ReasonHandshakeDecodeError(16,
+                            "invalid encoding for perasSupport given the version NodeToNodeV_16: []")).serialize());
+                    return false;
+                }
                 if (handshake == Handshake.ACCEPT)
                     send(out, 0, new AcceptVersion(
                             acceptVersion > 0 ? acceptVersion : highestProposed(message.payload()),

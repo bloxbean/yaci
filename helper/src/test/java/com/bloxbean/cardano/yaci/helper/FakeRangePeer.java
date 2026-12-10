@@ -103,6 +103,11 @@ final class FakeRangePeer implements AutoCloseable {
     final Set<Integer> refuseHandshake = ConcurrentHashMap.newKeySet();
     /** If set, the handshakes of connections after the first wait for it. */
     volatile java.util.concurrent.CountDownLatch holdHandshake;
+    /**
+     * As cardano-node 11.2.0, whose V16 data needs a fifth item (perasSupport): a proposal with V16 is refused with a
+     * decode error for V16 and the connection closed; one without it is accepted at V15.
+     */
+    volatile boolean undecodableV16;
     /** If set, a ChainSync request it accepts is answered with bytes no decoder reads. */
     volatile java.util.function.Predicate<Received> unreadableChainSync;
     /** LeiosFetch replies, sent as they are: {@code [2, eb]} and {@code [4, txs]}; null: no reply. */
@@ -223,6 +228,13 @@ final class FakeRangePeer implements AutoCloseable {
                     return true;
                 if (closeBeforeHandshake.contains(message.connection()))
                     return false;
+                if (undecodableV16 && proposedVersions(message.payload()).contains(16L)) {
+                    send(out, 0, new com.bloxbean.cardano.yaci.core.protocol.handshake.messages.Refuse(
+                            new com.bloxbean.cardano.yaci.core.protocol.handshake.messages.ReasonHandshakeDecodeError(
+                                    16, "invalid encoding for perasSupport given the version NodeToNodeV_16: []"))
+                            .serialize());
+                    return false;
+                }
                 if (refuseHandshake.contains(message.connection()))
                     send(out, 0, new com.bloxbean.cardano.yaci.core.protocol.handshake.messages.Refuse(
                             new com.bloxbean.cardano.yaci.core.protocol.handshake.messages.ReasonVersionMismatch(
@@ -422,6 +434,24 @@ final class FakeRangePeer implements AutoCloseable {
             send(out, protocol, java.util.Arrays.copyOfRange(payload, offset, Math.min(payload.length, offset + 64)));
             Thread.sleep(Math.max(1, totalMillis / segments));
         }
+    }
+
+    /** The versions a {@code MsgProposeVersions [0, {version => data}]} offers. */
+    static Set<Long> proposedVersions(byte[] payload) {
+        try {
+            Array items = (Array) CborDecoder.decode(payload).get(0);
+            Set<Long> versions = new java.util.TreeSet<>();
+            for (DataItem key : ((co.nstant.in.cbor.model.Map) items.getDataItems().get(1)).getKeys())
+                versions.add(((UnsignedInteger) key).getValue().longValue());
+            return versions;
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** The versions each handshake proposed, in the order they arrived. */
+    List<Set<Long>> proposals() {
+        return received.stream().filter(r -> r.protocol() == 0).map(r -> proposedVersions(r.payload())).toList();
     }
 
     private static void send(OutputStream out, int protocol, byte[] payload) throws IOException {

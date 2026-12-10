@@ -99,6 +99,11 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
     };
     /** Side connections opened by this resolver (debug log and tests). */
     private final AtomicLong sidesOpened = new AtomicLong();
+    /**
+     * The versions every side connection offers, for the main connection's magic: one table, so a version a peer
+     * could not decode, which the handshake drops from it, is not offered again by the next side connection.
+     */
+    private VersionTable offered;
 
     /** @param peer where the side connection dials, read for each new connection (the main connection's address) */
     EndorserBlockResolver(Supplier<PeerAddress> peer, LongSupplier mainMagic, EbAnnouncementCache cache,
@@ -325,7 +330,8 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
             //admitted with cancellation: a stopped start or a given-up attempt creates and dials nothing, and a stop
             //after this finds the connection registered and closes it
             deadline.admitDial("before opening a side connection", () -> {
-                opened[0] = new Side(address, magic, deadline.remainingMillis()); //its event loop: only once admitted
+                //its event loop: only once admitted
+                opened[0] = new Side(address, magic, offeredFor(magic), deadline.remainingMillis());
                 side.set(opened[0]);
                 opened[0].start(deadline::isCancelled); //only starts the connecting thread
             });
@@ -335,6 +341,14 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
         }
         current.lastUsedNanos = System.nanoTime(); //in use: the idle timer does not close it under an attempt
         return current;
+    }
+
+    /** Under the resolver's lock (completeCounted): the table for {@code magic}, a new one when the magic changed. */
+    private VersionTable offeredFor(long magic) {
+        if (offered == null || offered.getVersionDataMap().get(N2NVersionTableConstant.PROTOCOL_V15)
+                .getNetworkMagic() != magic)
+            offered = N2NVersionTableConstant.forLeiosFetch(magic);
+        return offered;
     }
 
     /** Closes a side connection, and detaches it only if it is still the current one (I4). */
@@ -416,10 +430,10 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
         private volatile CompletableFuture<LeiosRawCbor> blockReply = new CompletableFuture<>();
         private volatile CompletableFuture<LeiosRawCbor> txsReply = new CompletableFuture<>();
 
-        private Side(PeerAddress address, long magic, long connectTimeoutMillis) {
+        private Side(PeerAddress address, long magic, VersionTable offered, long connectTimeoutMillis) {
             this.address = address;
             this.magic = magic;
-            this.offered = N2NVersionTableConstant.forLeiosFetch(magic);
+            this.offered = offered;
             this.handshakeAgent = new HandshakeAgent(offered);
             this.handshakeAgent.setSuppressConnectionInfoLog(true);
             this.fetchAgent = new LeiosFetchAgent();

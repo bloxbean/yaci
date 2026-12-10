@@ -171,6 +171,32 @@ class WindowedRangeTest {
     }
 
     @Test
+    void aPeerThatCannotDecodeV16IsReconnectedAtOnceWithoutItAndNeverOfferedItAgain() throws Exception {
+        List<RangeTestBlock> c = chain(12);
+        peer.select(c);
+        peer.undecodableV16 = true; //cardano-node 11.2.0
+        long started = System.nanoTime();
+        start(3, 4);
+
+        fetch(c.get(0), c.get(11));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        //the retry is immediate: not after the policy's retry delay (8 s by default)
+        assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).isLessThan(5_000);
+        assertThat(peer.connections.get()).isEqualTo(2);
+        assertThat(peer.proposals().get(0)).contains(16L, 15L);
+        assertThat(peer.proposals().get(1)).doesNotContain(16L).contains(15L);
+        assertThat(client(sync).getAcceptedVersion().getVersionNumber()).isEqualTo(15);
+
+        //a later reconnect of the same start does not offer V16 again
+        peer.dropConnections();
+        waitUntil(() -> peer.proposals().size() == 3, 10_000);
+        assertThat(peer.proposals().get(2)).doesNotContain(16L).contains(15L);
+        assertThat(peer.connections.get()).isEqualTo(3);
+    }
+
+    @Test
     void theMutableZoneIsFetchedOnlyAfterItsHeadersReachTo() throws Exception {
         List<RangeTestBlock> c = chain(30);
         peer.select(c);
