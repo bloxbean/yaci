@@ -740,7 +740,8 @@ class WindowedRangeTest {
     void withTheFeatureOffTheRangeIsTodaysSingleRequest() throws Exception {
         List<RangeTestBlock> c = chain(10);
         peer.select(c);
-        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC);
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
+                LeiosConfig.builder().oneConnection(false).build());
         sync.start(listener);
 
         fetch(c.get(0), c.get(9));
@@ -752,10 +753,12 @@ class WindowedRangeTest {
     }
 
     @Test
-    void theOptInDefaultsToTheSystemProperty() {
+    void oneConnectionIsOnUnlessTheSystemPropertySaysFalse() {
         String old = System.getProperty(LeiosConfig.ONE_CONNECTION_PROPERTY);
         try {
             System.clearProperty(LeiosConfig.ONE_CONNECTION_PROPERTY);
+            assertThat(LeiosConfig.defaultConfig().isOneConnection()).isTrue();
+            System.setProperty(LeiosConfig.ONE_CONNECTION_PROPERTY, "false");
             assertThat(LeiosConfig.defaultConfig().isOneConnection()).isFalse();
             System.setProperty(LeiosConfig.ONE_CONNECTION_PROPERTY, "true");
             assertThat(LeiosConfig.defaultConfig().isOneConnection()).isTrue();

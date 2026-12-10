@@ -25,7 +25,10 @@ import lombok.ToString;
 @EqualsAndHashCode
 @Builder(toBuilder = true)
 public class LeiosConfig {
-    /** The system property that gives {@link #oneConnection} its default: {@code -Dyaci.leios.oneConnection=true}. */
+    /**
+     * The system property that gives {@link #oneConnection} its default. On unless set to {@code false}:
+     * {@code -Dyaci.leios.oneConnection=false} returns {@link BlockRangeSync} to the side-connection path.
+     */
     public static final String ONE_CONNECTION_PROPERTY = "yaci.leios.oneConnection";
 
     /**
@@ -52,24 +55,25 @@ public class LeiosConfig {
     private int endorserBlockReadAhead = 0;
 
     /**
-     * Experimental (ADR 0018 D7), off by default: sync on one connection per peer. Its default is the system property
-     * {@value #ONE_CONNECTION_PROPERTY}, so helpers built with the default-config constructors pick it up.
+     * On by default (ADR 0018 D7, owner decision 2026-12-11): sync on one connection per peer. Its default is the
+     * system property {@value #ONE_CONNECTION_PROPERTY}, true unless set to {@code false}, so helpers built with the
+     * default-config constructors pick it up.
      * <p>
      * In this release it changes {@link BlockRangeSync} only: {@code fetch(from, to)} reads the range's headers
      * over ChainSync and fetches its blocks in bounded BlockFetch windows along the verified path from {@code from} to
-     * {@code to} (ADR 0018 D4), on the one main connection. A range that is not such a path, and the rest of a range
-     * after a verification fault, use the single request of today. A block that fails to parse is such a fault: the
-     * rest of that range uses today's request, which reports it in place. Listener callbacks are unchanged; endorser
-     * blocks still come over the side connection, and {@link #endorserBlockReadAhead} is ignored. {@code fetch}
-     * throws while a range is in progress.
+     * {@code to} (ADR 0018 D4), on the one main connection, which also carries LeiosFetch for endorser blocks (D3).
+     * A range that is not such a path, and the rest of a range after a verification fault, use the single request of
+     * today. A block that fails to parse is such a fault: the rest of that range uses today's request, which reports
+     * it in place. Listener callbacks are unchanged; {@link #endorserBlockReadAhead} is ignored. {@code fetch} throws
+     * while a range is in progress.
      * <p>
      * A windowed start's callbacks go through its in-order delivery queue (ADR 0018 D2), on a delivery thread, never
      * on the connection's event loop; windowed starts that share a listener take turns there (the gate, D1); once a
      * start is stopped no callback is admitted (I-Stop). {@link BlockSync} is not changed yet (until D10). False:
-     * everything works as before.
+     * the side-connection path of earlier releases.
      */
     @Builder.Default
-    private boolean oneConnection = Boolean.getBoolean(ONE_CONNECTION_PROPERTY);
+    private boolean oneConnection = !"false".equalsIgnoreCase(System.getProperty(ONE_CONNECTION_PROPERTY));
 
     /**
      * The security parameter k (ADR 0018 D4): blocks within k of a range's last block are delivered only once the

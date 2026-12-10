@@ -29,6 +29,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * ChainSync and LeiosFetch: block 31396 reaches the listener with the 236 transactions of EB d0a14566…, in EB order.
  */
 class CompleteBlocksEndToEndTest {
+    /** These tests cover the side-connection path, which is no longer the default (ADR 0018 D7). */
+    private static final LeiosConfig SIDE_PATH = LeiosConfig.builder().oneConnection(false).build();
+
     private FakeN2NPeer peer;
     private BlockRangeSync sync;
     private Point p31395;
@@ -57,7 +60,7 @@ class CompleteBlocksEndToEndTest {
 
     @Test
     void aRangeStartingOnACertifyingBlockDeliversItCompleteWithoutItsParent() throws Exception {
-        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC);
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC, SIDE_PATH);
         CompleteBlockAssemblerTest.Recorder listener = recorder();
         sync.start(listener);
 
@@ -94,7 +97,7 @@ class CompleteBlocksEndToEndTest {
         //31395 certifies too, and its parent is not served: skip mode delivers it as received after its budget
         peer.intersectNotFound = true; //no parent can be found on the peer: only the cache can complete 31396
         sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC,
-                LeiosConfig.builder().skipUnavailableEndorserBlocks(true).build(), 1_500, 200);
+                SIDE_PATH.toBuilder().skipUnavailableEndorserBlocks(true).build(), 1_500, 200);
         CompleteBlockAssemblerTest.Recorder listener = recorder();
         sync.start(listener);
 
@@ -113,7 +116,7 @@ class CompleteBlocksEndToEndTest {
 
     @Test
     void aFetchFromInsideBatchDoneWorksAsOnNext() throws Exception {
-        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC); //the default LeiosConfig
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC, SIDE_PATH); //the default LeiosConfig, on the side path
         CompleteBlockAssemblerTest.Recorder listener = recorder();
         java.util.concurrent.atomic.AtomicReference<Throwable> failed = new java.util.concurrent.atomic.AtomicReference<>();
         AtomicBoolean fetchedAgain = new AtomicBoolean();
@@ -138,7 +141,7 @@ class CompleteBlocksEndToEndTest {
     @Test
     void aParentSearchThatGetsNoAnswerIsRetriedAndTheBlockArrivesWithinTheBudget() throws Exception {
         peer.silentIntersectConnections = 1; //the first parent lookup's FindIntersect is never answered
-        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC);
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC, SIDE_PATH);
         CompleteBlockAssemblerTest.Recorder listener = recorder();
         sync.start(listener);
 
@@ -153,7 +156,7 @@ class CompleteBlocksEndToEndTest {
     @Test
     void aSideConnectionThatNeverAnswersIsReplacedAndTheBlockArrivesWithinTheBudget() throws Exception {
         peer.silentLeiosFetchConnections = 1; //the first side connection's request is never answered
-        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC);
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC, SIDE_PATH);
         CompleteBlockAssemblerTest.Recorder listener = recorder();
         sync.start(listener);
 
@@ -171,7 +174,7 @@ class CompleteBlocksEndToEndTest {
     @Test
     void aSideConnectionRefusedForUndecodableV16IsReplacedWithoutV16AndTheBlockArrives() throws Exception {
         peer.undecodableV16 = true; //cardano-node 11.2.0: the side connection's V16 is refused
-        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC);
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC, SIDE_PATH);
         CompleteBlockAssemblerTest.Recorder listener = recorder();
         sync.start(listener);
 
@@ -195,7 +198,7 @@ class CompleteBlocksEndToEndTest {
 
     @Test
     void aFetchWhileARangeIsHeldOnACertifyingBlockIsRejectedAndTheRangeCompletes() throws Exception {
-        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC);
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC, SIDE_PATH);
         CompleteBlockAssemblerTest.Recorder listener = recorder();
         sync.start(listener);
         CountDownLatch hold = new CountDownLatch(1);
@@ -220,7 +223,7 @@ class CompleteBlocksEndToEndTest {
     @Test
     void aHaltedRangeRejectsFetchAndResumesWithRestartThenFetch() throws Exception {
         peer.fetch = FakeN2NPeer.Fetch.CLOSE;
-        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC, LeiosConfig.defaultConfig(),
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeN2NPeer.MAGIC, SIDE_PATH,
                 1_000, 200);
         CompleteBlockAssemblerTest.Recorder first = recorder();
         sync.start(first);

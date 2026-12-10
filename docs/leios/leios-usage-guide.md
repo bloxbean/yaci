@@ -41,7 +41,14 @@ blockSync.startSync(point, new BlockChainDataListener() {
 
 `BlockRangeSync` works the same way for history.
 
-What happens underneath, for a certifying block only:
+`BlockRangeSync` syncs on **one connection** per peer by default (ADR 0018): ChainSync headers, BlockFetch windows
+along the verified header path, and LeiosFetch for EBs, all on the main connection, with callbacks delivered in
+order from a delivery thread. On Musashi `rc-2026w49` this syncs the chain from genesis in about 11 to 17 minutes,
+against about 1 h 40 min on the side-connection path. `-Dyaci.leios.oneConnection=false` (or
+`LeiosConfig.builder().oneConnection(false)`) returns to the side-connection path described below. `BlockSync`
+always uses the side-connection path for now.
+
+What happens underneath on the side-connection path, for a certifying block only:
 
 - Inside the `onBlock` call, Yaci fetches the EB and its transactions over LeiosFetch on a **side connection** to
   the same peer. The main connection (ChainSync, BlockFetch, KeepAlive) is unchanged.
@@ -125,6 +132,7 @@ BlockRangeSync rangeSync = new BlockRangeSync(host, port, 164L, leiosConfig);
 | Setting | Default | Meaning |
 | :--- | :--- | :--- |
 | `inlineEndorserBlockTxs` | `true` | `false`: certifying blocks are delivered as received (no EB transactions, `leiosEndorserBlock == null`), and no side connection is opened. |
+| `oneConnection` | `true` (system property `yaci.leios.oneConnection`) | `BlockRangeSync` only: one connection per peer (ADR 0018). `false`: the side-connection path. With it on, `fetch` also throws while the previous range is in progress. |
 | `skipUnavailableEndorserBlocks` | `false` | `false` (strict): halt the sync when the 45 s budget runs out. `true`: deliver the block without its EB transactions and report `DELIVERED_WITHOUT_EB_TXS`. |
 
 `BlockRangeSync.fetch` works as on `next`, including from inside `batchDone`. With inlining on it also throws
