@@ -5,6 +5,7 @@ import com.bloxbean.cardano.yaci.core.protocol.Message;
 import com.bloxbean.cardano.yaci.core.protocol.StallClock;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
 import com.bloxbean.cardano.yaci.core.protocol.leios.LeiosRawCbor;
+import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.messages.MsgLeiosBlockTxsRequest;
 import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.messages.MsgLeiosFetchError;
 import io.netty.channel.Channel;
 import io.netty.channel.EventLoop;
@@ -56,6 +57,8 @@ final class LeiosFetchGeneration {
     private volatile Phase phase = Phase.AWAITING_HANDSHAKE;
     /** Why the generation ended; set just before {@code phase} becomes {@code ENDED}. */
     private String endReason;
+    /** The node-to-node version this connection's handshake accepted, once {@code READY}. */
+    private long acceptedVersion;
 
     LeiosFetchGeneration(PipelinedLeiosFetchAgent agent, Channel channel, int maxInFlight, long maxInFlightBytes) {
         this.agent = agent;
@@ -92,6 +95,7 @@ final class LeiosFetchGeneration {
             end("LeiosFetch is not used on this connection: " + problem, false);
             return;
         }
+        acceptedVersion = accepted.getVersionNumber();
         phase = Phase.READY;
         writeWhileCapsAllow();
     }
@@ -255,7 +259,8 @@ final class LeiosFetchGeneration {
         fifoBytes += request.expectedBytes();
         agent.depthReached(fifo.size());
         try {
-            agent.write(channel, request.message());
+            agent.write(channel, request.message() instanceof MsgLeiosBlockTxsRequest txs
+                    ? txs.forVersion(acceptedVersion) : request.message());
         } catch (RuntimeException e) {
             //whether the peer got any of it is unknown: the FIFO cannot be trusted
             abort("a write failed: " + e);
