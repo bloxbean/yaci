@@ -25,8 +25,8 @@ class SideDialLeakTest {
     }
 
     private static Block certifying(EbAnnouncementCache cache) throws Exception {
-        Block certifying = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-10027.hex"));
-        cache.put(certifying.getHeader().getHeaderBody().getPrevHash(), 204753,
+        Block certifying = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-31396.hex"));
+        cache.put(certifying.getHeader().getHeaderBody().getPrevHash(), 655205,
                 EbAnnouncement.builder().hash("ab".repeat(32)).size(100).build());
         return certifying;
     }

@@ -35,11 +35,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * ADR 0016 D3a and D4a against a local fake peer serving the Musashi w42 fixtures: EB {@code f951f865…} (8,534 bytes,
- * 237 transactions), announced by block 10026 at slot 204753.
+ * ADR 0016 D3a and D4a against a local fake peer serving the Musashi w49 fixtures: EB {@code d0a14566…} (8,734 bytes,
+ * 236 transactions), announced by block 31395 at slot 655205.
  */
 class EndorserBlockResolverTest {
-    static final String EB = "f951f865a92d7a26817cce411b9d75b4e6e86315649602808f581e97f80675e5";
+    static final String EB = "d0a14566ac4cb78567d19d8cb1615f080dabadd5d151d98c938701ce4927f672";
 
     private FakeN2NPeer peer;
     private EndorserBlockResolver resolver;
@@ -52,13 +52,13 @@ class EndorserBlockResolverTest {
     @BeforeEach
     void setUp() throws Exception {
         peer = new FakeN2NPeer();
-        peer.blockReply = FakeN2NPeer.fixture("msg-leios-block-f951f865.hex");
-        peer.txsReply = FakeN2NPeer.fixture("msg-leios-block-txs-f951f865.hex");
-        Block announcing = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-10026.hex"));
+        peer.blockReply = FakeN2NPeer.fixture("msg-leios-block-d0a14566.hex");
+        peer.txsReply = FakeN2NPeer.fixture("msg-leios-block-txs-d0a14566.hex");
+        Block announcing = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-31395.hex"));
         announcement = announcing.getHeader().getHeaderBody().getEbAnnouncement();
         point = new LeiosPoint(announcing.getHeader().getHeaderBody().getSlot(), HexUtil.decodeHexString(EB));
         transactions = ((MsgLeiosBlockTxs) LeiosFetchStateBase.deserialize(peer.txsReply)).getTransactions();
-        certifying = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-10027.hex"));
+        certifying = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-31396.hex"));
         resolver = resolver(EndorserBlockResolver.KEEP_ALIVE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS);
     }
 
@@ -70,26 +70,28 @@ class EndorserBlockResolverTest {
 
     @Test
     void fetchesTheEndorserBlockAndAllItsTransactions() throws Exception {
+        peer.acceptVersion = 15; //the prototype's integer windows
         assertThat(announcement.getHash()).isEqualTo(EB);
-        assertThat(point.getSlot()).isEqualTo(204753);
+        assertThat(point.getSlot()).isEqualTo(655205);
 
         List<String> fetched = complete(announcement, deadline(5_000));
 
-        assertThat(fetched).containsExactlyElementsOf(FakeN2NPeer.dbSyncIds());
+        assertThat(fetched).containsExactlyElementsOf(FakeN2NPeer.txIds());
         //one request for the EB, one for all its transactions
         assertThat(peer.received(19)).extracting(FakeN2NPeer.Received::tag).containsExactly(1, 3);
         assertThat(HexUtil.encodeHexString(peer.received(19).get(1).payload())).endsWith(
-                "bf001bffffffffffffffff011bffffffffffffffff021bffffffffffffffff031bfffffffffff80000ff");
+                "bf001bffffffffffffffff011bffffffffffffffff021bffffffffffffffff031bfffffffffff00000ff");
     }
 
     @Test
     void v16UsesByteStringsForEachTransactionWindow() throws Exception {
         peer.acceptVersion = 16;
         peer.ebTransactions = transactions;
-        assertThat(complete(announcement, deadline(5_000))).containsExactlyElementsOf(FakeN2NPeer.dbSyncIds());
+        assertThat(complete(announcement, deadline(5_000))).containsExactlyElementsOf(FakeN2NPeer.txIds());
         byte[] request = peer.received(19).get(1).payload();
-        assertThat(HexUtil.encodeHexString(request)).endsWith(
-                "bf0048ffffffffffffffff0148ffffffffffffffff0248ffffffffffffffff0348fffffffffff80000ff");
+        //byte for byte the request the w49 relay answered with the fixture (leios/w49/README.md)
+        assertThat(HexUtil.encodeHexString(request)).isEqualTo("8303821a0009ff655820" + EB
+                + "bf0048ffffffffffffffff0148ffffffffffffffff0248ffffffffffffffff0348fffffffffff00000ff");
     }
 
     @Test
@@ -114,7 +116,7 @@ class EndorserBlockResolverTest {
 
     @Test
     void transactionsAreRequestedInBatchesARelayEnforcingTheLimitAccepts() throws Exception {
-        long limit = 20_000; //the fixture's 237 transactions need several batches
+        long limit = 20_000; //the fixture's 236 transactions need several batches
         peer.ebTransactions = transactions;
         peer.txsRequestLimit = limit;
         resolver.close();
@@ -122,7 +124,7 @@ class EndorserBlockResolverTest {
 
         List<String> fetched = complete(announcement, deadline(10_000));
 
-        assertThat(fetched).containsExactlyElementsOf(FakeN2NPeer.dbSyncIds()); //all, in EB order
+        assertThat(fetched).containsExactlyElementsOf(FakeN2NPeer.txIds()); //all, in EB order
         long total = transactions.stream().mapToLong(tx -> tx.length).sum();
         assertThat(peer.txsRequestBytes).hasSizeGreaterThan(1).allMatch(bytes -> bytes <= limit);
         assertThat(peer.txsRequestBytes.stream().mapToLong(Long::longValue).sum()).isEqualTo(total);
@@ -208,8 +210,8 @@ class EndorserBlockResolverTest {
     void aRangeBitmapSpansWindows() {
         assertThat(EndorserBlockResolver.range(62, 66).getWindows())
                 .containsExactly(java.util.Map.entry(0, 0b11L), java.util.Map.entry(1, 0b11L << 62));
-        assertThat(EndorserBlockResolver.range(0, 237)).isEqualTo(
-                com.bloxbean.cardano.yaci.core.protocol.leios.LeiosTxBitmap.firstN(237));
+        assertThat(EndorserBlockResolver.range(0, 236)).isEqualTo(
+                com.bloxbean.cardano.yaci.core.protocol.leios.LeiosTxBitmap.firstN(236));
     }
 
     @Test
@@ -305,7 +307,7 @@ class EndorserBlockResolverTest {
                 .isInstanceOf(TimeoutException.class).hasMessageContaining("within 500 ms");
         assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isLessThan(5_000);
 
-        assertThat(complete(announcement, deadline(60_000))).hasSize(237);
+        assertThat(complete(announcement, deadline(60_000))).hasSize(236);
         assertThat(peer.connections.get()).isEqualTo(2);
     }
 
@@ -318,7 +320,7 @@ class EndorserBlockResolverTest {
         peer.leiosFetchSegmentDelayMillis = 200;
 
         long start = System.nanoTime();
-        assertThat(complete(announcement, deadline(30_000))).hasSize(237);
+        assertThat(complete(announcement, deadline(30_000))).hasSize(236);
         assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isGreaterThan(1_500); //> the limit
         assertThat(peer.connections.get()).isEqualTo(1);
     }
@@ -377,17 +379,17 @@ class EndorserBlockResolverTest {
     @Test
     void aTransactionThatDoesNotMatchItsEntryIsRejected() throws Exception {
         List<byte[]> tampered = new ArrayList<>(transactions);
-        byte[] last = tampered.get(236).clone();
+        byte[] last = tampered.get(235).clone();
         last[last.length - 2] ^= 1;
-        tampered.set(236, last);
+        tampered.set(235, last);
         peer.txsReply = txsMessage(tampered);
 
         assertThatThrownBy(() -> complete(announcement, deadline(5_000)))
-                .hasMessageContaining("transaction 236");
+                .hasMessageContaining("transaction 235");
 
-        peer.txsReply = txsMessage(transactions.subList(0, 236));
+        peer.txsReply = txsMessage(transactions.subList(0, 235));
         assertThatThrownBy(() -> complete(announcement, deadline(5_000)))
-                .hasMessageContaining("Expected 237");
+                .hasMessageContaining("Expected 236");
     }
 
     @Test
@@ -462,7 +464,7 @@ class EndorserBlockResolverTest {
                 .isInstanceOf(TimeoutException.class);
 
         peer.fetch = FakeN2NPeer.Fetch.ANSWER;
-        assertThat(complete(announcement, deadline(5_000))).hasSize(237);
+        assertThat(complete(announcement, deadline(5_000))).hasSize(236);
 
         List<FakeN2NPeer.Received> requests = peer.received(19).stream().filter(r -> r.tag() == 1).toList();
         assertThat(requests).hasSize(2);
@@ -478,7 +480,7 @@ class EndorserBlockResolverTest {
         assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isLessThan(5_000);
 
         peer.fetch = FakeN2NPeer.Fetch.ANSWER;
-        assertThat(complete(announcement, deadline(5_000))).hasSize(237);
+        assertThat(complete(announcement, deadline(5_000))).hasSize(236);
     }
 
     @Test
@@ -490,7 +492,7 @@ class EndorserBlockResolverTest {
         waitUntil(() -> first.get() != null, 1_000);
 
         peer.fetch = FakeN2NPeer.Fetch.ANSWER;
-        assertThat(complete(announcement, deadline(5_000))).hasSize(237);
+        assertThat(complete(announcement, deadline(5_000))).hasSize(236);
         EndorserBlockResolver.Side second = resolver.currentSide();
         assertThat(second).isNotSameAs(first.get());
 
@@ -500,7 +502,7 @@ class EndorserBlockResolverTest {
 
         assertThat(resolver.currentSide()).isSameAs(second);
         assertThat(second.closed).isNotDone();
-        assertThat(complete(announcement, deadline(5_000))).hasSize(237);
+        assertThat(complete(announcement, deadline(5_000))).hasSize(236);
         assertThat(peer.connections.get()).isEqualTo(2);
     }
 
@@ -535,7 +537,7 @@ class EndorserBlockResolverTest {
         assertThat(keepAlivesReceived()).isEqualTo(1); //at most one in flight (I2)
 
         peer.silentKeepAlive = false;
-        assertThat(complete(announcement, deadline(5_000))).hasSize(237);
+        assertThat(complete(announcement, deadline(5_000))).hasSize(236);
         assertThat(peer.connections.get()).isEqualTo(2);
     }
 
@@ -631,7 +633,7 @@ class EndorserBlockResolverTest {
         waitUntil(() -> side.closed.isDone(), 5_000);
 
         waitUntil(() -> peer.openConnections.get() == 0, 5_000);
-        assertThat(complete(announcement, deadline(5_000))).hasSize(237);
+        assertThat(complete(announcement, deadline(5_000))).hasSize(236);
         assertThat(peer.connections.get()).isEqualTo(2);
     }
 
@@ -686,7 +688,7 @@ class EndorserBlockResolverTest {
         return entries;
     }
 
-    /** Completes block 10027, whose parent announced {@code announced} at the parent's slot: the tx ids. */
+    /** Completes block 31396, whose parent announced {@code announced} at the parent's slot: the tx ids. */
     private List<String> complete(EbAnnouncement announced, AttemptDeadline deadline) throws Exception {
         return completeBlock(announced, deadline).getTransactionBodies().stream()
                 .map(com.bloxbean.cardano.yaci.core.model.TransactionBody::getTxHash).toList();

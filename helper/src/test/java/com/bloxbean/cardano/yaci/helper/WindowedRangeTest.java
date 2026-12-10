@@ -956,10 +956,10 @@ class WindowedRangeTest {
         assertThat(d4c()).isZero();
     }
 
-    /** Musashi w42 blocks 10026 and 10027: 10027 certifies the EB 10026 announced. */
+    /** Musashi w49 blocks 31395 and 31396: 31396 certifies the EB 31395 announced. */
     private List<RangeTestBlock> certifyingChain() throws Exception {
-        List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-10026.hex")),
-                RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-10027.hex")));
+        List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31395.hex")),
+                RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31396.hex")));
         peer.select(c);
         return c;
     }
@@ -967,15 +967,15 @@ class WindowedRangeTest {
     @Test
     void aCertifyingBlockIsDeliveredCompleteOnTheWindowedPath() throws Exception {
         List<RangeTestBlock> c = certifyingChain();
-        peer.leiosBlockReply = FakeN2NPeer.fixture("msg-leios-block-f951f865.hex");
-        peer.leiosTxsReply = FakeN2NPeer.fixture("msg-leios-block-txs-f951f865.hex");
+        peer.leiosBlockReply = FakeN2NPeer.fixture("msg-leios-block-d0a14566.hex");
+        peer.leiosTxsReply = FakeN2NPeer.fixture("msg-leios-block-txs-d0a14566.hex");
         start(LeiosConfig.builder());
 
         fetch(c.get(1), c.get(1));
         awaitEnd();
 
         assertThat(listener.withoutDisconnects()).isEqualTo(batch(List.of(c.get(1))));
-        assertThat(listener.blocks.get(0).getTransactionBodies()).hasSize(237);
+        assertThat(listener.blocks.get(0).getTransactionBodies()).hasSize(236);
         assertThat(listener.blocks.get(0).getLeiosEndorserBlock().getEbHash()).isEqualTo(EndorserBlockResolverTest.EB);
         assertThat(d4c()).isZero();
     }

@@ -57,7 +57,11 @@ final class FakeN2NPeer implements AutoCloseable {
     }
 
     volatile Handshake handshake = Handshake.ACCEPT;
-    volatile long acceptVersion = 15;
+    /**
+     * The version the handshake accepts. 0, the default, accepts the highest version the client proposed, up to V16:
+     * a LeiosFetch side connection runs V16 as on Musashi w49, a connection that offers up to V15 runs V15.
+     */
+    volatile long acceptVersion = 0;
     volatile long acceptMagic = MAGIC;
     volatile Fetch fetch = Fetch.ANSWER;
     /** The full LeiosFetch replies sent as they are: {@code [2, eb]} and {@code [4, txs]}. */
@@ -180,7 +184,8 @@ final class FakeN2NPeer implements AutoCloseable {
         switch (message.protocol()) {
             case 0 -> {
                 if (handshake == Handshake.ACCEPT)
-                    send(out, 0, new AcceptVersion(acceptVersion,
+                    send(out, 0, new AcceptVersion(
+                            acceptVersion > 0 ? acceptVersion : highestProposed(message.payload()),
                             new N2NVersionData(acceptMagic, false, 0, false)).serialize());
                 else if (handshake == Handshake.REFUSE)
                     send(out, 0, new Refuse(new ReasonVersionMismatch(List.of(15L))).serialize());
@@ -234,7 +239,16 @@ final class FakeN2NPeer implements AutoCloseable {
         return true;
     }
 
-    /** The transactions a transactions request's bitmap selects, in index order. */
+    /** The highest version a {@code MsgProposeVersions [0, {version => data}]} offers, up to V16. */
+    private static long highestProposed(byte[] payload) throws Exception {
+        Array items = (Array) CborDecoder.decode(payload).get(0);
+        return ((co.nstant.in.cbor.model.Map) items.getDataItems().get(1)).getKeys().stream()
+                .mapToLong(key -> ((UnsignedInteger) key).getValue().longValue())
+                .filter(version -> version <= 16)
+                .max().orElse(15);
+    }
+
+    /** The transactions a transactions request's bitmap selects (V15 integer or V16 byte windows), in index order. */
     private static List<byte[]> requested(byte[] payload, List<byte[]> transactions) {
         var request = (com.bloxbean.cardano.yaci.core.protocol.leiosfetch.messages.MsgLeiosBlockTxsRequest)
                 com.bloxbean.cardano.yaci.core.protocol.leiosfetch.LeiosFetchStateBase.deserialize(payload);
@@ -348,13 +362,13 @@ final class FakeN2NPeer implements AutoCloseable {
         out.flush();
     }
 
-    /** The w42 fixtures of core's tests (core/src/test/resources/leios/w42). */
+    /** The w49 fixtures in core's test resources (core/src/test/resources/leios/w49). */
     static byte[] fixture(String name) throws IOException {
         return HexUtil.decodeHexString(fixtureText(name).trim());
     }
 
     static String fixtureText(String name) throws IOException {
-        for (String base : new String[]{"../core/src/test/resources/leios/w42", "core/src/test/resources/leios/w42"}) {
+        for (String base : new String[]{"../core/src/test/resources/leios/w49", "core/src/test/resources/leios/w49"}) {
             Path path = Path.of(base, name);
             if (Files.exists(path))
                 return Files.readString(path, StandardCharsets.UTF_8);
@@ -362,9 +376,10 @@ final class FakeN2NPeer implements AutoCloseable {
         throw new IOException("Fixture not found: " + name);
     }
 
-    static List<String> dbSyncIds() throws IOException {
+    /** The 236 tx ids of block 31396 in EB order, computed from the MsgLeiosBlockTxs fixture (no db-sync for w49). */
+    static List<String> txIds() throws IOException {
         List<String> ids = new ArrayList<>();
-        for (String line : fixtureText("dbsync-10027-tx-hashes.txt").lines().toList()) {
+        for (String line : fixtureText("tx-ids-31396.txt").lines().toList()) {
             if (!line.isBlank())
                 ids.add(line.trim());
         }
