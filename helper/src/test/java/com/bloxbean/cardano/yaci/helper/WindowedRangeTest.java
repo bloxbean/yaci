@@ -171,6 +171,32 @@ class WindowedRangeTest {
     }
 
     @Test
+    void aPeerThatCannotDecodeV16IsReconnectedAtOnceWithoutItAndNeverOfferedItAgain() throws Exception {
+        List<RangeTestBlock> c = chain(12);
+        peer.select(c);
+        peer.undecodableV16 = true; //cardano-node 11.2.0
+        long started = System.nanoTime();
+        start(3, 4);
+
+        fetch(c.get(0), c.get(11));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(c));
+        //the retry is immediate: not after the policy's retry delay (8 s by default)
+        assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).isLessThan(5_000);
+        assertThat(peer.connections.get()).isEqualTo(2);
+        assertThat(peer.proposals().get(0)).contains(16L, 15L);
+        assertThat(peer.proposals().get(1)).doesNotContain(16L).contains(15L);
+        assertThat(client(sync).getAcceptedVersion().getVersionNumber()).isEqualTo(15);
+
+        //a later reconnect of the same start does not offer V16 again
+        peer.dropConnections();
+        waitUntil(() -> peer.proposals().size() == 3, 10_000);
+        assertThat(peer.proposals().get(2)).doesNotContain(16L).contains(15L);
+        assertThat(peer.connections.get()).isEqualTo(3);
+    }
+
+    @Test
     void theMutableZoneIsFetchedOnlyAfterItsHeadersReachTo() throws Exception {
         List<RangeTestBlock> c = chain(30);
         peer.select(c);
@@ -714,7 +740,8 @@ class WindowedRangeTest {
     void withTheFeatureOffTheRangeIsTodaysSingleRequest() throws Exception {
         List<RangeTestBlock> c = chain(10);
         peer.select(c);
-        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC);
+        sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
+                LeiosConfig.builder().oneConnection(false).build());
         sync.start(listener);
 
         fetch(c.get(0), c.get(9));
@@ -726,10 +753,12 @@ class WindowedRangeTest {
     }
 
     @Test
-    void theOptInDefaultsToTheSystemProperty() {
+    void oneConnectionIsOnUnlessTheSystemPropertySaysFalse() {
         String old = System.getProperty(LeiosConfig.ONE_CONNECTION_PROPERTY);
         try {
             System.clearProperty(LeiosConfig.ONE_CONNECTION_PROPERTY);
+            assertThat(LeiosConfig.defaultConfig().isOneConnection()).isTrue();
+            System.setProperty(LeiosConfig.ONE_CONNECTION_PROPERTY, "false");
             assertThat(LeiosConfig.defaultConfig().isOneConnection()).isFalse();
             System.setProperty(LeiosConfig.ONE_CONNECTION_PROPERTY, "true");
             assertThat(LeiosConfig.defaultConfig().isOneConnection()).isTrue();
@@ -956,10 +985,10 @@ class WindowedRangeTest {
         assertThat(d4c()).isZero();
     }
 
-    /** Musashi w42 blocks 10026 and 10027: 10027 certifies the EB 10026 announced. */
+    /** Musashi w49 blocks 31395 and 31396: 31396 certifies the EB 31395 announced. */
     private List<RangeTestBlock> certifyingChain() throws Exception {
-        List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-10026.hex")),
-                RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-10027.hex")));
+        List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31395.hex")),
+                RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31396.hex")));
         peer.select(c);
         return c;
     }
@@ -967,15 +996,15 @@ class WindowedRangeTest {
     @Test
     void aCertifyingBlockIsDeliveredCompleteOnTheWindowedPath() throws Exception {
         List<RangeTestBlock> c = certifyingChain();
-        peer.leiosBlockReply = FakeN2NPeer.fixture("msg-leios-block-f951f865.hex");
-        peer.leiosTxsReply = FakeN2NPeer.fixture("msg-leios-block-txs-f951f865.hex");
+        peer.leiosBlockReply = FakeN2NPeer.fixture("msg-leios-block-d0a14566.hex");
+        peer.leiosTxsReply = FakeN2NPeer.fixture("msg-leios-block-txs-d0a14566.hex");
         start(LeiosConfig.builder());
 
         fetch(c.get(1), c.get(1));
         awaitEnd();
 
         assertThat(listener.withoutDisconnects()).isEqualTo(batch(List.of(c.get(1))));
-        assertThat(listener.blocks.get(0).getTransactionBodies()).hasSize(237);
+        assertThat(listener.blocks.get(0).getTransactionBodies()).hasSize(236);
         assertThat(listener.blocks.get(0).getLeiosEndorserBlock().getEbHash()).isEqualTo(EndorserBlockResolverTest.EB);
         assertThat(d4c()).isZero();
     }

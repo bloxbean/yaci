@@ -36,7 +36,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *       candidate in turn, with the local bind fallback. A failed connect, a refused handshake, or none within the
  *       handshake timeout moves on to the next candidate; after the last, the next cycle follows the retry delay while
  *       the policy allows one, else the start ends. After the close of an accepted link a new cycle starts at
- *       once.</li>
+ *       once. A refusal for a version the peer could not decode, which the handshake then stops offering
+ *       ({@code HandshakeAgent#getDroppedVersion}), tries the same candidate again at once.</li>
  *   <li><b>onDisconnect</b> is reported as today: when a connection is made (as {@code Session} reports it) and when
  *       it closes, except during a private replacement ({@link Owner#disconnected} says which).</li>
  *   <li><b>Private replacement</b> (D4c entry): the current link is closed; nothing is reported until a handshake
@@ -338,7 +339,12 @@ final class StartConnection {
             return; //a retired start closes its link itself
         link.cancelHandshakeTimeout();
         if (!accepted) {
-            log.warn("Connection attempt {}: the handshake was refused", link.generation);
+            Long dropped = link.handshake.getDroppedVersion();
+            if (dropped != null)
+                log.warn("Connection attempt {}: the handshake was refused, the peer could not decode V{}; "
+                        + "reconnecting without it", link.generation, dropped);
+            else
+                log.warn("Connection attempt {}: the handshake was refused", link.generation);
             link.close(); //closed() moves on to the next candidate
             return;
         }
@@ -508,7 +514,9 @@ final class StartConnection {
                 owner.disconnected(Disconnect.CLOSE); //genuine, as today; also a retired start's close (I-Stop)
         } finally {
             if (!retired.get()) {
-                if (!wasAccepted) //refused or silent: the cycle goes on with its next candidate
+                if (!wasAccepted && link.handshake.getDroppedVersion() != null) //once per version: the table
+                    tryCandidate(link.addresses(), link.index(), false, null); //no longer offers it
+                else if (!wasAccepted) //refused or silent: the cycle goes on with its next candidate
                     tryCandidate(link.addresses(), link.index() + 1, false,
                             new IllegalStateException("The connection closed without an accepted handshake"));
                 else if (replacement != null || policy.config().isAutoReconnect())

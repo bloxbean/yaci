@@ -273,9 +273,9 @@ class DeliveryQueueTest {
 
     @Test
     void aStrictHaltBehindABlockedCallbackStillDeliversItsReportAndWhatPrecededIt() throws Exception {
-        List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-10026.hex")),
-                RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-10027.hex")));
-        peer.select(c); //no LeiosFetch reply: 10026's endorser block cannot be had
+        List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31395.hex")),
+                RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31396.hex")));
+        peer.select(c); //no LeiosFetch reply: 31395's endorser block cannot be had
         CountDownLatch inRetrying = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         listener.onCall = call -> {
@@ -288,8 +288,10 @@ class DeliveryQueueTest {
                 }
             }
         };
+        //the budget is well above the 1-2 s that 31395's parent search takes from slot 655205 (its parent
+        //is not served), so a first attempt fails and is retried before the halt
         sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
-                LeiosConfig.builder().oneConnection(true).build(), 1_500, 200);
+                LeiosConfig.builder().oneConnection(true).build(), 6_000, 200);
         sync.start(listener);
 
         sync.fetch(c.get(0).point(), c.get(1).point());
@@ -463,9 +465,9 @@ class DeliveryQueueTest {
 
     @Test
     void aStopAfterAHaltWasReportedDeliversNothingMore() throws Exception {
-        List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-10026.hex")),
-                RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-10027.hex")));
-        peer.select(c); //no LeiosFetch reply: 10026's endorser block cannot be had
+        List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31395.hex")),
+                RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31396.hex")));
+        peer.select(c); //no LeiosFetch reply: 31395's endorser block cannot be had
         CountDownLatch inRetrying = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         listener.onCall = call -> {
@@ -478,8 +480,9 @@ class DeliveryQueueTest {
                 }
             }
         };
+        //a budget well above 31395's parent search (as in the test above), for a first attempt to be retried
         sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC,
-                LeiosConfig.builder().oneConnection(true).build(), 1_500, 200);
+                LeiosConfig.builder().oneConnection(true).build(), 6_000, 200);
         sync.start(listener);
         sync.fetch(c.get(0).point(), c.get(1).point());
         assertThat(inRetrying.await(20, TimeUnit.SECONDS)).isTrue();

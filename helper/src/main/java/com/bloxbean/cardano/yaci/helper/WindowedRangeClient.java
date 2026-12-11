@@ -119,7 +119,11 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
                         BlockfetchAgentListener listener, DeliveryQueue queue, BooleanSupplier halted,
                         StartConnection.Timings timings, CompleteBlockAssembler assembler) {
         policy.validate(); //a configuration that can never connect fails the start now
-        this.versionTable = N2NVersionTableConstant.v4AndAbove(protocolMagic);
+        // With Leios, LeiosFetch runs on this connection (ADR 0018), which a Leios node serves from V16. The
+        // connection runs no transaction submission, so V16 changes nothing else here.
+        this.versionTable = assembler != null
+                ? N2NVersionTableConstant.withV16(N2NVersionTableConstant.v4AndAbove(protocolMagic))
+                : N2NVersionTableConstant.v4AndAbove(protocolMagic);
         this.settings = settings;
         this.delivery = new Deliveries(RangeDelivery.synchronous(listener),
                 assembler != null ? assembler.cache() : null);

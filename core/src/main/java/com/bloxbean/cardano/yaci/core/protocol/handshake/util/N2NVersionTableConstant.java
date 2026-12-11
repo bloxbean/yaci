@@ -21,6 +21,7 @@ public class N2NVersionTableConstant {
     public final static long PROTOCOL_V13 = 13;
     public final static long PROTOCOL_V14 = 14;
     public final static long PROTOCOL_V15 = 15; //srv support
+    public static final long PROTOCOL_V16 = 16;
     public final static long PROTOCOL_V100 = 100;
     /** App-only sessions: no Cardano chain-sync, block-fetch or transaction submission. */
     public static final long PROTOCOL_V101 = 101;
@@ -93,6 +94,23 @@ public class N2NVersionTableConstant {
         versionTableMap.put(PROTOCOL_V15, versionData);
 
         return new VersionTable(versionTableMap);
+    }
+
+    /** Offer V16 on the LeiosFetch connection while retaining the V15 Musashi prototype fallback. */
+    public static VersionTable forLeiosFetch(long networkMagic) {
+        return withV16(v11AndAbove(networkMagic));
+    }
+
+    /**
+     * Adds V16, with V15's version data, to a table that has V15: for a connection that runs LeiosFetch (a Leios node
+     * serves it from V16) and no transaction submission, whose V16 rules Yaci does not follow yet.
+     *
+     * @param table a table with V15
+     * @return the same table
+     */
+    public static VersionTable withV16(VersionTable table) {
+        table.add(PROTOCOL_V16, table.getVersionDataMap().get(PROTOCOL_V15));
+        return table;
     }
 
     public static VersionTable v11AndAbove(long networkMagic) {

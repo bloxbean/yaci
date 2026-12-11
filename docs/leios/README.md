@@ -29,11 +29,12 @@ use and maintain it.
 
 ## The 30-second orientation
 
-- **Parsing.** CCL `0.8.0-pre8` reads all ledger CBOR (Dijkstra blocks, headers, transactions, EB references, EB
+- **Parsing.** CCL `0.8.0-pre9-SNAPSHOT` reads all ledger CBOR (Dijkstra blocks, headers, transactions, EB references, EB
   transactions); Yaci maps it to its models. Yaci has no Dijkstra or Leios ledger parser of its own.
 - **Activation is by era, not by network.** A Dijkstra block whose header has `leiosCertInBody == true` certifies an
-  endorser block (EB). Nothing else in Yaci looks at the network magic. Pre-Dijkstra networks (mainnet, preprod,
-  preview) behave exactly as on `next`.
+  endorser block (EB). Nothing else in Yaci looks at the network magic. On pre-Dijkstra networks (mainnet, preprod,
+  preview) `BlockSync` behaves exactly as on `next`; `BlockRangeSync` uses one connection by default (ADR 0018), with
+  BlockFetch windows and a delivery thread, unless `-Dyaci.leios.oneConnection=false`.
 - **Complete blocks.** `BlockSync` and `BlockRangeSync` deliver a certifying block through `onBlock` with the EB's
   transactions first. Other fetchers deliver blocks as received.
 - **Musashi** (network magic 164) is the only network in Dijkstra today. It is an unstable prototype testnet that is

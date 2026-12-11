@@ -18,7 +18,7 @@ import java.util.function.Supplier;
  * transactions first, as {@link LeiosConfig} describes. Every other block is delivered as received. After a halt,
  * resume with {@link #restart(BlockChainDataListener)} then {@link #fetch(Point, Point)}.
  * <p>
- * Experimental: with {@link LeiosConfig#isOneConnection()} on, a range is fetched in bounded BlockFetch windows along
+ * With {@link LeiosConfig#isOneConnection()} on (the default), a range is fetched in bounded BlockFetch windows along
  * its verified header path, on one connection (ADR 0018 D4). The listener receives the same callbacks.
  */
 @lombok.extern.slf4j.Slf4j

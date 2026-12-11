@@ -55,25 +55,25 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * tip sync; here {@link #aTipSyncPassesItsIntersectionAsTheKnownParent} checks the delegate's part.
  */
 class CompleteBlockAssemblerTest {
-    private static byte[] b10027Bytes;
-    private static Block b9091;
-    private static Block b10026;
-    private static Block b10027;
+    private static byte[] b31396Bytes;
+    private static Block b31397;
+    private static Block b31395;
+    private static Block b31396;
     private static List<byte[]> ebTransactions;
-    private static List<String> dbSyncIds;
+    private static List<String> txIds;
 
     private final EbAnnouncementCache cache = new EbAnnouncementCache();
     private final FakeSource source = new FakeSource();
 
     @BeforeAll
     static void fixtures() throws Exception {
-        b10027Bytes = FakeN2NPeer.fixture("block-10027.hex");
-        b9091 = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-9091.hex"));
-        b10026 = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-10026.hex"));
-        b10027 = BlockSerializer.INSTANCE.deserialize(b10027Bytes);
+        b31396Bytes = FakeN2NPeer.fixture("block-31396.hex");
+        b31397 = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-31397.hex"));
+        b31395 = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-31395.hex"));
+        b31396 = BlockSerializer.INSTANCE.deserialize(b31396Bytes);
         ebTransactions = ((MsgLeiosBlockTxs) LeiosFetchStateBase.deserialize(
-                FakeN2NPeer.fixture("msg-leios-block-txs-f951f865.hex"))).getTransactions();
-        dbSyncIds = FakeN2NPeer.dbSyncIds();
+                FakeN2NPeer.fixture("msg-leios-block-txs-d0a14566.hex"))).getTransactions();
+        txIds = FakeN2NPeer.txIds();
     }
 
     // ---- I1: blocks without a certificate
@@ -84,17 +84,17 @@ class CompleteBlockAssemblerTest {
         FakeFetcher client = start(control(false, 1_000, 100), recorder);
         List<Transaction> own = new ArrayList<>();
 
-        client.wired.onBlock(Era.Dijkstra, b9091, own);
-        client.blockFetch.blockFound(b9091);
+        client.wired.onBlock(Era.Dijkstra, b31397, own);
+        client.blockFetch.blockFound(b31397);
 
         assertThat(recorder.blocks).hasSize(2);
-        assertThat(recorder.blocks.get(0)).isSameAs(b9091);
+        assertThat(recorder.blocks.get(0)).isSameAs(b31397);
         assertThat(recorder.transactions.get(0)).isSameAs(own);
         assertThat(recorder.threads).containsOnly(Thread.currentThread());
         assertThat(source.calls.get()).isZero();
 
         recorder.throwOnBlock = new IllegalStateException("listener");
-        assertThatThrownBy(() -> client.blockFetch.blockFound(b9091)).hasMessage("listener");
+        assertThatThrownBy(() -> client.blockFetch.blockFound(b31397)).hasMessage("listener");
     }
 
     @Test
@@ -106,12 +106,12 @@ class CompleteBlockAssemblerTest {
         BlockfetchAgent agent = new BlockfetchAgent();
         agent.addListener(client.blockFetch);
 
-        agent.processResponse(new MsgBlock(b10027Bytes));
+        agent.processResponse(new MsgBlock(b31396Bytes));
 
         assertThat(recorder.blocks).hasSize(1);
-        assertThat(recorder.blocks.get(0).getTransactionBodies()).hasSize(237);
+        assertThat(recorder.blocks.get(0).getTransactionBodies()).hasSize(236);
         assertThat(recorder.parsingErrors).hasSize(1);
-        assertThat(recorder.parsingErrors.get(0).getBlockCbor()).isEqualTo(b10027Bytes);
+        assertThat(recorder.parsingErrors.get(0).getBlockCbor()).isEqualTo(b31396Bytes);
         assertThat(recorder.events).isEmpty();
     }
 
@@ -120,12 +120,12 @@ class CompleteBlockAssemblerTest {
     @Test
     void aSuccessOnTheSecondAttemptDeliversTheCompleteBlockOnceAfterOneRetrying() {
         warm();
-        source.script(10027, "fail", "ok");
+        source.script(31396, "fail", "ok");
         Recorder recorder = new Recorder();
         recorder.throwOnUnavailable = true; //changes nothing
         FakeFetcher client = start(control(false, 10_000, 50), recorder);
 
-        client.blockFetch.blockFound(b10027);
+        client.blockFetch.blockFound(b31396);
 
         assertThat(recorder.outcomes()).containsExactly(Outcome.RETRYING);
         assertThat(recorder.events.get(0).getEbHash()).isEqualTo(EndorserBlockResolverTest.EB);
@@ -133,9 +133,9 @@ class CompleteBlockAssemblerTest {
         assertThat(recorder.blocks).hasSize(1);
         Block complete = recorder.blocks.get(0);
         assertThat(complete.getTransactionBodies()).extracting(TransactionBody::getTxHash)
-                .containsExactlyElementsOf(dbSyncIds);
-        assertThat(recorder.transactions.get(0)).extracting(Transaction::getTxHash).containsExactlyElementsOf(dbSyncIds);
-        assertThat(complete.getLeiosEndorserBlock().getTxCount()).isEqualTo(237);
+                .containsExactlyElementsOf(txIds);
+        assertThat(recorder.transactions.get(0)).extracting(Transaction::getTxHash).containsExactlyElementsOf(txIds);
+        assertThat(complete.getLeiosEndorserBlock().getTxCount()).isEqualTo(236);
         assertThat(recorder.threads).containsOnly(Thread.currentThread());
         assertThat(source.threads).containsOnly(Thread.currentThread());
     }
@@ -144,11 +144,11 @@ class CompleteBlockAssemblerTest {
     void aTipSyncPassesItsIntersectionAsTheKnownParent() {
         Recorder recorder = new Recorder();
         FakeFetcher client = start(control(false, 1_000, 100), recorder);
-        HeaderBody parent = b10026.getHeader().getHeaderBody();
+        HeaderBody parent = b31395.getHeader().getHeaderBody();
         Point intersection = new Point(parent.getSlot(), parent.getBlockHash());
 
-        client.chainSync.intersactFound(new Tip(intersection, 10026), intersection);
-        client.blockFetch.blockFound(b10027);
+        client.chainSync.intersactFound(new Tip(intersection, 31395), intersection);
+        client.blockFetch.blockFound(b31396);
 
         assertThat(source.knownParents).containsExactly(intersection);
         assertThat(recorder.calls).containsExactly("intersactFound", "onBlock");
@@ -161,7 +161,7 @@ class CompleteBlockAssemblerTest {
         FakeFetcher client = start(control(false, 1_000, 5_000), recorder);
 
         long start = System.nanoTime();
-        client.blockFetch.blockFound(b10027);
+        client.blockFetch.blockFound(b31396);
 
         assertThat(recorder.outcomes()).containsExactly(Outcome.RETRYING, Outcome.SYNC_HALTED);
         assertThat(source.calls.get()).isEqualTo(1);
@@ -175,10 +175,10 @@ class CompleteBlockAssemblerTest {
         Recorder recorder = new Recorder();
         FakeFetcher client = start(control(true, 300, 50), recorder);
 
-        client.blockFetch.blockFound(b10027);
+        client.blockFetch.blockFound(b31396);
 
         assertThat(recorder.outcomes()).containsExactly(Outcome.DELIVERED_WITHOUT_EB_TXS);
-        assertThat(recorder.blocks).containsExactly(b10027); //as received
+        assertThat(recorder.blocks).containsExactly(b31396); //as received
     }
 
     @Test
@@ -188,7 +188,7 @@ class CompleteBlockAssemblerTest {
         FakeFetcher client = start(control(false, 60_000, 50), recorder);
 
         try {
-            client.blockFetch.blockFound(b10027);
+            client.blockFetch.blockFound(b31396);
         } finally {
             Thread.interrupted();
         }
@@ -206,7 +206,7 @@ class CompleteBlockAssemblerTest {
         SyncControl<FakeFetcher> control = control(false, 300, 100);
         FakeFetcher client = start(control, recorder);
 
-        client.blockFetch.blockFound(b10027);
+        client.blockFetch.blockFound(b31396);
 
         assertThat(control.isRunning()).isFalse(); //at once, before the halting thread runs
         List<Outcome> outcomes = recorder.outcomes();
@@ -224,7 +224,7 @@ class CompleteBlockAssemblerTest {
         Recorder recorder = new Recorder();
         SyncControl<FakeFetcher> control = control(false, 200, 50);
         FakeFetcher halted = start(control, recorder);
-        halted.blockFetch.blockFound(b10027);
+        halted.blockFetch.blockFound(b31396);
         int eventsAtHalt = recorder.events.size();
 
         everyCallback(halted);
@@ -240,24 +240,24 @@ class CompleteBlockAssemblerTest {
 
     @Test
     void aRestartAfterAHaltDeliversTheCompleteBlockWithTheCacheWarm() {
-        source.script(10026, "ok");
-        source.script(10027, "fail", "fail", "fail", "fail", "fail", "fail", "fail", "fail", "fail", "fail");
+        source.script(31395, "ok");
+        source.script(31396, "fail", "fail", "fail", "fail", "fail", "fail", "fail", "fail", "fail", "fail");
         Recorder first = new Recorder();
         SyncControl<FakeFetcher> control = control(false, 200, 50);
         FakeFetcher client = start(control, first);
-        client.blockFetch.blockFound(b10026); //delivered: its announcement is cached
-        client.blockFetch.blockFound(b10027); //halts
+        client.blockFetch.blockFound(b31395); //delivered: its announcement is cached
+        client.blockFetch.blockFound(b31396); //halts
         assertThat(first.blocks).hasSize(1);
         assertThat(first.outcomes()).contains(Outcome.SYNC_HALTED);
 
-        source.script(10027, "ok");
+        source.script(31396, "ok");
         source.requireWarm = true;
         Recorder second = new Recorder();
         FakeFetcher restarted = start(control, second);
-        restarted.blockFetch.blockFound(b10027);
+        restarted.blockFetch.blockFound(b31396);
 
         assertThat(second.blocks).hasSize(1);
-        assertThat(second.blocks.get(0).getTransactionBodies()).hasSize(237);
+        assertThat(second.blocks.get(0).getTransactionBodies()).hasSize(236);
         assertThat(second.events).isEmpty();
     }
 
@@ -274,7 +274,7 @@ class CompleteBlockAssemblerTest {
         CountDownLatch leave = new CountDownLatch(1);
         Thread loop = new Thread(() -> {
             synchronized (old.agentLock) {
-                old.blockFetch.blockFound(b10027);
+                old.blockFetch.blockFound(b31396);
                 haltedLatch.countDown();
                 await(leave);
             }
@@ -312,12 +312,12 @@ class CompleteBlockAssemblerTest {
         FakeFetcher client = start(control, recorder);
         List<Transaction> own = new ArrayList<>();
 
-        client.wired.onBlock(Era.Dijkstra, b10027, own);
+        client.wired.onBlock(Era.Dijkstra, b31396, own);
 
         assertThat(recorder.outcomes().stream().filter(o -> o != Outcome.RETRYING))
                 .containsExactly(Outcome.DELIVERED_WITHOUT_EB_TXS);
         assertThat(recorder.blocks).hasSize(1);
-        assertThat(recorder.blocks.get(0)).isSameAs(b10027);
+        assertThat(recorder.blocks.get(0)).isSameAs(b31396);
         assertThat(recorder.transactions.get(0)).isSameAs(own);
         assertThat(control.isRunning()).isTrue();
     }
@@ -355,7 +355,7 @@ class CompleteBlockAssemblerTest {
         Recorder recorder = new Recorder();
         SyncControl<FakeFetcher> control = control(false, 200, 50);
         FakeFetcher client = start(control, recorder);
-        client.blockFetch.blockFound(b10027);
+        client.blockFetch.blockFound(b31396);
 
         client.chainSync.onDisconnect();
         client.blockFetch.onDisconnect();
@@ -371,7 +371,7 @@ class CompleteBlockAssemblerTest {
         SyncControl<FakeFetcher> control = control(false, 10_000, 1_000);
         FakeFetcher client = start(control, recorder);
 
-        Thread loop = loop(client, b10027, b9091); //the successor is already buffered
+        Thread loop = loop(client, b31396, b31397); //the successor is already buffered
         waitUntil(() -> source.calls.get() == 1, 5_000);
         Thread.sleep(100);
 
@@ -394,7 +394,7 @@ class CompleteBlockAssemblerTest {
         SyncControl<FakeFetcher> control = control(false, 20_000, 10_000);
         FakeFetcher client = start(control, recorder);
 
-        Thread loop = loop(client, b10027, b9091);
+        Thread loop = loop(client, b31396, b31397);
         waitUntil(() -> recorder.events.size() == 1, 5_000);
 
         long start = System.nanoTime();
@@ -425,7 +425,7 @@ class CompleteBlockAssemblerTest {
             await(retired);
         };
 
-        Thread loop = loop(client, b10027, b9091);
+        Thread loop = loop(client, b31396, b31397);
         loop.join(5_000);
 
         assertThat(recorder.outcomes()).doesNotContain(Outcome.DELIVERED_WITHOUT_EB_TXS, Outcome.SYNC_HALTED);
@@ -451,11 +451,11 @@ class CompleteBlockAssemblerTest {
             }
         };
 
-        Thread loop = loop(client, b10027, b9091);
+        Thread loop = loop(client, b31396, b31397);
         loop.join(5_000);
 
         //committed before the stop: delivered; the successor is still forwarded (no call was cancelled), as on next
-        assertThat(recorder.blocks).containsExactly(b10027, b9091);
+        assertThat(recorder.blocks).containsExactly(b31396, b31397);
         waitUntil(() -> client.shutdowns.get() >= 1, 5_000);
     }
 
@@ -502,7 +502,7 @@ class CompleteBlockAssemblerTest {
         FakeFetcher replacedClient = start(control, old);
         start(control, new Recorder()); //startSync again: the old start is replaced
 
-        replacedClient.blockFetch.blockFound(b9091); //a reconnect of the replaced client delivers a block
+        replacedClient.blockFetch.blockFound(b31397); //a reconnect of the replaced client delivers a block
         replacedClient.chainSync.rollbackward(new Tip(new Point(1, "aa"), 1), new Point(1, "aa"));
         replacedClient.chainSync.onDisconnect(); //tip sync: both adapters report the disconnect, as on next
         replacedClient.blockFetch.onDisconnect();
@@ -522,7 +522,7 @@ class CompleteBlockAssemblerTest {
                 runningAtHalt.add(control.isRunning());
         };
 
-        client.blockFetch.blockFound(b10027);
+        client.blockFetch.blockFound(b31396);
 
         assertThat(runningAtHalt).containsExactly(false);
     }
@@ -530,15 +530,15 @@ class CompleteBlockAssemblerTest {
     @Test
     void aCancellationThatIsNotOursIsAnOrdinaryFailedAttempt() {
         warm();
-        source.script(10027, "foreign-cancel", "ok");
+        source.script(31396, "foreign-cancel", "ok");
         Recorder recorder = new Recorder();
         FakeFetcher client = start(control(false, 10_000, 50), recorder);
 
-        client.blockFetch.blockFound(b10027);
+        client.blockFetch.blockFound(b31396);
 
         assertThat(recorder.outcomes()).containsExactly(Outcome.RETRYING);
         assertThat(recorder.blocks).hasSize(1);
-        assertThat(recorder.blocks.get(0).getTransactionBodies()).hasSize(237);
+        assertThat(recorder.blocks.get(0).getTransactionBodies()).hasSize(236);
     }
 
     @Test
@@ -551,7 +551,7 @@ class CompleteBlockAssemblerTest {
 
         boolean restored;
         try {
-            client.blockFetch.blockFound(b10027);
+            client.blockFetch.blockFound(b31396);
         } finally {
             restored = Thread.interrupted();
         }
@@ -569,8 +569,8 @@ class CompleteBlockAssemblerTest {
         FakeFetcher client = start(control, recorder);
         source.afterSuccess = () -> control.retireCurrent(); //stop() lands after complete(), before the commit
 
-        client.blockFetch.blockFound(b10027);
-        client.blockFetch.blockFound(b9091);
+        client.blockFetch.blockFound(b31396);
+        client.blockFetch.blockFound(b31397);
 
         assertThat(recorder.blocks).isEmpty();
         assertThat(recorder.events).isEmpty();
@@ -584,7 +584,7 @@ class CompleteBlockAssemblerTest {
         FakeFetcher client = start(control, recorder);
         stop(control);
 
-        client.blockFetch.blockFound(b10027);
+        client.blockFetch.blockFound(b31396);
 
         assertThat(source.calls.get()).isZero();
         assertThat(recorder.blocks).isEmpty();
@@ -730,7 +730,7 @@ class CompleteBlockAssemblerTest {
                 refusals.add(refusal(control));
         };
 
-        client.blockFetch.blockFound(b10027);
+        client.blockFetch.blockFound(b31396);
 
         assertThat(refusals).hasSize(1).allMatch(r -> r != null && r.contains("halted"));
         assertThat(refusal(control)).contains("halted");
@@ -745,7 +745,7 @@ class CompleteBlockAssemblerTest {
         List<String> refusals = new CopyOnWriteArrayList<>();
         recorder.onBlockHook = () -> refusals.add(String.valueOf(refusal(control)));
 
-        client.blockFetch.blockFound(b10027);
+        client.blockFetch.blockFound(b31396);
 
         assertThat(refusals).containsExactly("null");
     }
@@ -759,7 +759,7 @@ class CompleteBlockAssemblerTest {
         List<String> refusals = new CopyOnWriteArrayList<>();
         source.afterSuccess = () -> refusals.add(refusal(control)); //inside the attempt, before the commit
 
-        client.blockFetch.blockFound(b10027);
+        client.blockFetch.blockFound(b31396);
 
         assertThat(refusals).hasSize(1).allMatch(r -> r != null && r.contains("waits"));
     }
@@ -770,7 +770,7 @@ class CompleteBlockAssemblerTest {
         Recorder recorder = new Recorder();
         FakeFetcher client = start(control(true, 300, 50), recorder);
 
-        client.blockFetch.blockFound(b10027);
+        client.blockFetch.blockFound(b31396);
 
         assertThat(recorder.outcomes()).contains(Outcome.DELIVERED_WITHOUT_EB_TXS);
         assertThat(source.closes.get()).isEqualTo(1);
@@ -786,14 +786,14 @@ class CompleteBlockAssemblerTest {
 
     @Test
     void theDeadlineIsCheckedAfterTheEndorserBlockIsValidated() throws Exception {
-        HeaderBody parent = b10026.getHeader().getHeaderBody();
+        HeaderBody parent = b31395.getHeader().getHeaderBody();
         byte[] references = ((com.bloxbean.cardano.yaci.core.protocol.leiosfetch.messages.MsgLeiosBlock)
-                LeiosFetchStateBase.deserialize(FakeN2NPeer.fixture("msg-leios-block-f951f865.hex")))
+                LeiosFetchStateBase.deserialize(FakeN2NPeer.fixture("msg-leios-block-d0a14566.hex")))
                 .getEndorserBlock().getCbor();
         AttemptDeadline expired = new AttemptDeadline(System.nanoTime() - 1, new java.util.concurrent.CompletableFuture<>());
 
         assertThat(EndorserBlockResolver.checkEndorserBlock(references, parent.getEbAnnouncement(),
-                EndorserBlockResolverTest.deadline(5_000))).hasSize(237);
+                EndorserBlockResolverTest.deadline(5_000))).hasSize(236);
         assertThatThrownBy(() -> EndorserBlockResolver.checkEndorserBlock(references, parent.getEbAnnouncement(), expired))
                 .isInstanceOf(java.util.concurrent.TimeoutException.class).hasMessageContaining("checking");
     }
@@ -828,7 +828,7 @@ class CompleteBlockAssemblerTest {
             assertThat(own.getDeclaringClass()).isEqualTo(CompleteBlockAssembler.class);
             Object[] args = new Object[method.getParameterCount()];
             if (method.getName().equals("onBlock"))
-                args = new Object[]{Era.Dijkstra, b9091, List.of()};
+                args = new Object[]{Era.Dijkstra, b31397, List.of()};
             own.invoke(assembler, args);
             expected.add(method.getName() + method.getParameterCount());
         }
@@ -1175,7 +1175,7 @@ class CompleteBlockAssemblerTest {
             "batchStarted", "batchDone", "onByronBlock", "onByronEbBlock", "onBlock");
 
     private void warm() {
-        HeaderBody parent = b10026.getHeader().getHeaderBody();
+        HeaderBody parent = b31395.getHeader().getHeaderBody();
         cache.put(parent.getBlockHash(), parent.getSlot(), parent.getEbAnnouncement());
     }
 
@@ -1210,7 +1210,7 @@ class CompleteBlockAssemblerTest {
     private static void everyCallback(FakeFetcher client) {
         Tip tip = new Tip(new Point(1, "aa"), 1);
         Point point = new Point(1, "aa");
-        BlockHeader header = b9091.getHeader();
+        BlockHeader header = b31397.getHeader();
         client.blockFetch.onDisconnect();
         client.chainSync.onDisconnect();
         client.chainSync.intersactFound(tip, point);
@@ -1230,7 +1230,7 @@ class CompleteBlockAssemblerTest {
         client.blockFetch.batchDone();
         client.blockFetch.byronBlockFound(null);
         client.blockFetch.byronEbBlockFound(null);
-        client.blockFetch.blockFound(b9091);
+        client.blockFetch.blockFound(b31397);
     }
 
     private static void await(CountDownLatch latch) {
@@ -1335,11 +1335,11 @@ class CompleteBlockAssemblerTest {
                 default -> {
                 }
             }
-            if (header.getBlockNumber() != 10027)
+            if (header.getBlockNumber() != 31396)
                 return certifying;
             if (requireWarm && cache.get(header.getPrevHash()) == null)
                 throw new IllegalStateException("cold cache");
-            HeaderBody parent = b10026.getHeader().getHeaderBody();
+            HeaderBody parent = b31395.getHeader().getHeaderBody();
             Block complete = BlockSerializer.withEndorserBlockTxs(certifying, LeiosEndorserBlockRef.builder()
                     .ebHash(parent.getEbAnnouncement().getHash()).ebSlot(parent.getSlot())
                     .ebSize(parent.getEbAnnouncement().getSize()).build(), ebTransactions);

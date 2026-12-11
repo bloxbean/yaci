@@ -18,9 +18,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * ADR 0018 phase 3: certifying blocks wait in the delivery queue, their EBs over LeiosFetch on the main connection
  * (D2, D3), with the front's budget, its attempts and one outcome; close classification (V6) and the stall watchdog.
- * Musashi w42 blocks 10026 and 10027: 10027 certifies the EB 10026 announced. 10026 certifies too, but its parent is
+ * Musashi w49 blocks 31395 and 31396: 31396 certifies the EB 31395 announced. 31395 certifies too, but its parent is
  * not read here: it goes to the side connection (D4b's lookup comes with phase 4), where the fake peer's EB does not
- * match it, so in skip mode it is delivered as received after its budget, and 10027 then uses the main connection.
+ * match it, so in skip mode it is delivered as received after its budget, and 31396 then uses the main connection.
  */
 class WaitingBlocksTest {
     private FakeRangePeer peer;
@@ -32,8 +32,8 @@ class WaitingBlocksTest {
     void setUp() throws Exception {
         peer = new FakeRangePeer();
         listener = new RangeRecorder();
-        c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-10026.hex")),
-                RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-10027.hex")));
+        c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31395.hex")),
+                RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31396.hex")));
         peer.select(c);
     }
 
@@ -45,13 +45,17 @@ class WaitingBlocksTest {
     }
 
     private void serveTheEndorserBlock() throws Exception {
-        peer.leiosBlockReply = FakeN2NPeer.fixture("msg-leios-block-f951f865.hex");
-        peer.leiosTxsReply = FakeN2NPeer.fixture("msg-leios-block-txs-f951f865.hex");
+        peer.leiosBlockReply = FakeN2NPeer.fixture("msg-leios-block-d0a14566.hex");
+        peer.leiosTxsReply = FakeN2NPeer.fixture("msg-leios-block-txs-d0a14566.hex");
     }
 
     private void start(LeiosConfig.LeiosConfigBuilder config, StartConnection.Timings timings) {
+        start(config, timings, 1_500);
+    }
+
+    private void start(LeiosConfig.LeiosConfigBuilder config, StartConnection.Timings timings, long budgetMillis) {
         sync = new BlockRangeSync("127.0.0.1", peer.port(), FakeRangePeer.MAGIC, config.oneConnection(true).build(),
-                NodeClientConfig.builder().initialRetryDelayMs(100).build(), 1_500, 200);
+                NodeClientConfig.builder().initialRetryDelayMs(100).build(), budgetMillis, 200);
         sync.timings(timings);
         sync.start(listener);
     }
@@ -65,21 +69,23 @@ class WaitingBlocksTest {
         serveTheEndorserBlock();
         start(LeiosConfig.builder().skipUnavailableEndorserBlocks(true), StartConnection.Timings.DEFAULT);
 
-        sync.fetch(c.get(0).point(), c.get(1).point()); //10026 is read first: 10027's parent announcement is known
+        sync.fetch(c.get(0).point(), c.get(1).point()); //31395 is read first: 31396's parent announcement is known
         waitUntil(listener::ended, 20_000);
 
         List<String> calls = listener.withoutDisconnects();
         assertThat(calls.subList(calls.size() - 3, calls.size())).containsExactly("block " + c.get(0).hash(),
                 "block " + c.get(1).hash(), "batchDone");
-        assertThat(listener.blocks.get(1).getTransactionBodies()).hasSize(237);
-        assertThat(leiosFetchMessages(1)).as("10027's EB and its transactions, on the main connection")
+        assertThat(listener.blocks.get(1).getTransactionBodies()).hasSize(236);
+        assertThat(leiosFetchMessages(1)).as("31396's EB and its transactions, on the main connection")
                 .isEqualTo(2);
     }
 
     @Test
     void aPeerThatClosesOnEveryEndorserBlockRequestEndsInTodaysHaltWithinTheBudget() throws Exception {
         peer.closeOnLeiosFetch = connection -> true;
-        start(LeiosConfig.builder(), StartConnection.Timings.DEFAULT);
+        //31395's parent is not served: its lookup searches 1,000-slot windows from slot 655205 down to 0, 1-2 s
+        //here, so the budget is well above that for a first attempt to fail and be retried before the halt
+        start(LeiosConfig.builder(), StartConnection.Timings.DEFAULT, 6_000);
         long began = System.nanoTime();
 
         sync.fetch(c.get(0).point(), c.get(1).point());
@@ -110,7 +116,7 @@ class WaitingBlocksTest {
         int skip = calls.lastIndexOf("unavailable DELIVERED_WITHOUT_EB_TXS");
         assertThat(first).isPositive();
         assertThat(skip).isGreaterThan(first);
-        assertThat(calls.subList(first + 1, skip)).as("10027 over the main connection: each close a failed attempt")
+        assertThat(calls.subList(first + 1, skip)).as("31396 over the main connection: each close a failed attempt")
                 .isNotEmpty().allMatch("unavailable RETRYING"::equals);
         assertThat(calls.subList(skip + 1, calls.size())).containsExactly("block " + c.get(1).hash(), "batchDone");
         assertThat(listener.blocks.get(1).getLeiosEndorserBlock()).as("as received").isNull();
@@ -148,7 +154,7 @@ class WaitingBlocksTest {
         waitUntil(() -> listener.ended() && listener.count("disconnect") == 2, 20_000);
 
         assertThat(listener.count("disconnect")).as("the promoted loss, in its place in the queue").isEqualTo(2);
-        assertThat(listener.blocks.get(1).getTransactionBodies()).as("completed after the reconnect").hasSize(237);
+        assertThat(listener.blocks.get(1).getTransactionBodies()).as("completed after the reconnect").hasSize(236);
     }
 
     @Test
@@ -245,12 +251,12 @@ class WaitingBlocksTest {
         RangeTestBlock stranger = RangeTestBlock.babbage(1, 1, "00".repeat(32), 500, 0);
         java.util.concurrent.atomic.AtomicBoolean wrong = new java.util.concurrent.atomic.AtomicBoolean();
         peer.rangeHook = (connection, number, path) -> {
-            //the anchors (10027, then 10026) come first; the window [10027] gets another body: D4c from 10026
+            //the anchors (31396, then 31395) come first; the window [31396] gets another body: D4c from 31395
             if (number == 3 && wrong.compareAndSet(false, true))
                 return new FakeRangePeer.Reply(List.of(stranger), FakeRangePeer.Ending.BATCH_DONE);
             return new FakeRangePeer.Reply(path, FakeRangePeer.Ending.BATCH_DONE);
         };
-        start(LeiosConfig.builder(), StartConnection.Timings.DEFAULT); //strict: 10026's side attempts fail, it halts
+        start(LeiosConfig.builder(), StartConnection.Timings.DEFAULT); //strict: 31395's side attempts fail, it halts
 
         sync.fetch(c.get(0).point(), c.get(1).point());
         waitUntil(() -> listener.calls.contains("unavailable SYNC_HALTED"), 20_000);
@@ -274,7 +280,7 @@ class WaitingBlocksTest {
             if (call.equals("unavailable SYNC_HALTED"))
                 sync.stop();
         };
-        start(LeiosConfig.builder(), StartConnection.Timings.DEFAULT); //strict: 10026 halts on today's path
+        start(LeiosConfig.builder(), StartConnection.Timings.DEFAULT); //strict: 31395 halts on today's path
 
         sync.fetch(c.get(0).point(), c.get(1).point());
         waitUntil(() -> listener.calls.contains("unavailable SYNC_HALTED"), 20_000);
@@ -528,7 +534,7 @@ class WaitingBlocksTest {
 
         assertThat(peer.connections.get()).as("the LeiosFetch stall clock replaced it (D3)").isGreaterThanOrEqualTo(2);
         assertThat(listener.blocks.get(1).getTransactionBodies()).as("completed on the next connection")
-                .hasSize(237);
+                .hasSize(236);
         assertThat(listener.withoutDisconnects()).last().isEqualTo("batchDone");
     }
 
@@ -553,7 +559,7 @@ class WaitingBlocksTest {
         serveTheEndorserBlock();
         List<RangeTestBlock> chain = new java.util.ArrayList<>(c);
         RangeTestBlock last = c.get(1);
-        for (int i = 1; i <= 6; i++) { //plain blocks after 10027
+        for (int i = 1; i <= 6; i++) { //plain blocks after 31396
             last = RangeTestBlock.babbage(last.blockNo() + 1, last.point().getSlot() + 1, last.hash(), 500, 0);
             chain.add(last);
         }
@@ -566,7 +572,7 @@ class WaitingBlocksTest {
 
         assertThat(listener.withoutDisconnects()).last().isEqualTo("batchDone");
         assertThat(listener.blocks).hasSize(chain.size());
-        assertThat(listener.blocks.get(1).getTransactionBodies()).as("10027, fetched at the front").hasSize(237);
+        assertThat(listener.blocks.get(1).getTransactionBodies()).as("31396, fetched at the front").hasSize(236);
     }
 
     @Test

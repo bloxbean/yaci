@@ -24,6 +24,8 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
     private ProposedVersions proposedVersions;
     /** The channel whose response is being processed, while it is; else null. */
     private volatile Channel responseChannel;
+    /** The version this connection's refusal dropped from the table (see {@link #getDroppedVersion()}), or null. */
+    private volatile Long droppedVersion;
 
     public HandshakeAgent(VersionTable versionTable) {
         this(versionTable,true);
@@ -147,10 +149,48 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
             //TODO -- Will be implemented for N2N 11,12 / N2C 15,16 with query attribute
             throw new UnsupportedOperationException("msgQueryReply is not supported yet");
         } else {
-            log.error("Handshake failed!!! {}", message);
             setProtocolVersion(null);
+            //a refusal we recover from by offering lower versions is logged as a warning by the drop, not as an error
+            if (!dropUndecodableVersion(message instanceof Refuse refuse ? refuse.getReason() : message))
+                log.error("Handshake failed!!! {}", message);
             handshakeError(message);
         }
+    }
+
+    /**
+     * A peer that knows a version but cannot decode the version data offered for it refuses the whole handshake
+     * with a decode error that names the version, and does not fall back to a lower one. cardano-node 11.2.0 does so
+     * for V16, whose data there carries a fifth field (perasSupport) that the Leios w49 nodes and ouroboros-network
+     * main reject. The version is removed from the offered table, so the next proposal from this table, on a
+     * reconnect or by another agent sharing it, offers the versions below it.
+     * <p>
+     * The caller's table is mutated: the drop lasts for the table's lifetime and applies to every peer that uses the
+     * table, not only the one that refused. Only a version above V15 (one added on top of the base table) is
+     * dropped, and only while a lower Cardano version is still offered, so a table never empties.
+     */
+    private boolean dropUndecodableVersion(Object reason) {
+        if (!(reason instanceof ReasonHandshakeDecodeError decodeError) || !isClient() || isAppOnly())
+            return false;
+        long version = decodeError.getVersionNumber();
+        if (version <= N2NVersionTableConstant.PROTOCOL_V15 || N2NVersionTableConstant.isAppLayerVersion(version))
+            return false;
+        boolean lowerOffered = versionTable.getVersionDataMap().keySet().stream()
+                .anyMatch(offered -> offered < version && !N2NVersionTableConstant.isAppLayerVersion(offered));
+        if (lowerOffered && versionTable.remove(version)) {
+            droppedVersion = version;
+            log.warn("The peer could not decode the version data of V{} ({}); it is no longer offered to this peer",
+                    version, decodeError.getStr());
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * The version the peer's refusal of this handshake removed from the offered table because it could not decode
+     * it, or null. The refusal is not final: a connection made now negotiates without that version.
+     */
+    public Long getDroppedVersion() {
+        return droppedVersion;
     }
 
     private void handshakeOk() {
@@ -213,6 +253,7 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
     }
 
     public void reset() {
+        droppedVersion = null;
         if (isAppOnly()) {
             handshakeFinished = false;
             setProtocolVersion(null);

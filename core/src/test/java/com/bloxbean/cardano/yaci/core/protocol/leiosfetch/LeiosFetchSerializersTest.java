@@ -99,6 +99,51 @@ class LeiosFetchSerializersTest {
     }
 
     @Test
+    void v16RequestMatchesTheLiveMusashiBitmapAndKeepsItsEncoding() {
+        var request = new MsgLeiosBlockTxsRequest(point(2), LeiosTxBitmap.firstN(3),
+                MsgLeiosBlockTxsRequest.BitmapEncoding.BYTE_STRING);
+        byte[] bytes = request.serialize();
+        assertTrue(HexUtil.encodeHexString(bytes).endsWith("bf0048e000000000000000ff"));
+        var decoded = assertInstanceOf(MsgLeiosBlockTxsRequest.class, LeiosFetchStateBase.deserialize(bytes));
+        assertEquals(request.getBitmap(), decoded.getBitmap());
+        assertArrayEquals(bytes, decoded.serialize());
+        assertTrue(HexUtil.encodeHexString(new MsgLeiosBlockTxsRequest(point(2), LeiosTxBitmap.firstN(3))
+                .serialize()).endsWith("bf001be000000000000000ff"));
+    }
+
+    @Test
+    void v16PreservesSparseOffsetsAndEnforcesTheLastPartialWindow() {
+        var format = MsgLeiosBlockTxsRequest.BitmapEncoding.BYTE_STRING;
+        var bitmap = LeiosTxBitmap.fromIndices(0, 63, 128, 17_141);
+        byte[] bytes = new MsgLeiosBlockTxsRequest(point(2), bitmap, format).serialize();
+        var decoded = assertInstanceOf(MsgLeiosBlockTxsRequest.class, LeiosFetchStateBase.deserialize(bytes));
+        assertEquals(bitmap, decoded.getBitmap());
+        assertThrows(IllegalArgumentException.class,
+                () -> new MsgLeiosBlockTxsRequest(point(2), LeiosTxBitmap.fromIndices(17_142), format).serialize());
+        assertThrows(IllegalArgumentException.class,
+                () -> new MsgLeiosBlockTxsRequest(point(2), LeiosTxBitmap.empty(), format).serialize());
+    }
+
+    @Test
+    void rejectsMalformedV16Windows() {
+        byte[] prototype = new MsgLeiosBlockTxsRequest(point(2), LeiosTxBitmap.empty()).serialize();
+        String raw = HexUtil.encodeHexString(prototype);
+        String prefix = raw.substring(0, raw.length() - 4);
+        for (String map : new String[] {
+                "bf004700000000000001ff",                    // seven bytes
+                "bf00480000000000000000ff",                  // zero mask
+                "bf0148800000000000000000488000000000000000ff", // descending
+                "bf004880000000000000000101ff",              // mixed word and byte string
+                "bf19010b480000000000000200ff",              // offset 17,142
+                "bf19010c488000000000000000ff"               // window 268
+        }) {
+            assertThrows(IllegalArgumentException.class, () ->
+                    LeiosFetchSerializers.MsgLeiosBlockTxsRequestSerializer.INSTANCE.deserializeDI(
+                            CborSerializationUtil.deserializeOne(HexUtil.decodeHexString(prefix + map))), map);
+        }
+    }
+
+    @Test
     void serializesEmptyBitmapFieldsAsIndefiniteMaps() {
         MsgLeiosBlockTxsRequest request =
                 new MsgLeiosBlockTxsRequest(point(6), LeiosTxBitmap.empty());
