@@ -39,15 +39,18 @@ final class SyncControl<C extends Fetcher<Block>> {
         final CompleteBlockAssembler delegate;
         final CompleteBlockAssembler.EndorserBlockSource source;
         final AtomicBoolean retired;
+        /** The start's delivery queue (a windowed range start, ADR 0018 D2), or null. */
+        final DeliveryQueue queue;
         /** True while the client's own {@code start()} has not returned: retirement keeps checking until then. */
         volatile boolean starting;
 
         Start(C client, CompleteBlockAssembler delegate, CompleteBlockAssembler.EndorserBlockSource source,
-              AtomicBoolean retired) {
+              AtomicBoolean retired, DeliveryQueue queue) {
             this.client = client;
             this.delegate = delegate;
             this.source = source;
             this.retired = retired;
+            this.queue = queue;
         }
     }
 
@@ -63,6 +66,7 @@ final class SyncControl<C extends Fetcher<Block>> {
     private final long pauseMillis;
     private final Consumer<Runnable> haltRunner;
     private final int readAhead;
+    private final boolean deliveryQueue;
     private volatile Start<C> current;
 
     /**
@@ -73,6 +77,18 @@ final class SyncControl<C extends Fetcher<Block>> {
     SyncControl(LeiosConfig config, EbAnnouncementCache cache,
                 Function<Supplier<C>, CompleteBlockAssembler.EndorserBlockSource> sourceFactory,
                 long budgetMillis, long pauseMillis, Consumer<Runnable> haltRunner, int readAhead) {
+        this(config, cache, sourceFactory, budgetMillis, pauseMillis, haltRunner, readAhead, false);
+    }
+
+    /**
+     * @param deliveryQueue true for a windowed range start ({@link BlockRangeSync} with
+     *                      {@link LeiosConfig#isOneConnection()}): each start gets a {@link DeliveryQueue}
+     */
+    SyncControl(LeiosConfig config, EbAnnouncementCache cache,
+                Function<Supplier<C>, CompleteBlockAssembler.EndorserBlockSource> sourceFactory,
+                long budgetMillis, long pauseMillis, Consumer<Runnable> haltRunner, int readAhead,
+                boolean deliveryQueue) {
+        this.deliveryQueue = deliveryQueue;
         this.readAhead = Math.clamp(readAhead, 0, CompleteBlockAssembler.MAX_READ_AHEAD);
         this.config = config != null ? config : LeiosConfig.defaultConfig();
         this.cache = cache;
@@ -88,6 +104,11 @@ final class SyncControl<C extends Fetcher<Block>> {
      * {@link Swap#displaced()} and {@link #start} on {@link Swap#created()}, outside the lock.
      */
     Swap<C> replace(BlockChainDataListener listener, Function<BlockChainDataListener, C> clientFactory) {
+        return replace(listener, (delegate, queue) -> clientFactory.apply(delegate));
+    }
+
+    /** As {@link #replace(BlockChainDataListener, Function)}; the factory also gets the start's queue, or null. */
+    Swap<C> replace(BlockChainDataListener listener, ClientFactory<C> clientFactory) {
         synchronized (lock) {
             Start<C> old = current;
             markRetired(old);
@@ -97,15 +118,20 @@ final class SyncControl<C extends Fetcher<Block>> {
             CompleteBlockAssembler.EndorserBlockSource source = null;
             AtomicReference<C> owner = new AtomicReference<>();
             AtomicBoolean retired = new AtomicBoolean();
+            DeliveryQueue queue = null;
+            if (deliveryQueue && listener != null) { //ADR 0018 D2: the start's queue, its gate, admission
+                queue = new DeliveryQueue(listener, config.getDeliveryBudgetBytes(), config.getPrefetchBudgetPercent());
+                listener = queue;
+            }
             if (config.isInlineEndorserBlockTxs() && listener != null) {
                 source = readAhead > 0 ? pooledSource(owner) : sourceFactory.apply(owner::get);
                 delegate = new CompleteBlockAssembler(listener, cache, source,
                         config.isSkipUnavailableEndorserBlocks(), retired, this::halted, budgetMillis, pauseMillis,
                         readAhead);
             }
-            C client = clientFactory.apply(delegate != null ? delegate : listener);
+            C client = clientFactory.create(delegate != null ? delegate : listener, queue);
             owner.set(client);
-            Start<C> created = new Start<>(client, delegate, source, retired);
+            Start<C> created = new Start<>(client, delegate, source, retired, queue);
             current = created;
             return new Swap<>(old, created);
         }
@@ -126,6 +152,15 @@ final class SyncControl<C extends Fetcher<Block>> {
      * @return the new start's client
      */
     C startNew(BlockChainDataListener listener, Function<BlockChainDataListener, C> clientFactory) {
+        return startNew(listener, (delegate, queue) -> clientFactory.apply(delegate));
+    }
+
+    /** Builds a start's client from its listener chain and its delivery queue (null with oneConnection off). */
+    interface ClientFactory<C> {
+        C create(BlockChainDataListener listener, DeliveryQueue queue);
+    }
+
+    C startNew(BlockChainDataListener listener, ClientFactory<C> clientFactory) {
         Swap<C> swap = replace(listener, clientFactory);
         retire(swap.displaced()); //always: a client that is not running may still be starting or reconnecting
         start(swap.created()); //only while current; shut down again if retired while starting
@@ -159,7 +194,7 @@ final class SyncControl<C extends Fetcher<Block>> {
             start.starting = true;
         }
         try {
-            start.client.start();
+            start.client.start(); //a windowed client delivers its own start-up notifications at once, as today (D1)
         } catch (RuntimeException e) {
             if (isCurrent(start))
                 throw e;
@@ -179,10 +214,21 @@ final class SyncControl<C extends Fetcher<Block>> {
     void retire(Start<C> start) {
         if (start == null)
             return;
-        if (start.source != null)
-            start.source.close();
         C client = start.client;
+        if (client instanceof RetiresAtOnce logical)
+            logical.retireAtOnce(); //published by every stop() call, before a shutdown in progress is deduplicated
+        if (start.source != null)
+            start.source.close(); //after the cancellation above: a side attempt opens nothing once this closed
         ClientRetirement.retire(client, client::shutdown, client::isRunning, () -> start.starting);
+    }
+
+    /**
+     * A client whose retirement is a flag and a posted close, never a wait: every {@link #retire} publishes it at
+     * once, so a {@code fetch()} after any {@code stop()} returns is refused, also while another caller's shutdown of
+     * the same client is still in progress.
+     */
+    interface RetiresAtOnce {
+        void retireAtOnce();
     }
 
     /** The current start, or null before the first one. */
@@ -221,6 +267,8 @@ final class SyncControl<C extends Fetcher<Block>> {
         if (start == null)
             return;
         start.retired.set(true);
+        if (start.queue != null)
+            start.queue.close(); //explicit stop or replacement: nothing more is admitted, even after a halt
         if (start.delegate != null)
             start.delegate.cancelCall(); //a certifying block's call in progress; does not block
     }
@@ -230,13 +278,16 @@ final class SyncControl<C extends Fetcher<Block>> {
      * forwarding. The halting task retires the halted start, unless a newer start replaced it.
      */
     private void halted(CompleteBlockAssembler delegate) {
+        Start<C> reporting = current;
+        if (reporting != null && reporting.delegate == delegate && reporting.queue != null)
+            reporting.queue.haltAtCurrentPosition(); //up to its SYNC_HALTED report, everything is still delivered
         haltRunner.accept(() -> {
             Start<C> halted;
             synchronized (lock) {
                 halted = current;
                 if (halted == null || halted.delegate != delegate || halted.retired.get())
                     return;
-                halted.retired.set(true);
+                halted.retired.set(true); //its queue keeps the halt's position; a later stop() closes it
             }
             retire(halted);
         });

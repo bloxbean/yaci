@@ -217,6 +217,31 @@ class MiniProtoStreamingByteToMessageDecoderTest {
                 .isInstanceOf(DecoderException.class).hasMessageContaining("100 bytes");
         assertThat(segmentsOf()).isEmpty();
         assertThat(channel.isOpen()).isFalse();
+        assertThat(com.bloxbean.cardano.yaci.core.protocol.LocalClose.causeOf(channel))
+                .as("its own close, not a peer's (Codex F40)").isNotNull();
+    }
+
+    @Test
+    void theFirstPayloadFragmentReadWithItsHeaderIsProgress() {
+        List<Integer> progress = new ArrayList<>();
+        channel = new EmbeddedChannel(new MiniProtoStreamingByteToMessageDecoder(progress::add));
+        byte[] payload = new byte[300];
+        payload[0] = (byte) 0x82;
+        payload[1] = 0x04;
+        payload[2] = 0x59;
+        payload[3] = 0x01;
+        payload[4] = 0x27;
+        byte[] first = new byte[8 + 100]; //the header and the first 100 payload bytes, in one read
+        first[4] = (byte) 0x80;
+        first[5] = 3;
+        first[6] = (byte) (payload.length >> 8);
+        first[7] = (byte) payload.length;
+        System.arraycopy(payload, 0, first, 8, 100);
+        channel.writeInbound(Unpooled.wrappedBuffer(first));
+
+        assertThat(progress).as("Codex F39").containsExactly(3);
+        channel.writeInbound(Unpooled.wrappedBuffer(payload, 100, 200));
+        assertThat(segments()).hasSize(1);
     }
 
     @Test
@@ -238,6 +263,26 @@ class MiniProtoStreamingByteToMessageDecoderTest {
         // unlike the other protocols, a Leios message is one CBOR item
         receive(19, "810001");
         assertThat(segmentsOf()).containsExactly("19:8100", "19:01");
+    }
+
+    @Test
+    void bytesOfOneResponderSegmentStillArrivingAreProgressBeforeTheSegmentIsComplete() {
+        List<Integer> progress = new ArrayList<>();
+        channel = new EmbeddedChannel(new MiniProtoStreamingByteToMessageDecoder(progress::add));
+        byte[] payload = new byte[300];
+        payload[0] = (byte) 0x82; //[4, h'..']: one BlockFetch message of 300 bytes
+        payload[1] = 0x04;
+        payload[2] = 0x59;
+        payload[3] = 0x01;
+        payload[4] = 0x27;
+        byte[] header = {0, 0, 0, 0, (byte) 0x80, 3, (byte) (payload.length >> 8), (byte) payload.length};
+        channel.writeInbound(Unpooled.wrappedBuffer(header));
+        for (int offset = 0; offset < payload.length; offset += 100) //one segment, its payload in three reads
+            channel.writeInbound(Unpooled.wrappedBuffer(payload, offset, 100));
+
+        assertThat(progress).as("each read while the payload was incomplete, then the segment (ADR 0018 C29)")
+                .containsExactly(3, 3, 3, 3);
+        assertThat(segments()).hasSize(1);
     }
 
     private void receive(String payloadHex) {

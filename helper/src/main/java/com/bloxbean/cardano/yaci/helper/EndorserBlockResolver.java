@@ -30,6 +30,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -130,13 +131,21 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
      * then the mapping, all within {@code deadline}.
      */
     @Override
-    public synchronized Block complete(Block certifying, Point knownParent, AttemptDeadline deadline)
-            throws Exception {
+    public Block complete(Block certifying, Point knownParent, AttemptDeadline deadline) throws Exception {
+        return completeCounted(certifying, knownParent, deadline).block();
+    }
+
+    /** As {@link #complete}, with the EB transactions' bytes as received; the resolver keeps neither. */
+    @Override
+    public synchronized CompleteBlockAssembler.Completed completeCounted(Block certifying, Point knownParent,
+                                                                        AttemptDeadline deadline) throws Exception {
         HeaderBody header = certifying.getHeader().getHeaderBody();
         Timings timings = new Timings();
         long started = System.nanoTime();
         EbAnnouncementCache.Announced parent = cache.get(header.getPrevHash());
         if (parent == null) {
+            deadline.checkLive("before a parent lookup"); //a stopped start or a given-up attempt opens no connection
+            deadline.check("before a parent lookup");
             parent = parentLookup.find(header.getPrevHash(), header.getSlot(), knownParent, deadline);
             cache.put(header.getPrevHash(), parent.slot(), parent.announcement());
             timings.parentLookupNanos = System.nanoTime() - started;
@@ -167,8 +176,9 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
                         millis(timings.parentLookupNanos), current.number, timings.newSide ? "new" : "reused",
                         millis(timings.readyNanos), millis(timings.ebNanos), millis(timings.txsNanos),
                         millis(timings.mapNanos));
-            return complete;
+            return new CompleteBlockAssembler.Completed(complete, timings.txBytes);
         } catch (Exception e) {
+            beforeWorkerRetiresSide.run();
             retire(current, e); //a failed attempt, a mapping failure included, never leaves its connection open
             throw e;
         }
@@ -283,12 +293,18 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
             retire(current, new IllegalStateException("The side connection was closed"));
     }
 
+    /** Tests: a pause before a connector's guard, and before a failed attempt retires its side; no-ops otherwise. */
+    volatile Runnable beforeWorkerRetiresSide = () -> {
+    };
+    volatile Runnable beforeConnectorGuard = () -> {
+    };
+
     /** The current side connection, for tests. */
     Side currentSide() {
         return side.get();
     }
 
-    private Side sideFor(AttemptDeadline deadline, Timings timings) {
+    private Side sideFor(AttemptDeadline deadline, Timings timings) throws java.util.concurrent.TimeoutException {
         long magic = mainMagic.getAsLong();
         PeerAddress address = peer.get();
         Side current = side.get();
@@ -305,9 +321,15 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
             }
         }
         if (current == null) {
-            current = new Side(address, magic, deadline.remainingMillis());
-            side.set(current);
-            current.start();
+            Side[] opened = new Side[1];
+            //admitted with cancellation: a stopped start or a given-up attempt creates and dials nothing, and a stop
+            //after this finds the connection registered and closes it
+            deadline.admitDial("before opening a side connection", () -> {
+                opened[0] = new Side(address, magic, deadline.remainingMillis()); //its event loop: only once admitted
+                side.set(opened[0]);
+                opened[0].start(deadline::isCancelled); //only starts the connecting thread
+            });
+            current = opened[0];
             timings.newSide = true;
             log.debug("Side connection #{} opened to {}", current.number, address);
         }
@@ -471,9 +493,17 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
             return null;
         }
 
-        private void start() {
+        /** @param startupCancelled the admitting attempt's cancellation: set before the connect, nothing connects */
+        private void start(java.util.function.BooleanSupplier startupCancelled) {
             starting = true;
-            Thread thread = new Thread(() -> {
+            //no inheritable thread-locals: the dialing thread may hold the start's dial lock (Codex F65)
+            Thread thread = new Thread(null, () -> {
+                beforeConnectorGuard.run();
+                if (closed.isDone() || startupCancelled.getAsBoolean()) { //stopped or given up since its admission
+                    starting = false;
+                    retire(this, new CancellationException("Cancelled before it connected")); //this one only
+                    return;
+                }
                 try {
                     client.start(); //connects, then waits for the handshake; ends when the client is shut down
                 } catch (Throwable e) {
@@ -483,7 +513,7 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
                 }
                 if (closed.isDone()) //connected after its close: shut down once; close() scheduled the rechecks
                     ClientRetirement.shutdownNow(client, client::shutdown);
-            }, "yaci-leios-eb-connect");
+            }, "yaci-leios-eb-connect", 0, false);
             thread.setDaemon(true);
             thread.start();
         }

@@ -28,6 +28,7 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
     private final long startTime;
     private long counter;
     private long errorBlks;
+    private volatile byte[] blockBytes;
 
     public BlockfetchAgent() {
         this(true);
@@ -97,6 +98,15 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
 
     private void onReceiveBlocks(MsgBlock message) {
         byte[] body = message.getBytes();
+        blockBytes = body; //for this block's callbacks only: not kept after them
+        try {
+            receiveBlock(body);
+        } finally {
+            blockBytes = null;
+        }
+    }
+
+    private void receiveBlock(byte[] body) {
 
         try {
             int eraValue = EraUtil.getEraValue(body);
@@ -190,5 +200,23 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
     public void resetPoints(Point from, Point to) {
         this.from = from;
         this.to = to;
+    }
+
+    /**
+     * Sends {@code RequestRange(from, to)} now, even while earlier requests are unanswered: BlockFetch allows a client
+     * to pipeline its requests, and the peer answers them in order, each with {@code StartBatch} ... {@code BatchDone}
+     * or with {@code NoBlocks}. The caller matches the answers to its requests; this agent's cursor and state are not
+     * used, so do not mix this with {@link #resetPoints} and {@code sendNextMessage} on one connection.
+     */
+    public void requestRange(Point from, Point to) {
+        writeMessage(new RequestRange(from, to), null);
+    }
+
+    /**
+     * The bytes of the block being received, as sent ({@code MsgBlock}'s block bytes): set only while that block's
+     * listeners are called (its block or parse error callback), null otherwise.
+     */
+    public byte[] getBlockBytes() {
+        return blockBytes;
     }
 }

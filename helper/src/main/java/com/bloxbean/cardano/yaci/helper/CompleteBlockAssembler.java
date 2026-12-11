@@ -63,21 +63,43 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
     interface EndorserBlockSource {
         Block complete(Block certifying, Point knownParent, AttemptDeadline deadline) throws Exception;
 
+        /**
+         * As {@link #complete}, with the bytes of the EB transactions as received, returned with the block: a
+         * delivery queue charges them to the block's entry (ADR 0018 D5). Nothing is kept once it returns.
+         */
+        default Completed completeCounted(Block certifying, Point knownParent, AttemptDeadline deadline)
+                throws Exception {
+            return new Completed(complete(certifying, knownParent, deadline), 0);
+        }
+
         /** Closes the side connections, without waiting. */
         default void close() {
         }
     }
 
+    /** A completed certifying block, and its EB transactions' bytes as received (0 if not counted). */
+    record Completed(Block block, long transactionBytes) {
+    }
+
     /** The state of one certifying block's call: it moves once, from ACTIVE. */
     private enum State {ACTIVE, COMMITTED, CANCELLED, HALTED}
 
-    private static final class Call {
+    /**
+     * Every cancellation of this start's calls completes under it, and its EB and parent connections are admitted
+     * under it ({@link AttemptDeadline#admitDial}): a dial admitted before a stop is registered for its close, and none
+     * is admitted after.
+     */
+    private final Object dialLock = new Object();
+
+    private final class Call {
         final AtomicReference<State> state = new AtomicReference<>(State.ACTIVE);
         final CompletableFuture<Void> cancelled = new CompletableFuture<>();
 
         void cancel() {
             state.compareAndSet(State.ACTIVE, State.CANCELLED);
-            cancelled.complete(null);
+            synchronized (dialLock) {
+                cancelled.complete(null);
+            }
         }
     }
 
@@ -92,6 +114,7 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
     private volatile boolean forwarding = true;
     private volatile boolean replaced;
     private volatile boolean halted;
+
     private volatile Call current;
     private volatile Point knownParent;
     /**
@@ -251,7 +274,7 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
             return CompletableFuture.supplyAsync(() -> {
                 //no budget of its own: the block's budget starts at the front; the resolver's stall caps bound it
                 AttemptDeadline deadline = new AttemptDeadline(System.nanoTime() + TimeUnit.DAYS.toNanos(1),
-                        prefetchCancelled);
+                        prefetchCancelled, dialLock);
                 try {
                     return source.complete(block, parent, deadline);
                 } catch (RuntimeException e) {
@@ -351,8 +374,9 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
         if (!forwarding)
             return;
         String cbor = block.getCbor(); //the block's bytes when YaciConfig.returnBlockCbor is on
+        Exception cause = e instanceof DeliveryQueue.AdmittedBlockFailure failure ? failure.listenerException() : e;
         listener.onParsingError(new BlockParseRuntimeException(block.getHeader().getHeaderBody().getBlockNumber(),
-                cbor != null ? HexUtil.decodeHexString(cbor) : null, e));
+                cbor != null ? HexUtil.decodeHexString(cbor) : null, cause));
     }
 
     private void runMarker(Runnable marker) {
@@ -367,7 +391,9 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
     private boolean stopReadAhead() {
         if (readAhead == 0)
             return false;
-        prefetchCancelled.complete(null);
+        synchronized (dialLock) {
+            prefetchCancelled.complete(null);
+        }
         prefetcher.shutdownNow();
         synchronized (pending) {
             boolean dropped = !pending.isEmpty();
@@ -385,7 +411,7 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
                                     CompletableFuture<Block> fetchedAhead) {
         HeaderBody header = block.getHeader().getHeaderBody();
         AttemptDeadline deadline = new AttemptDeadline(
-                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMillis), call.cancelled);
+                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMillis), call.cancelled, dialLock);
         String reason = "the budget ran out";
         String lastLogged = null;
         boolean interrupted = false;
@@ -400,8 +426,11 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
             Block complete;
             List<Transaction> completeTransactions;
             try {
-                complete = ahead != null ? deadline.await(ahead, null, "the endorser block fetched ahead")
-                        : source.complete(block, knownParent, deadline);
+                if (ahead != null) {
+                    complete = deadline.await(ahead, null, "the endorser block fetched ahead");
+                } else {
+                    complete = source.complete(block, knownParent, deadline);
+                }
                 completeTransactions = TransactionListBuilder.build(complete);
                 deadline.check("before the block was complete");
             } catch (InterruptedException e) {
@@ -495,13 +524,50 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
         return true;
     }
 
+    boolean skipsUnavailable() {
+        return skipUnavailable;
+    }
+
+    long budgetMillis() {
+        return budgetMillis;
+    }
+
+    long pauseMillis() {
+        return pauseMillis;
+    }
+
+    EbAnnouncementCache cache() {
+        return cache;
+    }
+
+    EndorserBlockSource source() {
+        return source;
+    }
+
+    /**
+     * A waiting block's budget ran out at its queue's front, in strict mode (ADR 0018 D2): the halt, as a call here
+     * halts. {@code queueHalt} puts the report in the block's place and closes delivery after it.
+     */
+    void haltAtQueueFront(EndorserBlockUnavailableEvent event, java.util.function.BooleanSupplier queueHalt) {
+        halted = true; //before the report: isRunning() is false when the application hears of it
+        if (!queueHalt.getAsBoolean()) {
+            halted = false; //the start was stopped first
+            return;
+        }
+        log.error("Sync halted: no endorser block {} for block {} (slot {}, hash {}) within {} ms: {} ({})",
+                event.getEbHash(), event.getCertifyingBlockNumber(), event.getCertifyingSlot(),
+                event.getCertifyingBlockHash(), budgetMillis, event.getReason(), event.getOutcome());
+        forwarding = false;
+        onHalt.accept(this);
+    }
+
     private void deliver(Era era, Block block, List<Transaction> transactions) {
         HeaderBody header = block.getHeader().getHeaderBody();
         cache.put(header.getBlockHash(), header.getSlot(), header.getEbAnnouncement());
         listener.onBlock(era, block, transactions);
     }
 
-    private EndorserBlockUnavailableEvent event(HeaderBody header, String reason, int attempt, Outcome outcome) {
+    EndorserBlockUnavailableEvent event(HeaderBody header, String reason, int attempt, Outcome outcome) {
         EbAnnouncementCache.Announced parent = cache.get(header.getPrevHash());
         return EndorserBlockUnavailableEvent.builder()
                 .certifyingSlot(header.getSlot())

@@ -60,6 +60,14 @@ public abstract class Agent<T extends AgentListener> {
         getAgentListeners().forEach(agentListener -> agentListener.onStateUpdate(oldState, currentState));
     }
 
+    /**
+     * Called by the client inbound handler with the channel {@code message} arrived on. An agent that keeps
+     * per-connection state matches the message against that channel's state; by default the channel is ignored.
+     */
+    public void receiveResponse(Channel source, Message message) {
+        receiveResponse(message);
+    }
+
     public void sendNextMessage() {
         if (this.hasAgency()) {
             Message message = this.buildNextMessage();
@@ -75,7 +83,14 @@ public abstract class Agent<T extends AgentListener> {
     }
 
     protected void writeMessage(Message message, Runnable onSuccess) {
-        Channel ch = this.channel; // volatile read, captured once
+        writeMessage(this.channel, message, onSuccess); // volatile read, captured once
+    }
+
+    /**
+     * Writes {@code message} on {@code ch}, which may differ from the agent's current channel: an agent that keeps
+     * per-connection state writes only on the connection that state belongs to.
+     */
+    protected void writeMessage(Channel ch, Message message, Runnable onSuccess) {
         if (ch == null || !ch.isActive()) {
             log.warn("Cannot write message: channel is null or inactive");
             return;
@@ -173,6 +188,7 @@ public abstract class Agent<T extends AgentListener> {
                             segmentIndex + 1, totalSegments, getProtocolId(), future.cause());
                     // the peer and this agent no longer agree on the protocol state; closing it lets the session's
                     // disconnect handling fail whatever waits on this message
+                    LocalClose.mark(ch, "a write of protocol " + getProtocolId() + " failed");
                     ch.close();
                 }
             });
@@ -274,6 +290,15 @@ public abstract class Agent<T extends AgentListener> {
      */
     public void setProtocolVersion(AcceptVersion version) {
         this.acceptVersion = version;
+    }
+
+    /**
+     * The handshake on {@code source} completed with {@code version} (null if it failed). An agent that keeps
+     * per-connection state applies it to that channel's state only; by default the channel is ignored.
+     * Invoked by the NodeClient.
+     */
+    public void setProtocolVersion(Channel source, AcceptVersion version) {
+        setProtocolVersion(version);
     }
 
     /**

@@ -12,6 +12,7 @@ import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.messages.MsgLeiosBlock
 import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.messages.MsgLeiosBlockTxs;
 import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.messages.MsgLeiosBlockTxsRequest;
 import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.messages.MsgLeiosFetchError;
+import io.netty.channel.Channel;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.Queue;
@@ -20,7 +21,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 @Slf4j
-public class LeiosFetchAgent extends Agent<LeiosFetchAgentListener> {
+public class LeiosFetchAgent extends Agent<LeiosFetchAgentListener> implements LeiosFetchSegmentObserver {
     private static final long WRITE_TIMEOUT_SECONDS = 30;
 
     private final Queue<Message> requestQueue = new ConcurrentLinkedQueue<>();
@@ -43,6 +44,11 @@ public class LeiosFetchAgent extends Agent<LeiosFetchAgentListener> {
      */
     public void segmentReceived() {
         lastSegmentNanos = System.nanoTime();
+    }
+
+    @Override
+    public void segmentReceived(Channel channel) {
+        segmentReceived();
     }
 
     /**

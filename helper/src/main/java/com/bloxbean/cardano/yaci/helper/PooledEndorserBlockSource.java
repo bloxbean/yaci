@@ -25,13 +25,19 @@ final class PooledEndorserBlockSource implements CompleteBlockAssembler.Endorser
 
     @Override
     public Block complete(Block certifying, Point knownParent, AttemptDeadline deadline) throws Exception {
+        return completeCounted(certifying, knownParent, deadline).block();
+    }
+
+    @Override
+    public CompleteBlockAssembler.Completed completeCounted(Block certifying, Point knownParent,
+                                                           AttemptDeadline deadline) throws Exception {
         CompleteBlockAssembler.EndorserBlockSource source = null;
         while (source == null) {
             deadline.check("while waiting for a free side connection");
             source = free.poll(Math.min(POLL_MILLIS, Math.max(1, deadline.remainingMillis())), TimeUnit.MILLISECONDS);
         }
         try {
-            return source.complete(certifying, knownParent, deadline);
+            return source.completeCounted(certifying, knownParent, deadline);
         } finally {
             free.add(source);
         }

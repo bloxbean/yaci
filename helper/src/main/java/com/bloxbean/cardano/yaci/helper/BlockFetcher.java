@@ -1,6 +1,7 @@
 package com.bloxbean.cardano.yaci.helper;
 
 import com.bloxbean.cardano.yaci.core.model.Block;
+import com.bloxbean.cardano.yaci.core.network.NodeClientConfig;
 import com.bloxbean.cardano.yaci.core.network.TCPNodeClient;
 import com.bloxbean.cardano.yaci.core.protocol.blockfetch.BlockfetchAgent;
 import com.bloxbean.cardano.yaci.core.protocol.blockfetch.BlockfetchAgentListener;
@@ -81,18 +82,29 @@ public class BlockFetcher implements Fetcher<Block> {
      * @param versionTable VersionTable for N2N protocol
      */
     public BlockFetcher(String host, int port, VersionTable versionTable) {
+        this(host, port, versionTable, NodeClientConfig.defaultConfig());
+    }
+
+    /**
+     * Constructor to create BlockFetcher instance
+     * @param host Cardano node host
+     * @param port Cardano node port
+     * @param versionTable VersionTable for N2N protocol
+     * @param config the connection configuration
+     */
+    public BlockFetcher(String host, int port, VersionTable versionTable, NodeClientConfig config) {
         this.host = host;
         this.port = port;
         this.mainPeer = new PeerAddress.Tracker(host, port);
         this.versionTable = versionTable;
-        init();
+        init(config);
     }
 
-    private void init() {
+    private void init(NodeClientConfig config) {
         handshakeAgent = new HandshakeAgent(versionTable);
         keepAliveAgent = new KeepAliveAgent();
         blockfetchAgent = new BlockfetchAgent();
-        n2nClient = new TCPNodeClient(host, port, handshakeAgent, keepAliveAgent, blockfetchAgent);
+        n2nClient = new TCPNodeClient(host, port, config, handshakeAgent, keepAliveAgent, blockfetchAgent);
 
         handshakeAgent.addListener(new HandshakeAgentListener() {
             @Override
