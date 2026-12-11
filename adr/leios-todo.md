@@ -470,8 +470,8 @@ What changed:
 - cardano-node 11.2.0 defines V16 with a fifth item, `perasSupport`. If the peer cannot decode a version above V15,
   Yaci drops that version and reconnects at once.
 - Fixtures: `core/src/test/resources/leios/w49/` (see its README). The helper tests use w49.
-- `BlockRangeSync` syncs over one connection by default (ADR 0018). `-Dyaci.leios.oneConnection=false` switches
-  back to the side connection.
+- `BlockRangeSync` syncs over one connection by default (ADR 0018), and so does `BlockSync` on branch
+  `feat/leios-blocksync-one-connection`. `-Dyaci.leios.oneConnection=false` switches back to the side connection.
 
 Verified (2026-12-10/11):
 - Full Musashi `rc-2026w49` sync from genesis to tip over one connection: 31,942 blocks, every `prev_hash` link
@@ -483,5 +483,6 @@ Open:
 - The WARN "An active channel is already attached to this agent" appears 6 times per full one-connection Musashi
   run. Cause not traced.
 - Pin a released CCL `0.8.0-pre9` before release.
-- The `BlockSync` one-connection path (ADR 0018 D10) is not done.
+- The `BlockSync` one-connection path (ADR 0018 D10) and D4b are done on branch
+  `feat/leios-blocksync-one-connection` (stacked on #276); see the 2026-12-11 entry below.
 

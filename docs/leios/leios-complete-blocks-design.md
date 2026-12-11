@@ -20,7 +20,7 @@ and does not repeat the ADR's rules.
 | Start ownership | `SyncControl` | One start = one main client + one assembler + one resolver. Selects, retires and halts starts; wraps the listener only when `inlineEndorserBlockTxs` is true |
 | Assembler | `CompleteBlockAssembler` | The listener delegate of one start. Forwards every callback at once, on the calling thread; completes certifying blocks inside `onBlock` |
 | Announcement cache | `EbAnnouncementCache` | The last 4,096 `ebAnnouncement`s and slots by block hash; one per `BlockSync` / `BlockRangeSync`, kept across restarts and halts |
-| EB resolver | `EndorserBlockResolver` | The LeiosFetch side connection: fetch the EB and its transactions, check them, map them |
+| EB resolver | `EndorserBlockResolver` | The LeiosFetch side connection (`oneConnection(false)`): fetch the EB and its transactions, check them, map them. With one connection (the default), `SameConnectionEndorserBlocks` for `BlockSync` and the windowed range for `BlockRangeSync` do the same on the main connection (ADR 0018) |
 | Parent lookup | `ParentBlockLookup` | A short-lived ChainSync + BlockFetch connection that fetches an unseen parent privately, searching windows of 1,000 slots |
 | Merge | `BlockSerializer.withEndorserBlockTxs` (core) | Maps the EB transactions with the block's own mappers and merges them |
 | Transaction list | `TransactionListBuilder` | Rebuilds the `onBlock` transaction list from the merged block |
