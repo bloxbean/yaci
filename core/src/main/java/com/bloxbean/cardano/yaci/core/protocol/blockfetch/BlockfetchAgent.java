@@ -18,12 +18,16 @@ import com.bloxbean.cardano.yaci.core.protocol.blockfetch.messages.*;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.Arrays;
+
 import static com.bloxbean.cardano.yaci.core.protocol.blockfetch.BlockfetchState.Idle;
 
 @Slf4j
 public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
     private Point from;
     private Point to;
+    private byte[] lastDeliveredBlock;
+    private boolean resuming;
     private boolean shutDown;
     private final long startTime;
     private long counter;
@@ -88,6 +92,7 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
     }
 
     private void onNoBlocks(Point fromPoint, Point toPoint) {
+        clearResumeState();
         getAgentListeners().stream()
                 .forEach(blockfetchAgentListener -> blockfetchAgentListener.noBlockFound(fromPoint, toPoint));
     }
@@ -107,6 +112,14 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
     }
 
     private void receiveBlock(byte[] body) {
+
+        // A reconnect requests the range from the last delivered point, inclusively.
+        // Compare only the first reply. A fresh fetch may intentionally replay the same block.
+        if (resuming) {
+            resuming = false;
+            if (Arrays.equals(lastDeliveredBlock, body))
+                return;
+        }
 
         try {
             int eraValue = EraUtil.getEraValue(body);
@@ -145,6 +158,9 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
                 getAgentListeners().stream().forEach(blockfetchAgentListener -> blockfetchAgentListener.blockFound(block));
                 this.from = new Point(block.getHeader().getHeaderBody().getSlot(), block.getHeader().getHeaderBody().getBlockHash());
             }
+            // Advance only after the listeners have accepted the block.
+            if (to != null)
+                lastDeliveredBlock = body;
         } catch (Exception e) {
             errorBlks++;
             log.error("Error in parsing", e);
@@ -166,6 +182,7 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
     }
 
     private void onBatchDone() {
+        clearResumeState();
         getAgentListeners().stream().forEach(blockfetchAgentListener -> blockfetchAgentListener.batchDone());
         from = null;
         to = null;
@@ -187,6 +204,11 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
         return currentState == BlockfetchState.Done;
     }
 
+    private void clearResumeState() {
+        lastDeliveredBlock = null;
+        resuming = false;
+    }
+
     public void shutdown() {
         this.shutDown = true;
     }
@@ -194,10 +216,12 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
 
     @Override
     public void reset() {
+        resuming = lastDeliveredBlock != null;
         this.currentState = Idle;
     }
 
     public void resetPoints(Point from, Point to) {
+        clearResumeState();
         this.from = from;
         this.to = to;
     }
