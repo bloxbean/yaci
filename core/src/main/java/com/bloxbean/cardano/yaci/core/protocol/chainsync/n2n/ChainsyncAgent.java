@@ -360,7 +360,8 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
         // Clear requestedPoint only if it matches (for sequential mode compatibility)
         // In sequential mode: RequestNext → RollForward → Fetch → Confirm → RequestNext
         // In pipeline mode: This condition will rarely be true as requestedPoint advances ahead
-        if (requestedPoint != null && requestedPoint.equals(confirmedPoint)) {
+        Point requested = requestedPoint; //read once: a reset on another thread may clear it meanwhile
+        if (requested != null && requested.equals(confirmedPoint)) {
             this.requestedPoint = null;
         }
 

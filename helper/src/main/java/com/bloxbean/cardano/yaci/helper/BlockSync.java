@@ -91,8 +91,7 @@ public class BlockSync {
         LeiosConfig config = leiosConfig != null ? leiosConfig : LeiosConfig.defaultConfig();
         //one table for every start: a V16 the peer cannot decode, which the handshake drops, is not offered again
         this.oneConnectionVersions = config.isOneConnection() && config.isInlineEndorserBlockTxs()
-                ? N2NVersionTableConstant.withV16(new VersionTable(new HashMap<>(versionTable.getVersionDataMap())))
-                : null;
+                ? oneConnectionVersions(versionTable) : null;
         EbAnnouncementCache cache = new EbAnnouncementCache();
         long fallbackMagic = magicOf(versionTable);
         this.control = new SyncControl<>(config, cache,
@@ -179,6 +178,18 @@ public class BlockSync {
      */
     public boolean isRunning() {
         return control.isRunning();
+    }
+
+    /**
+     * A copy of the caller's table with V16 (LeiosFetch on the main connection) added from V15's data, unless the
+     * caller already offers V16 or offers no V15: then the caller's versions as they are.
+     */
+    static VersionTable oneConnectionVersions(VersionTable versionTable) {
+        VersionTable copy = new VersionTable(new HashMap<>(versionTable.getVersionDataMap()));
+        if (!copy.getVersionDataMap().containsKey(N2NVersionTableConstant.PROTOCOL_V16)
+                && copy.getVersionDataMap().get(N2NVersionTableConstant.PROTOCOL_V15) != null)
+            N2NVersionTableConstant.withV16(copy);
+        return copy;
     }
 
     /** True once the start's delegate halted: the paced fetcher then asks for nothing more. */

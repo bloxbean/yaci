@@ -4,7 +4,9 @@ import com.bloxbean.cardano.yaci.core.model.Block;
 import com.bloxbean.cardano.yaci.core.model.EbAnnouncement;
 import com.bloxbean.cardano.yaci.core.model.HeaderBody;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
+import com.bloxbean.cardano.yaci.core.protocol.StallClock;
 import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.PipelinedLeiosFetchAgent;
+import io.netty.channel.Channel;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.concurrent.CompletableFuture;
@@ -22,8 +24,9 @@ import java.util.function.Supplier;
  *       intersection, a rollback point): its block is fetched with a private BlockFetch on the main connection, never
  *       delivered (D10, I-Suppress).</li>
  *   <li><b>No connection.</b> The attempt waits for the next accepted handshake, within its deadline.</li>
- *   <li><b>Stall.</b> A reply with nothing received for {@link EndorserBlockResolver#STALL_MILLIS} aborts the
- *       connection's LeiosFetch, which closes it; the next attempt runs on the reconnected one.</li>
+ *   <li><b>Stall.</b> A reply with nothing received for {@link EndorserBlockResolver#STALL_MILLIS} closes the
+ *       connection the attempt ran on; the next attempt runs on the reconnected one. A parent lookup given up while
+ *       outstanding closes its connection too.</li>
  *   <li>An attempt given up writes none of its requests that are still queued.</li>
  * </ul>
  */
@@ -69,6 +72,7 @@ final class SameConnectionEndorserBlocks implements CompleteBlockAssembler.Endor
         if (announcement == null || announcement.getHash() == null)
             throw new IllegalStateException("The parent " + header.getPrevHash() + " announced no endorser block");
 
+        Channel channel = main.channel(); //a stall closes this connection only, never a replacement
         AtomicBoolean wanted = new AtomicBoolean(true);
         CompletableFuture<LeiosFetchEndorserBlocks.Resolved> fetch = LeiosFetchEndorserBlocks.fetch(agent, certifying,
                 parent, new LeiosFetchEndorserBlocks.Credit(null, 0),
@@ -77,14 +81,17 @@ final class SameConnectionEndorserBlocks implements CompleteBlockAssembler.Endor
                 false, wanted::get, Runnable::run);
         try {
             LeiosFetchEndorserBlocks.Resolved resolved = deadline.awaitWhileReceiving(fetch, null, "endorser block",
-                    stallMillis, () -> agent.getStallClock().lastProgressNanos());
+                    stallMillis, () -> {
+                        StallClock clock = agent.getStallClock();
+                        return clock != null ? clock.lastProgressNanos() : 0;
+                    });
             return new CompleteBlockAssembler.Completed(resolved.block(), resolved.transactionBytes());
         } catch (Exception e) {
             wanted.set(false); //its requests still queued are not written
-            if (e instanceof TimeoutException && !deadline.isExpired()) {
+            if (e instanceof TimeoutException && !deadline.isExpired() && channel != null) {
                 log.warn("Block {}: no LeiosFetch progress for {} ms: the connection is replaced",
                         header.getBlockNumber(), stallMillis);
-                agent.abort("no LeiosFetch progress"); //requests behind a stuck one would wait for it too
+                channel.close(); //requests behind a stuck one would wait for it too
             }
             throw e;
         }
@@ -97,8 +104,14 @@ final class SameConnectionEndorserBlocks implements CompleteBlockAssembler.Endor
             throw new IllegalStateException("The parent " + header.getPrevHash() + " of block "
                     + header.getBlockNumber() + " is not known");
         deadline.checkLive("before a parent lookup");
-        Block parentBlock = deadline.await(main.fetchPrivately(knownParent), null, "parent block",
-                EndorserBlockResolver.REPLY_CAP_MILLIS);
+        CompletableFuture<Block> lookup = main.fetchPrivately(knownParent);
+        Block parentBlock;
+        try {
+            parentBlock = deadline.await(lookup, null, "parent block", EndorserBlockResolver.REPLY_CAP_MILLIS);
+        } catch (Exception e) {
+            main.abandonPrivateFetch(lookup); //an outstanding lookup must not leave BlockFetch busy
+            throw e;
+        }
         HeaderBody parent = parentBlock.getHeader().getHeaderBody();
         cache.put(parent.getBlockHash(), parent.getSlot(), parent.getEbAnnouncement());
         return new EbAnnouncementCache.Announced(parent.getSlot(), parent.getEbAnnouncement());

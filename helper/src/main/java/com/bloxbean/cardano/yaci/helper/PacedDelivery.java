@@ -43,11 +43,30 @@ import java.util.function.Consumer;
  *   <li><b>Start-up.</b> A callback raised on the thread inside {@code start()} (the connection start's
  *       {@code onDisconnect}) is delivered at once on that thread, as today (D1's start-up exception): a
  *       {@code startSync} from inside another helper's {@code batchDone} gets it re-entrant, not concurrent.</li>
+ *   <li><b>Stop.</b> Once {@link #stop()} returned, no queued callback is delivered but the close's
+ *       {@code onDisconnect} (I-Stop); a block whose delivery already began finishes it.</li>
+ *   <li><b>A failed {@code onRollback}</b> stalls the sync, as today: nothing more is delivered or asked for, so no
+ *       block of the new fork lands on state that was not rolled back (C4). The same for an {@code Error} thrown by a
+ *       listener for a block. A restart recovers.</li>
  *   <li><b>A private BlockFetch</b> ({@link #fetchPrivately}) fetches a certifying block's parent for its endorser
  *       block announcement. Its block and batch markers reach no listener (I-Suppress).</li>
  * </ul>
  * The connection's state here is guarded by one lock, and no agent is called while it is held: agents call this
  * class holding their own lock.
+ * <p>
+ * Known limitations (simpler than ADR 0018 D10's text; each gives a trace today's path can give too):
+ * <ul>
+ *   <li>No sibling handling: if the peer switches to another child of the parent while a certifying block waits
+ *       across a reconnect, the block is completed or halts as usual, and the next {@code FindIntersect} from it may
+ *       find no intersection ({@code intersactNotFound}, which callers already restart on).</li>
+ *   <li>A connection this side closes (a LeiosFetch stall, a parent lookup given up) is not private: the listener
+ *       sees {@code onDisconnect}, {@code intersactFound} and the roll back to the last delivered block, as after any
+ *       reconnect.</li>
+ *   <li>A parent is looked up only at a point this start knows (the intersection or a rollback point). A certifying
+ *       block whose parent's body failed to parse cannot be completed, and is skipped or halts.</li>
+ *   <li>The hand-over from {@code BlockRangeSync} to {@code BlockSync} on one listener is not gated: it overlaps as
+ *       today.</li>
+ * </ul>
  */
 @Slf4j
 final class PacedDelivery {
@@ -69,7 +88,9 @@ final class PacedDelivery {
     private CompletableFuture<Void> connected = new CompletableFuture<>();
     /** A block's delivery has not concluded: ChainSync sends nothing until it has. */
     private boolean awaiting;
-    private boolean stopped;
+    private volatile boolean stopped;
+    /** A listener's {@code onRollback} failed, or it threw an Error for a block: the sync stalls, as today. */
+    private volatile boolean broken;
     /** The private BlockFetch outstanding, or null. */
     private PrivateFetch privateFetch;
 
@@ -77,7 +98,11 @@ final class PacedDelivery {
     private static final class PrivateFetch {
         final Point point;
         final CompletableFuture<Block> result = new CompletableFuture<>();
+        /** The connection it was asked on: closed if the lookup is given up while outstanding. */
+        Channel channel;
         boolean sent;
+        /** Its block, handed over when its batch ends (BlockFetch is idle again then). */
+        Block block;
 
         PrivateFetch(Point point) {
             this.point = point;
@@ -124,14 +149,14 @@ final class PacedDelivery {
         synchronized (lock) {
             ready = true;
             nowConnected = connected;
-            start = !awaiting && !stopped;
+            start = !awaiting && !stopped && !broken;
         }
         nowConnected.complete(null);
         if (start)
             chainSync.sendNextMessage();
     }
 
-    /** Stops: nothing more is sent. Calls raised are still delivered, as today; the thread ends when idle. */
+    /** Stops: nothing more is sent, and of the queued calls only close reports are delivered. */
     void stop() {
         PrivateFetch outstanding;
         synchronized (lock) {
@@ -191,13 +216,25 @@ final class PacedDelivery {
 
         @Override
         public void rollbackward(Tip tip, Point toPoint) {
-            toChainSync(l -> l.rollbackward(tip, toPoint));
+            post(() -> {
+                if (stopped || broken)
+                    return;
+                for (ChainSyncAgentListener listener : chainSyncListeners) {
+                    try {
+                        listener.rollbackward(tip, toPoint);
+                    } catch (Throwable e) {
+                        log.error("onRollback failed: the sync stalls until it is restarted", e);
+                        broken = true; //as today, where the exception stops ChainSync (C4)
+                        return;
+                    }
+                }
+            });
         }
 
         @Override
         public void onDisconnect() {
             closed();
-            toChainSync(ChainSyncAgentListener::onDisconnect);
+            post(() -> each(chainSyncListeners, ChainSyncAgentListener::onDisconnect));
         }
     };
 
@@ -212,7 +249,8 @@ final class PacedDelivery {
                 return;
             Point point = new Point(block.getHeader().getHeaderBody().getSlot(),
                     block.getHeader().getHeaderBody().getBlockHash());
-            deliverBlock(l -> l.blockFound(block), block.getHeader().getHeaderBody().getBlockNumber(), point);
+            deliverBlock(l -> l.blockFound(block), block.getHeader().getHeaderBody().getBlockNumber(), point,
+                    blockFetch.getBlockBytes());
         }
 
         @Override
@@ -222,7 +260,8 @@ final class PacedDelivery {
             long slot = GenesisConfig.getInstance().absoluteSlot(Era.Byron,
                     byronBlock.getHeader().getConsensusData().getSlotId().getEpoch(),
                     byronBlock.getHeader().getConsensusData().getSlotId().getSlot());
-            deliverBlock(l -> l.byronBlockFound(byronBlock), null, new Point(slot, byronBlock.getHeader().getBlockHash()));
+            deliverBlock(l -> l.byronBlockFound(byronBlock), null, new Point(slot, byronBlock.getHeader().getBlockHash()),
+                    blockFetch.getBlockBytes());
         }
 
         @Override
@@ -232,7 +271,7 @@ final class PacedDelivery {
             long slot = GenesisConfig.getInstance().absoluteSlot(Era.Byron,
                     byronEbBlock.getHeader().getConsensusData().getEpoch(), 0);
             deliverBlock(l -> l.byronEbBlockFound(byronEbBlock), null,
-                    new Point(slot, byronEbBlock.getHeader().getBlockHash()));
+                    new Point(slot, byronEbBlock.getHeader().getBlockHash()), blockFetch.getBlockBytes());
         }
 
         @Override
@@ -246,8 +285,13 @@ final class PacedDelivery {
                 awaiting = true;
             }
             post(() -> {
-                parsingError(e);
-                concluded(null);
+                if (stopped || broken)
+                    return;
+                try {
+                    parsingError(e);
+                } finally {
+                    concluded(null);
+                }
             });
         }
 
@@ -269,8 +313,11 @@ final class PacedDelivery {
                 else if (fetch != null)
                     send = true; //the block's own batch ended: BlockFetch is idle now
             }
-            if (fetch != null && fetch.sent) {
-                fetch.result.completeExceptionally(new IllegalStateException("No block " + fetch.point));
+            if (fetch != null && fetch.sent) { //handed over only now: BlockFetch is idle for the next block
+                if (fetch.block != null)
+                    fetch.result.complete(fetch.block);
+                else
+                    fetch.result.completeExceptionally(new IllegalStateException("No block " + fetch.point));
                 return;
             }
             toBlockFetch(BlockfetchAgentListener::batchDone);
@@ -296,7 +343,7 @@ final class PacedDelivery {
         @Override
         public void onDisconnect() {
             closed();
-            toBlockFetch(BlockfetchAgentListener::onDisconnect);
+            post(() -> each(blockFetchListeners, BlockfetchAgentListener::onDisconnect));
         }
     };
 
@@ -319,21 +366,32 @@ final class PacedDelivery {
 
     // ---- delivery ----
 
-    private void deliverBlock(Consumer<BlockfetchAgentListener> call, Long blockNumber, Point point) {
+    /** @param bytes the block as received: a listener exception's {@code onParsingError} carries them (C8) */
+    private void deliverBlock(Consumer<BlockfetchAgentListener> call, Long blockNumber, Point point, byte[] bytes) {
         synchronized (lock) {
             awaiting = true;
         }
         post(() -> {
+            if (stopped || broken)
+                return; //I-Stop: not begun before the stop, so not delivered
+            Point confirm = null;
+            boolean conclude = true;
             try {
                 for (BlockfetchAgentListener listener : blockFetchListeners)
                     call.accept(listener);
+                confirm = point;
             } catch (Exception e) { //as BlockfetchAgent does: the listener's exception is the block's parsing error
                 log.error("Error in parsing", e);
-                parsingError(new BlockParseRuntimeException(blockNumber, null, e));
-                concluded(null);
-                return;
+                parsingError(new BlockParseRuntimeException(blockNumber, bytes, e));
+            } catch (Throwable e) {
+                log.error("A listener failed with an Error for block {}: the sync stalls until it is restarted",
+                        blockNumber, e);
+                broken = true; //as today: the block is neither confirmed nor followed by a request
+                conclude = false;
+            } finally {
+                if (conclude)
+                    concluded(confirm);
             }
-            concluded(point);
         });
     }
 
@@ -352,50 +410,56 @@ final class PacedDelivery {
      * one, unless the start halted or stopped. With no accepted connection, the next handshake asks.
      */
     private void concluded(Point delivered) {
-        if (halted.getAsBoolean())
-            return; //neither: the start ends
-        if (delivered != null)
-            chainSync.confirmBlock(delivered);
+        if (halted.getAsBoolean() || stopped || broken)
+            return; //neither: the start ends (or stalls, as today)
         Channel channel;
-        synchronized (lock) {
-            awaiting = false;
-            if (!ready || stopped)
-                return;
-            channel = chainSync.getChannel();
+        try {
+            if (delivered != null)
+                chainSync.confirmBlock(delivered); //sets the resume point first; a reset racing it changes nothing else
+        } finally {
+            synchronized (lock) {
+                awaiting = false;
+                channel = ready && !stopped ? chainSync.getChannel() : null;
+            }
         }
         if (channel == null)
-            return;
-        channel.eventLoop().execute(() -> {
-            synchronized (lock) {
-                if (!ready || stopped || chainSync.getChannel() != channel)
-                    return; //closed meanwhile: the next handshake asks
-            }
-            chainSync.sendNextMessage();
-        });
+            return; //no accepted connection: the next handshake asks
+        try {
+            channel.eventLoop().execute(() -> {
+                synchronized (lock) {
+                    if (!ready || stopped || chainSync.getChannel() != channel)
+                        return; //closed meanwhile: the next handshake asks
+                }
+                chainSync.sendNextMessage();
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            log.debug("The connection's loop has shut down: the start was stopped");
+        }
     }
 
+    /** Ordinary callbacks: dropped once the start stopped or stalled. */
     private void toChainSync(Consumer<ChainSyncAgentListener> call) {
         post(() -> {
-            for (ChainSyncAgentListener listener : chainSyncListeners) {
-                try {
-                    call.accept(listener);
-                } catch (Exception e) {
-                    log.error("A ChainSync listener failed", e);
-                }
-            }
+            if (!stopped && !broken)
+                each(chainSyncListeners, call);
         });
     }
 
     private void toBlockFetch(Consumer<BlockfetchAgentListener> call) {
         post(() -> {
-            for (BlockfetchAgentListener listener : blockFetchListeners) {
-                try {
-                    call.accept(listener);
-                } catch (Exception e) {
-                    log.error("A BlockFetch listener failed", e);
-                }
-            }
+            if (!stopped && !broken)
+                each(blockFetchListeners, call);
         });
+    }
+
+    private static <L> void each(List<L> listeners, Consumer<L> call) {
+        for (L listener : listeners) {
+            try {
+                call.accept(listener);
+            } catch (Exception e) {
+                log.error("A listener failed", e);
+            }
+        }
     }
 
     /** The fetcher's {@code start()} runs {@code start} on this thread; callbacks it raises run at once (D1). */
@@ -438,19 +502,47 @@ final class PacedDelivery {
                 return CompletableFuture.failedFuture(new IllegalStateException("No connection"));
             if (privateFetch != null)
                 return CompletableFuture.failedFuture(new IllegalStateException("A parent lookup is outstanding"));
-            privateFetch = fetch;
             channel = chainSync.getChannel();
+            if (channel == null)
+                return CompletableFuture.failedFuture(new IllegalStateException("No connection"));
+            fetch.channel = channel;
+            privateFetch = fetch;
         }
-        if (channel == null) {
-            fetch.result.completeExceptionally(new IllegalStateException("No connection"));
-            return fetch.result;
+        try {
+            channel.eventLoop().execute(() -> {
+                if (blockFetch.hasAgency())
+                    sendPrivately(fetch);
+                //else the waiting block's batch has not ended yet: its batchDone sends it
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            fetch.result.completeExceptionally(new IllegalStateException("The connection's loop has shut down"));
         }
-        channel.eventLoop().execute(() -> {
-            if (blockFetch.hasAgency())
-                sendPrivately(fetch);
-            //else the waiting block's batch has not ended yet: its batchDone sends it
-        });
         return fetch.result;
+    }
+
+    /**
+     * The caller gave up on {@code result} (its deadline): if that lookup is still outstanding, its connection is
+     * closed, so BlockFetch is not left busy; the reconnect starts afresh.
+     */
+    void abandonPrivateFetch(CompletableFuture<Block> result) {
+        Channel channel = null;
+        synchronized (lock) {
+            if (privateFetch != null && privateFetch.result == result) {
+                channel = privateFetch.channel;
+                privateFetch = null;
+            }
+        }
+        if (channel != null) {
+            log.warn("No parent block within the lookup's time: the connection is replaced");
+            channel.close();
+        }
+    }
+
+    /** The current connection, or null: an attempt closes only the connection it ran on. */
+    Channel channel() {
+        synchronized (lock) {
+            return ready ? chainSync.getChannel() : null;
+        }
     }
 
     /** On the event loop, with BlockFetch idle. */
@@ -470,7 +562,7 @@ final class PacedDelivery {
             return false;
         String hash = block.getHeader().getHeaderBody().getBlockHash();
         if (fetch.point.getHash().equals(hash))
-            fetch.result.complete(block);
+            fetch.block = block; //handed over when its batch ends
         else
             fetch.result.completeExceptionally(new IllegalStateException("Asked for " + fetch.point + ", got " + hash));
         return true;

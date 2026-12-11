@@ -163,6 +163,73 @@ class BlockSyncOneConnectionTest {
         expected.add(expected.indexOf("block " + c.get(2).hash()) + 1, "parsingError");
         assertThat(listener.withoutDisconnects()).isEqualTo(expected);
         assertThat(listener.parsingErrors.get(0).getCause()).isInstanceOf(IllegalStateException.class);
+        //C8: yaci-store publishes these bytes in its ErrorEvent
+        assertThat(listener.parsingErrors.get(0).getBlockCbor()).isEqualTo(c.get(2).blockBytes());
+    }
+
+    @Test
+    void aFailedRollbackStallsTheSyncAsToday() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(5);
+        peer.select(c);
+        listener.throwOnRollback = true; //the peer rolls back to the intersection first
+        start(c.get(0));
+
+        waitUntil(() -> listener.calls.contains("onRollback"), 20_000);
+        Thread.sleep(1_000);
+
+        //no block of the new fork lands on state that was not rolled back (C4)
+        assertThat(listener.withoutDisconnects()).noneMatch(call -> call.startsWith("block"));
+    }
+
+    @Test
+    void noQueuedBlockIsDeliveredOnceStopReturned() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(4);
+        peer.select(c);
+        CountDownLatch inRollforward = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        listener.onCall = call -> {
+            if (call.equals("rollforward") && inRollforward.getCount() > 0) {
+                inRollforward.countDown();
+                try {
+                    release.await(20, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        start(c.get(0));
+        assertThat(inRollforward.await(20, TimeUnit.SECONDS)).isTrue();
+        Thread.sleep(500); //the block and its markers are queued behind the held rollforward
+
+        sync.stop();
+        release.countDown();
+        Thread.sleep(700);
+
+        assertThat(listener.withoutDisconnects()).noneMatch(call -> call.startsWith("block")
+                || call.equals("batchStarted") || call.equals("batchDone"));
+    }
+
+    @Test
+    void aCallersOwnV16EntryIsKeptAndATableWithoutV15GetsNone() {
+        com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable table =
+                N2NVersionTableConstant.v4AndAbove(FakeRangePeer.MAGIC);
+        assertThat(BlockSync.oneConnectionVersions(table).getVersionDataMap())
+                .containsKey(N2NVersionTableConstant.PROTOCOL_V16);
+        assertThat(table.getVersionDataMap()).doesNotContainKey(N2NVersionTableConstant.PROTOCOL_V16); //copied
+
+        var own = new java.util.HashMap<>(table.getVersionDataMap());
+        var v16 = new com.bloxbean.cardano.yaci.core.protocol.handshake.messages.N2NVersionData(FakeRangePeer.MAGIC,
+                false);
+        own.put(N2NVersionTableConstant.PROTOCOL_V16, v16);
+        assertThat(BlockSync.oneConnectionVersions(
+                new com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable(own))
+                .getVersionDataMap().get(N2NVersionTableConstant.PROTOCOL_V16)).isSameAs(v16);
+
+        var noV15 = new java.util.HashMap<>(table.getVersionDataMap());
+        noV15.remove(N2NVersionTableConstant.PROTOCOL_V15);
+        assertThat(BlockSync.oneConnectionVersions(
+                new com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable(noV15))
+                .getVersionDataMap()).doesNotContainKey(N2NVersionTableConstant.PROTOCOL_V16);
     }
 
     @Test
