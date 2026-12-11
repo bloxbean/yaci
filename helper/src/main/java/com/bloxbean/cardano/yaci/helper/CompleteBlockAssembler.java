@@ -608,8 +608,10 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
 
     @Override
     public void onRollback(Point point) {
-        if (forwarding)
-            listener.onRollback(point);
+        if (!forwarding)
+            return;
+        knownParent = point; //the parent of the next block (ADR 0018 D10)
+        listener.onRollback(point);
     }
 
     @Override

@@ -1,0 +1,256 @@
+package com.bloxbean.cardano.yaci.helper;
+
+import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+import static com.bloxbean.cardano.yaci.helper.EndorserBlockResolverTest.waitUntil;
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * {@link BlockSync} on one connection (ADR 0018 D10), against {@link FakeRangePeer}: the endorser block comes over
+ * LeiosFetch on the sync's own connection, callbacks run on its delivery thread, and ChainSync is paced by delivery.
+ */
+class BlockSyncOneConnectionTest {
+    private FakeRangePeer peer;
+    private RangeRecorder listener;
+    private BlockSync sync;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        peer = new FakeRangePeer();
+        listener = new RangeRecorder();
+    }
+
+    @AfterEach
+    void tearDown() throws Exception {
+        if (sync != null)
+            sync.stop();
+        peer.close();
+    }
+
+    /** Musashi w49 blocks 31395, 31396 and 31397: 31396 certifies the EB 31395 announced. */
+    private List<RangeTestBlock> certifyingChain() throws Exception {
+        List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31395.hex")),
+                RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31396.hex")),
+                RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31397.hex")));
+        peer.select(c);
+        return c;
+    }
+
+    private void serveEndorserBlock() throws Exception {
+        peer.leiosBlockReply = FakeN2NPeer.fixture("msg-leios-block-d0a14566.hex");
+        peer.leiosTxsReply = FakeN2NPeer.fixture("msg-leios-block-txs-d0a14566.hex");
+    }
+
+    private void start(RangeTestBlock from, LeiosConfig config, long budgetMillis) {
+        sync = new BlockSync("127.0.0.1", peer.port(), from.point(),
+                N2NVersionTableConstant.v4AndAbove(FakeRangePeer.MAGIC), config, budgetMillis, 200);
+        sync.startSync(from.point(), listener);
+    }
+
+    private void start(RangeTestBlock from) {
+        start(from, LeiosConfig.defaultConfig(), CompleteBlockAssembler.BUDGET_MILLIS);
+    }
+
+    private static List<String> blocks(List<RangeTestBlock> blocks) {
+        List<String> calls = new ArrayList<>();
+        for (RangeTestBlock block : blocks) {
+            calls.add("rollforward");
+            calls.add("batchStarted");
+            calls.add("block " + block.hash());
+            calls.add("batchDone");
+        }
+        return calls;
+    }
+
+    /** startSync intersects twice (the second time at the point found), as today; then the peer rolls back to it. */
+    private static List<String> following(List<RangeTestBlock> blocks) {
+        List<String> calls = new ArrayList<>(List.of("intersactFound", "intersactFound", "onRollback"));
+        calls.addAll(blocks(blocks));
+        return calls;
+    }
+
+    private long requestNexts(int connection) {
+        return peer.received(2, 0).stream().filter(r -> r.connection() == connection).count();
+    }
+
+    @Test
+    void oneConnectionIsTheDefault() {
+        assertThat(LeiosConfig.defaultConfig().isOneConnection()).isTrue();
+    }
+
+    @Test
+    void aStartWhoseFirstBlockIsCertifyingIsCompletedOnTheSameConnection() throws Exception {
+        List<RangeTestBlock> c = certifyingChain();
+        serveEndorserBlock();
+        start(c.get(0));
+
+        waitUntil(() -> listener.calls.contains("block " + c.get(2).hash()), 20_000);
+
+        //the parent (the intersection) is fetched privately: no callback for it
+        assertThat(listener.withoutDisconnects()).isEqualTo(following(c.subList(1, 3)));
+        assertThat(listener.blocks.get(0).getTransactionBodies()).hasSize(236);
+        assertThat(listener.blocks.get(0).getLeiosEndorserBlock().getEbHash()).isEqualTo(EndorserBlockResolverTest.EB);
+        assertThat(peer.connections.get()).isEqualTo(1);
+        assertThat(peer.rangesRequested()).contains(List.of(c.get(0).point(), c.get(0).point()));
+        assertThat(peer.received(19, 1)).hasSize(1); //one EB request
+        assertThat(listener.unavailable).isEmpty();
+    }
+
+    @Test
+    void callbacksRunOnTheDeliveryThreadNotTheEventLoop() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(5);
+        peer.select(c);
+        List<String> threads = new java.util.concurrent.CopyOnWriteArrayList<>();
+        listener.onCall = call -> threads.add(call + " on " + Thread.currentThread().getName());
+        start(c.get(0));
+
+        waitUntil(() -> listener.calls.contains("block " + c.get(4).hash()), 20_000);
+
+        //the connection start's onDisconnect is delivered on the starting thread, as today (D1)
+        assertThat(threads).filteredOn(call -> !call.startsWith("disconnect"))
+                .isNotEmpty().allMatch(call -> call.endsWith(" on yaci-blocksync-delivery"));
+        assertThat(threads).filteredOn(call -> call.startsWith("disconnect"))
+                .allMatch(call -> call.equals("disconnect on " + Thread.currentThread().getName()));
+        assertThat(listener.withoutDisconnects()).isEqualTo(following(c.subList(1, 5)));
+    }
+
+    @Test
+    void theNextBlockIsAskedForOnlyOnceTheBlockWasDelivered() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(6);
+        peer.select(c);
+        CountDownLatch release = new CountDownLatch(1);
+        String held = "block " + c.get(3).hash();
+        listener.onCall = call -> {
+            if (call.equals(held)) {
+                try {
+                    release.await(20, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        start(c.get(0));
+
+        waitUntil(() -> listener.calls.contains(held), 20_000);
+        long asked = requestNexts(1);
+        Thread.sleep(700); //today the next RequestNext would go out while onBlock still runs
+        assertThat(requestNexts(1)).isEqualTo(asked);
+        assertThat(listener.calls).doesNotContain("block " + c.get(4).hash());
+
+        release.countDown();
+        waitUntil(() -> listener.calls.contains("block " + c.get(5).hash()), 20_000);
+        assertThat(listener.withoutDisconnects()).isEqualTo(following(c.subList(1, 6)));
+    }
+
+    @Test
+    void aListenerExceptionIsTheBlocksParsingErrorAndTheSyncGoesOn() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(5);
+        peer.select(c);
+        listener.throwOnBlock = c.get(2).hash();
+        start(c.get(0));
+
+        waitUntil(() -> listener.calls.contains("block " + c.get(4).hash()), 20_000);
+
+        List<String> expected = new ArrayList<>(following(c.subList(1, 5)));
+        expected.add(expected.indexOf("block " + c.get(2).hash()) + 1, "parsingError");
+        assertThat(listener.withoutDisconnects()).isEqualTo(expected);
+        assertThat(listener.parsingErrors.get(0).getCause()).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void anUnavailableEndorserBlockIsSkippedWhenConfiguredAndTheSyncGoesOn() throws Exception {
+        List<RangeTestBlock> c = certifyingChain(); //no LeiosFetch reply
+        start(c.get(0), LeiosConfig.builder().skipUnavailableEndorserBlocks(true).build(), 1_500);
+
+        waitUntil(() -> listener.calls.contains("block " + c.get(2).hash()), 20_000);
+
+        List<String> calls = listener.withoutDisconnects();
+        assertThat(calls).contains("unavailable DELIVERED_WITHOUT_EB_TXS");
+        assertThat(calls.indexOf("unavailable DELIVERED_WITHOUT_EB_TXS"))
+                .isLessThan(calls.indexOf("block " + c.get(1).hash()));
+        assertThat(listener.blocks.get(0).getLeiosEndorserBlock()).isNull();
+        assertThat(sync.isRunning()).isTrue();
+    }
+
+    @Test
+    void anUnavailableEndorserBlockHaltsAndNothingMoreIsAskedFor() throws Exception {
+        List<RangeTestBlock> c = certifyingChain(); //no LeiosFetch reply
+        start(c.get(0), LeiosConfig.defaultConfig(), 1_500);
+
+        waitUntil(() -> listener.calls.contains("unavailable SYNC_HALTED"), 20_000);
+        long asked = peer.received(2, 0).size();
+        Thread.sleep(700);
+
+        assertThat(listener.withoutDisconnects()).noneMatch(call -> call.startsWith("block"));
+        assertThat(peer.received(2, 0)).hasSize((int) asked);
+        waitUntil(() -> !sync.isRunning(), 5_000);
+    }
+
+    @Test
+    void aConnectionLostWhileTheBlockWaitsResumesAfterItAndDeliversItOnce() throws Exception {
+        List<RangeTestBlock> c = certifyingChain();
+        serveEndorserBlock();
+        peer.closeOnLeiosFetch = connection -> connection == 1; //a peer that drops the first connection
+        start(c.get(0));
+
+        waitUntil(() -> listener.calls.contains("block " + c.get(2).hash()), 30_000);
+
+        assertThat(listener.count("block " + c.get(1).hash())).isEqualTo(1);
+        assertThat(listener.blocks.get(0).getTransactionBodies()).hasSize(236);
+        //the new connection's ChainSync started only after the block was delivered: from it
+        List<FakeRangePeer.Received> intersects = peer.received(2, 4).stream()
+                .filter(r -> r.connection() == 2).toList();
+        assertThat(intersects).isNotEmpty();
+        assertThat(intersects.get(0).points()).containsExactly(c.get(1).point());
+    }
+
+    @Test
+    void aPeerThatCannotDecodeV16IsSyncedAtV15() throws Exception {
+        List<RangeTestBlock> c = certifyingChain();
+        serveEndorserBlock();
+        peer.undecodableV16 = true; //as cardano-node 11.2.0
+        start(c.get(0));
+
+        waitUntil(() -> listener.calls.contains("block " + c.get(2).hash()), 30_000);
+
+        assertThat(listener.blocks.get(0).getTransactionBodies()).hasSize(236);
+        assertThat(peer.connections.get()).isEqualTo(2);
+    }
+
+    @Test
+    void aStopWhileTheBlockWaitsDeliversNothingMore() throws Exception {
+        List<RangeTestBlock> c = certifyingChain(); //no LeiosFetch reply: the block waits
+        start(c.get(0));
+        waitUntil(() -> peer.received(19, 1).size() == 1, 20_000);
+
+        sync.stop();
+        int calls = listener.withoutDisconnects().size();
+        Thread.sleep(700);
+
+        assertThat(listener.withoutDisconnects()).hasSize(calls);
+        assertThat(listener.withoutDisconnects()).noneMatch(call -> call.startsWith("block"));
+        assertThat(sync.isRunning()).isFalse();
+    }
+
+    @Test
+    void withTheFeatureOffBlockSyncUsesTodaysPath() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(4);
+        peer.select(c);
+        List<String> threads = new java.util.concurrent.CopyOnWriteArrayList<>();
+        listener.onCall = call -> threads.add(Thread.currentThread().getName());
+        start(c.get(0), LeiosConfig.builder().oneConnection(false).build(), CompleteBlockAssembler.BUDGET_MILLIS);
+
+        waitUntil(() -> listener.calls.contains("block " + c.get(3).hash()), 20_000);
+
+        assertThat(threads).noneMatch(name -> name.equals("yaci-blocksync-delivery"));
+        assertThat(listener.withoutDisconnects()).isEqualTo(following(c.subList(1, 4)));
+    }
+}

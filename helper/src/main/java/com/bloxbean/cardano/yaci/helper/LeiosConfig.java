@@ -10,10 +10,10 @@ import lombok.ToString;
  * <p>
  * A block whose header has {@code leiosCertInBody} certifies an endorser block (EB). With the defaults, such a block
  * reaches {@code BlockChainDataListener.onBlock} complete: the EB's transactions first, in EB order, then the block's
- * own, and {@code Block.leiosEndorserBlock} set. Yaci fetches them over a separate node-to-node connection to the same
- * peer, within the {@code onBlock} call, for at most 45 s. That side connection stays open, idle, after a
- * successful fetch; it is reused or replaced at the next certifying block, and closed when the sync stops, restarts
- * or halts.
+ * own, and {@code Block.leiosEndorserBlock} set, within at most 45 s. With {@link #oneConnection} on (the default)
+ * Yaci fetches them over LeiosFetch on the sync's own connection. Off, it uses a separate node-to-node connection to
+ * the same peer, within the {@code onBlock} call; that side connection stays open, idle, after a successful fetch, is
+ * reused or replaced at the next certifying block, and closed when the sync stops, restarts or halts.
  * <p>
  * One attempt gives up on the endorser block or its transactions when nothing of the reply has arrived for 15 s: a
  * stuck connection is replaced rather than waited out, while a slow reply that keeps arriving may use the rest of the
@@ -27,7 +27,8 @@ import lombok.ToString;
 public class LeiosConfig {
     /**
      * The system property that gives {@link #oneConnection} its default. On unless set to {@code false}:
-     * {@code -Dyaci.leios.oneConnection=false} returns {@link BlockRangeSync} to the side-connection path.
+     * {@code -Dyaci.leios.oneConnection=false} returns {@link BlockSync} and {@link BlockRangeSync} to the
+     * side-connection path.
      */
     public static final String ONE_CONNECTION_PROPERTY = "yaci.leios.oneConnection";
 
@@ -60,7 +61,7 @@ public class LeiosConfig {
      * system property {@value #ONE_CONNECTION_PROPERTY}, true unless set to {@code false}, so helpers built with the
      * default-config constructors pick it up.
      * <p>
-     * In this release it changes {@link BlockRangeSync} only: {@code fetch(from, to)} reads the range's headers
+     * {@link BlockRangeSync}: {@code fetch(from, to)} reads the range's headers
      * over ChainSync and fetches its blocks in bounded BlockFetch windows along the verified path from {@code from} to
      * {@code to} (ADR 0018 D4), on the one main connection, which also carries LeiosFetch for endorser blocks (D3).
      * A range that is not such a path, and the rest of a range after a verification fault, use the single request of
@@ -70,8 +71,16 @@ public class LeiosConfig {
      * <p>
      * A windowed start's callbacks go through its in-order delivery queue (ADR 0018 D2), on a delivery thread, never
      * on the connection's event loop; windowed starts that share a listener take turns there (the gate, D1); once a
-     * start is stopped no callback is admitted (I-Stop). {@link BlockSync} is not changed yet (until D10). False:
-     * the side-connection path of earlier releases.
+     * start is stopped no callback is admitted (I-Stop). A certifying {@code from} whose parent the start never read
+     * has its parent found on the same connection (D4b); only if that fails is the side connection used.
+     * <p>
+     * {@link BlockSync} (D10): the endorser block comes over LeiosFetch on the sync's own connection. Its callbacks
+     * run in order on a delivery thread of the start's own (the connection start's {@code onDisconnect} still on the
+     * starting thread), and a block is confirmed, and the next one asked for, only once its delivery concluded, so a
+     * reconnect resumes after the last block delivered. Requires {@link #inlineEndorserBlockTxs}; without it,
+     * {@code BlockSync} is unchanged.
+     * <p>
+     * False: the side-connection path of earlier releases.
      */
     @Builder.Default
     private boolean oneConnection = !"false".equalsIgnoreCase(System.getProperty(ONE_CONNECTION_PROPERTY));

@@ -21,11 +21,13 @@ import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant;
 import com.bloxbean.cardano.yaci.core.protocol.keepalive.KeepAliveAgent;
+import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.PipelinedLeiosFetchAgent;
 import com.bloxbean.cardano.yaci.helper.api.Fetcher;
 import com.bloxbean.cardano.yaci.core.common.GenesisConfig;
 import com.bloxbean.cardano.yaci.core.model.Era;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -53,6 +55,8 @@ public class N2NChainSyncFetcher implements Fetcher<Block> {
     private ChainsyncAgent chainSyncAgent;
     private BlockfetchAgent blockFetchAgent;
     private TCPNodeClient n2nClient;
+    /** {@link BlockSync} on one connection (ADR 0018 D10): delivery and pacing; null otherwise. */
+    private PacedDelivery paced;
 
     private int lastKeepAliveResponseCookie = 0;
     private long lastKeepAliveResponseTime = 0;
@@ -103,6 +107,18 @@ public class N2NChainSyncFetcher implements Fetcher<Block> {
      * @param syncFromLatest true if sync from latest block, false if sync from the well known point
      */
     public N2NChainSyncFetcher(String host, int port, Point wellKnownPoint, VersionTable versionTable, boolean syncFromLatest) {
+        this(host, port, wellKnownPoint, versionTable, syncFromLatest, null);
+    }
+
+    /**
+     * {@link BlockSync} on one connection (ADR 0018 D10), with {@code halted} non-null: the connection also runs
+     * LeiosFetch; listeners are called on a delivery thread of this fetcher's own, in order; and a block is confirmed,
+     * and the next one asked for, only once its delivery concluded ({@link PacedDelivery}).
+     *
+     * @param halted true once the start halted: nothing more is asked for
+     */
+    N2NChainSyncFetcher(String host, int port, Point wellKnownPoint, VersionTable versionTable, boolean syncFromLatest,
+                        BooleanSupplier halted) {
         this.host = host;
         this.port = port;
         this.mainPeer = new PeerAddress.Tracker(host, port);
@@ -110,22 +126,28 @@ public class N2NChainSyncFetcher implements Fetcher<Block> {
         this.wellKnownPoint = wellKnownPoint;
         this.syncFromLatest = syncFromLatest;
 
-        init();
+        init(halted);
     }
 
-    private void init() {
+    private void init(BooleanSupplier halted) {
         handshakeAgent = new HandshakeAgent(versionTable);
         keepAliveAgent = new KeepAliveAgent();
         chainSyncAgent = new ChainsyncAgent(new Point[]{wellKnownPoint});
         blockFetchAgent = new BlockfetchAgent();
         blockFetchAgent.resetPoints(wellKnownPoint, wellKnownPoint);
+        PipelinedLeiosFetchAgent leiosFetchAgent = halted != null ? new PipelinedLeiosFetchAgent() : null;
+        if (leiosFetchAgent != null)
+            paced = new PacedDelivery(chainSyncAgent, blockFetchAgent, leiosFetchAgent, halted);
 
         handshakeAgent.addListener(new HandshakeAgentListener() {
             @Override
             public void handshakeOk() {
                 keepAliveAgent.sendKeepAlive(1234);
                 //start
-                chainSyncAgent.sendNextMessage();
+                if (paced != null)
+                    paced.handshakeOk(); //unless a block's delivery has not concluded yet
+                else
+                    chainSyncAgent.sendNextMessage();
             }
         });
 
@@ -185,7 +207,11 @@ public class N2NChainSyncFetcher implements Fetcher<Block> {
             }
         });
 
-        blockFetchAgent.addListener(new BlockfetchAgentListener() {
+        if (paced != null) {
+            //the paced delivery confirms and asks for the next block once a block's delivery concluded
+            chainSyncAgent.addListener(paced.chainSyncSide);
+            blockFetchAgent.addListener(paced.blockFetchSide);
+        } else blockFetchAgent.addListener(new BlockfetchAgentListener() {
             @Override
             public void blockFound(Block block) {
                 if (log.isDebugEnabled()) {
@@ -244,8 +270,10 @@ public class N2NChainSyncFetcher implements Fetcher<Block> {
             lastKeepAliveResponseTime = System.currentTimeMillis();
         });
 
-        n2nClient = new TCPNodeClient(host, port, handshakeAgent, keepAliveAgent,
-                chainSyncAgent, blockFetchAgent);
+        n2nClient = leiosFetchAgent != null
+                ? new TCPNodeClient(host, port, handshakeAgent, keepAliveAgent, chainSyncAgent, blockFetchAgent,
+                        leiosFetchAgent)
+                : new TCPNodeClient(host, port, handshakeAgent, keepAliveAgent, chainSyncAgent, blockFetchAgent);
     }
 
     private void resetBlockFetchAgentAndFetchBlock(long slot, String hash) {
@@ -267,13 +295,21 @@ public class N2NChainSyncFetcher implements Fetcher<Block> {
      */
     @Override
     public void start(Consumer<Block> consumer) {
-        blockFetchAgent.addListener(new BlockfetchAgentListener() {
+        BlockfetchAgentListener blocks = new BlockfetchAgentListener() {
             @Override
             public void blockFound(Block block) {
                 if (consumer != null)
                     consumer.accept(block);
             }
-        });
+        };
+        if (paced != null) {
+            if (consumer != null)
+                paced.addBlockFetchListener(blocks);
+            paced.starting(n2nClient::start); //its start-up onDisconnect is delivered on this thread, as today
+            return;
+        } else {
+            blockFetchAgent.addListener(blocks);
+        }
 
         n2nClient.start();
     }
@@ -287,7 +323,9 @@ public class N2NChainSyncFetcher implements Fetcher<Block> {
         if (this.isRunning())
             throw new IllegalStateException("Listener can be added only before start() call");
 
-        if (listener != null)
+        if (listener != null && paced != null)
+            paced.addBlockFetchListener(listener);
+        else if (listener != null)
             blockFetchAgent.addListener(listener);
     }
 
@@ -300,7 +338,9 @@ public class N2NChainSyncFetcher implements Fetcher<Block> {
         if (this.isRunning())
             throw new IllegalStateException("Listener can be added only before start() call");
 
-        if (listener != null)
+        if (listener != null && paced != null)
+            paced.addChainSyncListener(listener);
+        else if (listener != null)
             chainSyncAgent.addListener(listener);
     }
 
@@ -359,7 +399,14 @@ public class N2NChainSyncFetcher implements Fetcher<Block> {
      */
     @Override
     public void shutdown() {
+        if (paced != null)
+            paced.stop(); //nothing more is sent; callbacks already raised are still delivered
         n2nClient.shutdown();
+    }
+
+    /** The paced delivery of {@link BlockSync} on one connection, else null. */
+    PacedDelivery paced() {
+        return paced;
     }
 
     public static void main(String[] args) throws Exception {
