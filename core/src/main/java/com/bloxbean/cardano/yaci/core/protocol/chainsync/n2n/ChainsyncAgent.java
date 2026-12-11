@@ -1,5 +1,9 @@
 package com.bloxbean.cardano.yaci.core.protocol.chainsync.n2n;
 
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
 import com.bloxbean.cardano.yaci.core.common.GenesisConfig;
 import com.bloxbean.cardano.yaci.core.model.Era;
 import com.bloxbean.cardano.yaci.core.protocol.Agent;
@@ -33,6 +37,13 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
      * (requestedPoint set) then confirmed (moved to currentPoint) after successful processing.
      */
     private Point requestedPoint;
+
+    /**
+     * The last confirmed points, newest first, offered together after a reconnect: if the peer switched forks while
+     * disconnected, it finds an older one and rolls back to it, instead of answering IntersectNotFound for good.
+     */
+    private final Deque<Point> recentPoints = new ArrayDeque<>();
+    static final int RECENT_POINTS = 20;
     private long stopAt;
     private int agentNo;
     private int counter = 0;
@@ -138,8 +149,9 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
             } else {
                 if (log.isDebugEnabled())
                     log.debug("FindIntersect for point: {}", currentPoint);
-                log.info("FindIntersect for current point: {}", currentPoint);
-                return new FindIntersect(new Point[]{currentPoint});
+                Point[] points = recentPointsFrom(currentPoint);
+                log.info("FindIntersect for current point: {} ({} points)", currentPoint, points.length);
+                return new FindIntersect(points);
             }
         } else if (intersact != null) {
             if (log.isDebugEnabled())
@@ -244,8 +256,10 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
             log.debug("Rollback to:  {}", rollBackward.getPoint());
         }
 
-        if (rollBackward.getPoint().getHash() != null)
+        if (rollBackward.getPoint().getHash() != null) {
             this.currentPoint = new Point(rollBackward.getPoint().getSlot(), rollBackward.getPoint().getHash());
+            rolledBackTo(this.currentPoint);
+        }
 
         if (log.isDebugEnabled())
             log.debug("Current point after rollback: {}", this.currentPoint);
@@ -356,6 +370,7 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
         // will be ahead of confirmedPoint. We still need to update currentPoint for each
         // confirmed block to maintain proper cursor position for recovery after disconnection.
         this.currentPoint = confirmedPoint;
+        remember(confirmedPoint);
 
         // Clear requestedPoint only if it matches (for sequential mode compatibility)
         // In sequential mode: RequestNext → RollForward → Fetch → Confirm → RequestNext
@@ -369,6 +384,39 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
 
         if (log.isDebugEnabled())
             log.debug("Block confirmed: {}, outstanding requests: {}", confirmedPoint, outstandingRequests.get());
+    }
+
+    private void remember(Point point) {
+        if (point == null || point.getHash() == null)
+            return;
+        synchronized (recentPoints) {
+            if (point.equals(recentPoints.peekFirst()))
+                return;
+            recentPoints.addFirst(point);
+            while (recentPoints.size() > RECENT_POINTS)
+                recentPoints.removeLast();
+        }
+    }
+
+    /** Points above the rollback point are no longer on the chain followed. */
+    private void rolledBackTo(Point point) {
+        synchronized (recentPoints) {
+            recentPoints.removeIf(p -> p.getSlot() > point.getSlot()
+                    || (p.getSlot() == point.getSlot() && !p.equals(point)));
+        }
+        remember(point);
+    }
+
+    /** {@code current} first, then the older confirmed points. */
+    private Point[] recentPointsFrom(Point current) {
+        List<Point> points = new ArrayList<>();
+        points.add(current);
+        synchronized (recentPoints) {
+            for (Point p : recentPoints)
+                if (!p.equals(current) && p.getSlot() < current.getSlot())
+                    points.add(p);
+        }
+        return points.toArray(new Point[0]);
     }
 
     private void releaseOutstandingRequest() {
@@ -507,6 +555,9 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
 
     public void reset(Point point) {
         this.currentPoint = null;
+        synchronized (recentPoints) {
+            recentPoints.clear();
+        }
         this.intersact = null;
         this.knownPoints = new Point[] {point};
         this.requestedPoint = null;

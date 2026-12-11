@@ -276,7 +276,34 @@ class BlockSyncOneConnectionTest {
         List<FakeRangePeer.Received> intersects = peer.received(2, 4).stream()
                 .filter(r -> r.connection() == 2).toList();
         assertThat(intersects).isNotEmpty();
-        assertThat(intersects.get(0).points()).containsExactly(c.get(1).point());
+        assertThat(intersects.get(0).points()).containsExactly(c.get(1).point(), c.get(0).point()); //newest first
+    }
+
+    /** Seen on Musashi: the peer switched to a sibling while the certifying block waited across a reconnect. */
+    @Test
+    void aWaitingBlockOrphanedAcrossAReconnectIsRolledBackAndTheSiblingFollowed() throws Exception {
+        List<RangeTestBlock> c = certifyingChain();
+        serveEndorserBlock();
+        RangeTestBlock a = c.get(0), b = c.get(1);
+        RangeTestBlock sibling = RangeTestBlock.babbage(b.blockNo(), b.point().getSlot() + 1, a.hash(), 1_000, 1);
+        peer.closeOnLeiosFetch = connection -> {
+            if (connection != 1)
+                return false;
+            peer.select(List.of(a, sibling)); //b stays held: its EB is still served, as Musashi did
+            return true;
+        };
+        start(a);
+
+        waitUntil(() -> listener.calls.contains("block " + sibling.hash()), 30_000);
+
+        List<String> calls = listener.withoutDisconnects();
+        int delivered = calls.indexOf("block " + b.hash());
+        int rolledBack = calls.lastIndexOf("onRollback");
+        assertThat(delivered).isGreaterThan(-1);
+        assertThat(rolledBack).isGreaterThan(delivered); //b is undone before its sibling arrives
+        assertThat(calls.indexOf("block " + sibling.hash())).isGreaterThan(rolledBack);
+        assertThat(listener.count("block " + b.hash())).isEqualTo(1);
+        assertThat(calls).doesNotContain("intersactNotFound");
     }
 
     @Test
