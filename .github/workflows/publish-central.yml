@@ -1,16 +1,20 @@
 name: Publish staged deployment to Maven Central
 
-# STUB on main. workflow_dispatch only offers workflows whose file exists on the default branch (main),
-# but the run uses the file from the ref selected in "Run workflow". This file exists so that next's
-# real publish-central.yml (nmcpPublishDeployment behind the `release` approval) can be started with
-# ref `next`.
+# release.yml stages a deployment in the Central Portal and stops once it is closed; its run summary gives
+# the deployment id. This workflow is the only automated path that makes such a deployment public, and it
+# runs only after a reviewer of the `release` environment approves. The equivalent manual path is the
+# Central Portal UI.
 #
-# main stages releases with gradle-nexus (Gradle 7.5.1 / JDK 11, no nmcp), so there is nothing to run
-# here: publish main's deployments in the Central Portal UI.
+# Publishing cannot be undone: a released version can never be replaced or re-uploaded under the same
+# coordinates.
 #
-# Keep the name, the workflow_dispatch inputs (names and descriptions) and the concurrency group identical
-# to next's copy: it is not verified whether the dispatch form and API validate inputs against the default
-# branch's file or the selected ref's. This stub names no environment and uses no secrets.
+# main stages with gradle-nexus (Gradle 7.5.1 / JDK 11), which cannot run nmcp, so this copy publishes
+# through the Portal Publisher API with curl (https://central.sonatype.org/publish/publish-portal-api/).
+# It builds nothing and checks out nothing. next's copy does the same through nmcpPublishDeployment.
+#
+# workflow_dispatch only offers workflows whose file exists on the default branch (main), but the run uses
+# the file from the selected ref. Keep the name, the workflow_dispatch inputs (names and descriptions) and
+# the concurrency group identical to next's copy.
 
 on:
   workflow_dispatch:
@@ -21,17 +25,174 @@ on:
 
 permissions: {}
 
+# Two approvers acting on two tabs is how the same deployment gets published twice. Never cancel a run
+# that may already have called the portal.
 concurrency:
   group: publish-central
   cancel-in-progress: false
 
 jobs:
-  not-on-main:
+  # Runs before the environment gate so a mistyped id fails immediately instead of asking a reviewer
+  # to approve a job that cannot work.
+  validate-input:
     runs-on: ubuntu-24.04
     steps:
-      - name: Refuse to run on this branch
+      - name: Validate the deployment id
+        env:
+          DEPLOYMENT_ID: ${{ inputs.deploymentId }}
         shell: bash
         run: |
-          echo "::error::main stages with gradle-nexus: publish its deployments in the Central Portal (https://central.sonatype.com/publishing/deployments)." >&2
-          echo "::error::For next releases, run this workflow with ref 'next'." >&2
-          exit 1
+          set -euo pipefail
+          pattern='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          if [[ ! "$DEPLOYMENT_ID" =~ $pattern ]]; then
+            echo "::error::'$DEPLOYMENT_ID' is not a deployment id." >&2
+            echo "::error::Copy the UUID from the release run summary." >&2
+            exit 1
+          fi
+
+  # The approval gate. The `release` environment holds no secrets: it only requires a release owner's
+  # approval (prevent self-review) and accepts runs from the release branches.
+  approve:
+    needs: validate-input
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      - name: Approved
+        env:
+          DEPLOYMENT_ID: ${{ inputs.deploymentId }}
+        run: echo "Publishing of deployment $DEPLOYMENT_ID approved."
+
+  publish:
+    needs: approve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The Central Portal token is a secret of this environment. This job only starts once `approve` has
+    # been approved and succeeded.
+    environment: release-staging
+    permissions:
+      contents: read
+    env:
+      PORTAL_API: https://central.sonatype.com/api/v1/publisher
+    steps:
+      # The Portal token can see every deployment of the account, so check that this one is a validated
+      # Yaci deployment before publishing it.
+      - name: Check the deployment
+        id: check
+        env:
+          MAVEN_USERNAME: ${{ secrets.OSSRH_USERNAME }}
+          MAVEN_PASSWORD: ${{ secrets.OSSRH_TOKEN }}
+          DEPLOYMENT_ID: ${{ inputs.deploymentId }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Portal API auth: Bearer base64("<token username>:<token password>").
+          PORTAL_TOKEN=$(printf '%s:%s' "$MAVEN_USERNAME" "$MAVEN_PASSWORD" | base64 -w0)
+          echo "::add-mask::$PORTAL_TOKEN"
+          body=$(curl -sS --fail-with-body --max-time 60 -X POST -H "Authorization: Bearer $PORTAL_TOKEN" \
+            "$PORTAL_API/status?id=$DEPLOYMENT_ID") || {
+            echo "::error::Status request for deployment $DEPLOYMENT_ID failed: ${body:0:500}" >&2
+            exit 1
+          }
+          state=$(jq -r '.deploymentState // empty' <<< "$body")
+          name=$(jq -r '.deploymentName // empty' <<< "$body")
+          purls=$(jq -r '.purls[]?' <<< "$body")
+          echo "Deployment $DEPLOYMENT_ID ($name): $state"
+          printf '%s\n' "$purls"
+          if [[ "$state" != "VALIDATED" ]]; then
+            echo "::error::Deployment $DEPLOYMENT_ID is $state; only a VALIDATED deployment can be published." >&2
+            exit 1
+          fi
+          # The artifacts this repository publishes: yaci, yaci-core, yaci-helper.
+          own='^pkg:maven/com\.bloxbean\.cardano/yaci(-core|-helper)?@'
+          if [[ -z "$purls" ]]; then
+            echo "::warning::The portal lists no artifacts for deployment $DEPLOYMENT_ID; publishing it as approved."
+          else
+            while IFS= read -r purl; do
+              if [[ ! "$purl" =~ $own ]]; then
+                echo "::error::Deployment $DEPLOYMENT_ID contains $purl, which is not a Yaci 0.4.x artifact." >&2
+                echo "::error::For a deployment staged from next, run this workflow with branch next." >&2
+                exit 1
+              fi
+            done <<< "$purls"
+          fi
+          {
+            echo "purls<<EOF"
+            printf '%s\n' "$purls"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      # No build, no signing: the artifacts were built, signed and validated by the release run. This
+      # only moves the existing deployment to publishing.
+      - name: Publish the deployment
+        env:
+          MAVEN_USERNAME: ${{ secrets.OSSRH_USERNAME }}
+          MAVEN_PASSWORD: ${{ secrets.OSSRH_TOKEN }}
+          DEPLOYMENT_ID: ${{ inputs.deploymentId }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Portal API auth: Bearer base64("<token username>:<token password>").
+          PORTAL_TOKEN=$(printf '%s:%s' "$MAVEN_USERNAME" "$MAVEN_PASSWORD" | base64 -w0)
+          echo "::add-mask::$PORTAL_TOKEN"
+          code=$(curl -sS --max-time 120 -o response.txt -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $PORTAL_TOKEN" "$PORTAL_API/deployment/$DEPLOYMENT_ID")
+          if [[ "$code" != 2* ]]; then
+            echo "::error::Publishing deployment $DEPLOYMENT_ID failed (HTTP $code): $(head -c 500 response.txt)" >&2
+            exit 1
+          fi
+          echo "Publish request accepted (HTTP $code)."
+
+      # Publishing continues on Sonatype's side; wait until it has at least started, and stop on a failure.
+      - name: Wait for publishing to start
+        id: state
+        env:
+          MAVEN_USERNAME: ${{ secrets.OSSRH_USERNAME }}
+          MAVEN_PASSWORD: ${{ secrets.OSSRH_TOKEN }}
+          DEPLOYMENT_ID: ${{ inputs.deploymentId }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Portal API auth: Bearer base64("<token username>:<token password>").
+          PORTAL_TOKEN=$(printf '%s:%s' "$MAVEN_USERNAME" "$MAVEN_PASSWORD" | base64 -w0)
+          echo "::add-mask::$PORTAL_TOKEN"
+          state=""
+          for attempt in $(seq 1 40); do
+            state=$(curl -sS --fail --max-time 60 -X POST -H "Authorization: Bearer $PORTAL_TOKEN" \
+              "$PORTAL_API/status?id=$DEPLOYMENT_ID" | jq -r '.deploymentState // empty' || true)
+            echo "Deployment $DEPLOYMENT_ID: ${state:-unknown}"
+            case "$state" in
+              PUBLISHING|PUBLISHED) break ;;
+              FAILED)
+                echo "::error::Deployment $DEPLOYMENT_ID failed; see the portal's deployment list:" >&2
+                echo "::error::https://central.sonatype.com/publishing/deployments" >&2
+                exit 1
+                ;;
+            esac
+            sleep 15
+          done
+          if [[ "$state" != PUBLISHING && "$state" != PUBLISHED ]]; then
+            echo "::warning::Deployment $DEPLOYMENT_ID is still ${state:-unknown}; check the portal." >&2
+          fi
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+
+      - name: Record the publication
+        env:
+          DEPLOYMENT_ID: ${{ inputs.deploymentId }}
+          ACTOR: ${{ github.actor }}
+          STATE: ${{ steps.state.outputs.state }}
+          PURLS: ${{ steps.check.outputs.purls }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## Published to Maven Central"
+            echo
+            echo "Deployment \`$DEPLOYMENT_ID\` was dispatched by @$ACTOR, approved in the"
+            echo "\`release\` environment, and moved to publishing (state: ${STATE:-unknown})."
+            echo
+            echo '```'
+            printf '%s\n' "$PURLS"
+            echo '```'
+            echo
+            echo "Artifacts appear on Maven Central within a few hours."
+          } >> "$GITHUB_STEP_SUMMARY"
