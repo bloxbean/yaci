@@ -55,8 +55,8 @@ import java.util.function.BooleanSupplier;
  *       stages that ask while their predecessors are fetching; if the part is full it waits for the front.</li>
  *   <li><b>Front isolation</b> (D3): after a close with LeiosFetch outstanding, or from the front's second attempt,
  *       only the front's EB is fetched, one request at a time, until the front's outcome is decided.</li>
- *   <li><b>Today's path</b> (D4c), or a parent this start never read: the front is completed over the side
- *       connection ({@code CompleteBlockAssembler}'s source), with its deadline and attempt count carried on.</li>
+ *   <li><b>Today's path</b> (D4c), or a parent this start never read that the range could not find on its own
+ *       connection (D4b): the front is completed over the side connection ({@code CompleteBlockAssembler}'s source), with its deadline and attempt count carried on.</li>
  *   <li><b>The connection policy gave up</b> ({@link #policyGaveUp}): no connection will come, so every waiting
  *       block expires as it reaches the front (skip or halt, in order); once none is left, the start ends.</li>
  *   <li><b>Retirement</b>: {@link #cancel()} first, from {@code stop()} itself (side attempts open nothing from then
@@ -182,6 +182,11 @@ final class WaitingBlocks {
             return;
         blocks.add(waiting);
         fetchAhead();
+    }
+
+    /** The start's announcement cache. */
+    EbAnnouncementCache cache() {
+        return cache;
     }
 
     /** An accepted connection: a front waiting for one tries now, and fetching ahead resumes. */
@@ -593,7 +598,7 @@ final class WaitingBlocks {
         queue.cancelWait(txsRoom);
     }
 
-    /** D4c, or a parent this start never read: the front completes over the side connection, off the loop. */
+    /** D4c, or a parent D4b did not find: the front completes over the side connection, off the loop. */
     private void sideAttempt(WaitingBlock waiting) {
         Attempt attempt = begin(waiting, false, true);
         //ends with the start, or as soon as this attempt is given up (a skip, a halt, a retire)

@@ -235,7 +235,7 @@ final class LeiosFetchEndorserBlocks {
         private boolean used;
         private boolean released;
 
-        /** {@code bytes} already reserved in the queue's prefetch part. */
+        /** {@code bytes} already reserved in the queue's prefetch part; a null queue: nothing to release. */
         Credit(DeliveryQueue queue, long bytes) {
             this.queue = queue;
             this.bytes = bytes;
@@ -268,7 +268,8 @@ final class LeiosFetchEndorserBlocks {
                     return;
                 released = true;
             }
-            queue.releasePrefetch(bytes);
+            if (queue != null)
+                queue.releasePrefetch(bytes);
         }
     }
 }

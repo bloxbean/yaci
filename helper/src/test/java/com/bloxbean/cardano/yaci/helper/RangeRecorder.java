@@ -33,6 +33,8 @@ final class RangeRecorder implements BlockChainDataListener {
     /** If set, only the first callback for {@link #throwOnBlock} throws. */
     volatile boolean throwOnce;
     volatile boolean throwOnBatchStarted;
+    /** If set, {@code onRollback} throws after it is recorded. */
+    volatile boolean throwOnRollback;
     /** If set, the block {@link #throwOnBlock} names throws a checked exception, undeclared. */
     volatile boolean throwChecked;
 
@@ -123,6 +125,8 @@ final class RangeRecorder implements BlockChainDataListener {
     @Override
     public void onRollback(Point point) {
         record("onRollback");
+        if (throwOnRollback)
+            throw new IllegalStateException("listener failure in onRollback");
     }
 
     @Override

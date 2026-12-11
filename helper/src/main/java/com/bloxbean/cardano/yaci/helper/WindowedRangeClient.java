@@ -525,6 +525,11 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
     }
 
     @Override
+    public EbAnnouncementCache announcements() {
+        return waiting != null ? waiting.cache() : null;
+    }
+
+    @Override
     public boolean isCurrent(RangeLink link) {
         return link == lifecycle.current() && link.accepted;
     }

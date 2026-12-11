@@ -1,5 +1,7 @@
 package com.bloxbean.cardano.yaci.helper;
 
+import com.bloxbean.cardano.yaci.core.model.HeaderBody;
+
 import com.bloxbean.cardano.yaci.core.exception.BlockParseRuntimeException;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.RollForward;
@@ -20,6 +22,11 @@ import java.util.Objects;
  *       so the final zone {@code F = to.blockNo − k}; internal {@code [from, from]} gives {@code from}'s number.
  *       Each body is held until its fetch ended with exactly that block; {@code NoBlocks}, a wrong or extra block or a
  *       parse error sends the whole range to D4c at once, with nothing published.</li>
+ *   <li><b>Parent</b> (D4b; {@code PARENT_SEARCH}, {@code PARENT_FETCH}, {@code PARENT_REINTERSECT}): if {@code from}
+ *       certifies an endorser block and its parent was never read, the parent is found on this connection with
+ *       {@code FindIntersect} over slot windows below {@code from}, fetched internally (never published), and its
+ *       announcement indexed; ChainSync then intersects at {@code start} again. If it cannot be found here, the block
+ *       is completed over the side connection, as before.</li>
  *   <li><b>Publish {@code from}</b> at once if it is in the final zone; otherwise its body is held, heading the
  *       mutable zone, and published when the zone's headers reach {@code to}.</li>
  *   <li><b>Stream</b> ({@code STREAM}): one {@code RequestNext}, answered by the roll back to the start, then
@@ -67,6 +74,10 @@ final class WindowedRange {
         CLASSIFY_FROM,
         ANCHOR_TO,
         ANCHOR_FROM,
+        /** D4b: a certifying {@code from}'s parent, searched, fetched, then ChainSync back at {@code start}. */
+        PARENT_SEARCH,
+        PARENT_FETCH,
+        PARENT_REINTERSECT,
         STREAM,
         /** Waiting for the fresh connection of D4c. */
         D4C_ENTRY,
@@ -112,6 +123,11 @@ final class WindowedRange {
 
         /** A range starts: its callbacks go through the delivery queue. */
         void deliverThroughQueue();
+
+        /** The announcements read by this start (D4b), or null without inline EB transactions. */
+        default EbAnnouncementCache announcements() {
+            return null;
+        }
 
         /** True while {@code link} is the start's current connection, with its handshake accepted. */
         boolean isCurrent(RangeLink link);
@@ -223,7 +239,8 @@ final class WindowedRange {
             return;
         }
         switch (state) {
-            case CLASSIFY_TO, CLASSIFY_FROM, ANCHOR_TO, ANCHOR_FROM, STREAM -> {
+            case CLASSIFY_TO, CLASSIFY_FROM, ANCHOR_TO, ANCHOR_FROM, PARENT_SEARCH, PARENT_FETCH, PARENT_REINTERSECT,
+                 STREAM -> {
                 freeze();
                 state = State.AWAIT_CONNECTION;
             }
@@ -279,7 +296,9 @@ final class WindowedRange {
     }
 
     void intersectFound(Point point) {
-        if (state == State.CLASSIFY_TO) {
+        if (state == State.PARENT_SEARCH || state == State.PARENT_REINTERSECT) {
+            parentIntersect(point);
+        } else if (state == State.CLASSIFY_TO) {
             if (!same(point, to)) {
                 d4c("to is not on the peer's selected chain");
                 return;
@@ -299,7 +318,9 @@ final class WindowedRange {
     }
 
     void intersectNotFound() {
-        if (state == State.CLASSIFY_TO)
+        if (state == State.PARENT_SEARCH || state == State.PARENT_REINTERSECT)
+            parentIntersect(null);
+        else if (state == State.CLASSIFY_TO)
             d4c("to is not on the peer's selected chain");
         else if (state == State.CLASSIFY_FROM)
             d4c("from is not on the peer's selected chain");
@@ -307,7 +328,8 @@ final class WindowedRange {
 
     /** A ChainSync reply that could not be decoded: what is outstanding is unknown. */
     void unreadableReply() {
-        if (state == State.CLASSIFY_TO || state == State.CLASSIFY_FROM || state == State.STREAM)
+        if (state == State.CLASSIFY_TO || state == State.CLASSIFY_FROM || state == State.STREAM
+                || state == State.PARENT_SEARCH || state == State.PARENT_REINTERSECT)
             d4c("an unreadable ChainSync reply");
     }
 
@@ -320,9 +342,11 @@ final class WindowedRange {
                 toHeader = block.header();
                 releaseAnchor(); //published (fetch(P, P)), or dropped: `to` is fetched again in its window
                 if (same(from, to)) {
-                    publisher.publish(block); //fetch(P, P): the path is the block itself
-                    if (live())
-                        finish();
+                    withParent(block, () -> {
+                        publisher.publish(block); //fetch(P, P): the path is the block itself
+                        if (live())
+                            finish();
+                    });
                 } else if (resuming) {
                     stream(publisher.lastQueued(), false); //R is not fetched or resolved again
                 } else {
@@ -342,15 +366,19 @@ final class WindowedRange {
                 RangeHeader fromHeader = block.header();
                 if (fromHeader.blockNo() > toHeader.blockNo()) {
                     d4c("from is above to");
-                } else if (fromHeader.blockNo() <= toHeader.blockNo() - settings.securityParameter()) {
-                    releaseAnchor(); //its entry holds it from now on
-                    publisher.publish(block); //step 3: in the final zone, published at once
-                    if (live())
-                        stream(fromHeader, false);
-                } else {
-                    heldFrom = block; //the mutable zone: published once its headers reach `to`
-                    stream(fromHeader, true);
+                    return;
                 }
+                withParent(block, () -> {
+                    if (fromHeader.blockNo() <= toHeader.blockNo() - settings.securityParameter()) {
+                        releaseAnchor(); //its entry holds it from now on
+                        publisher.publish(block); //step 3: in the final zone, published at once
+                        if (live())
+                            stream(fromHeader, false);
+                    } else {
+                        heldFrom = block; //the mutable zone: published once its headers reach `to`
+                        stream(fromHeader, true);
+                    }
+                });
             }
         };
         if (holdAnchor()) //kept, while held in the mutable zone, until published
@@ -406,6 +434,115 @@ final class WindowedRange {
             if (live(gen))
                 d4c("the peer has no block " + expected);
         }
+    }
+
+    // ---- D4b: a certifying from's parent, on this connection ----
+
+    /** The most slots below {@code from} searched for its parent here; beyond, the side connection searches. */
+    static final long MAX_PARENT_SEARCH_SLOTS = 20L * ParentBlockLookup.WINDOW;
+
+    /** A parent lookup in progress: the parent's hash, the highest slot of the next window, and what follows it. */
+    private record ParentLookup(String hash, long lowest, Runnable then) {
+    }
+
+    private ParentLookup parentLookup;
+    private long parentTop;
+
+    /**
+     * Runs {@code then} at once, unless {@code block} certifies an endorser block whose parent this start never read:
+     * then the parent is looked up on this connection first (D4b, I-Suppress).
+     */
+    private void withParent(RangeBlock block, Runnable then) {
+        EbAnnouncementCache cache = connection.announcements();
+        HeaderBody header = block.block() != null ? block.block().getHeader().getHeaderBody() : null;
+        if (cache == null || header == null || !Boolean.TRUE.equals(header.getLeiosCertInBody())
+                || header.getPrevHash() == null || cache.get(header.getPrevHash()) != null) {
+            then.run();
+            return;
+        }
+        parentLookup = new ParentLookup(header.getPrevHash(), Math.max(0, header.getSlot() - MAX_PARENT_SEARCH_SLOTS),
+                then);
+        parentTop = header.getSlot() - 1;
+        searchParent();
+    }
+
+    /** The next window of slots, each with the parent's hash; none left: the side connection will search. */
+    private void searchParent() {
+        ParentLookup lookup = parentLookup;
+        if (parentTop < lookup.lowest()) {
+            log.debug("The parent {} was not found within {} slots: left to the side connection", lookup.hash(),
+                    MAX_PARENT_SEARCH_SLOTS);
+            reintersect();
+            return;
+        }
+        int count = (int) Math.min(ParentBlockLookup.WINDOW, parentTop - lookup.lowest() + 1);
+        Point[] window = new Point[count];
+        for (int i = 0; i < count; i++)
+            window[i] = new Point(parentTop - i, lookup.hash());
+        parentTop -= count;
+        state = State.PARENT_SEARCH;
+        send(Request.INTERSECT, () -> link.chainSync.findIntersect(window));
+    }
+
+    private void parentIntersect(Point point) {
+        if (state == State.PARENT_REINTERSECT) {
+            if (point == null || !same(point, start)) {
+                d4c("from left the peer's selected chain");
+                return;
+            }
+            Runnable then = parentLookup.then();
+            parentLookup = null;
+            then.run();
+        } else if (point == null) {
+            searchParent();
+        } else {
+            fetchParent(point);
+        }
+    }
+
+    /** The parent's body, internal: its announcement is indexed; any fault leaves it to the side connection. */
+    private void fetchParent(Point parent) {
+        state = State.PARENT_FETCH;
+        int gen = generation;
+        BlockFetchOwnership.Operation fetch = new BlockFetchOwnership.Operation() {
+            private RangeBlock candidate;
+
+            @Override
+            public void block(RangeBlock block) {
+                if (live(gen) && candidate == null && block.block() != null && block.header().is(parent))
+                    candidate = block;
+            }
+
+            @Override
+            public void parsingError(BlockParseRuntimeException e) {
+                //left to the side connection
+            }
+
+            @Override
+            public void done() {
+                if (!live(gen))
+                    return;
+                if (candidate != null) {
+                    HeaderBody header = candidate.block().getHeader().getHeaderBody();
+                    connection.announcements().put(header.getBlockHash(), header.getSlot(),
+                            header.getEbAnnouncement());
+                }
+                reintersect();
+            }
+
+            @Override
+            public void noBlocks() {
+                if (live(gen))
+                    reintersect();
+            }
+        };
+        send(Request.ANCHOR, () -> link.blockFetch.begin(BlockFetchOwnership.Purpose.ANCHOR, parent, parent, fetch));
+    }
+
+    /** ChainSync back at {@code start}, where the range's header stream begins. */
+    private void reintersect() {
+        state = State.PARENT_REINTERSECT;
+        send(Request.INTERSECT, () -> link.chainSync.findIntersect(start));
     }
 
     // ---- stream: headers and windows ----

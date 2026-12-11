@@ -18,11 +18,17 @@ Design: [ADR 0016](../../adr/0016-leios-on-next-ccl-parsing-and-era-activation.m
    `Transaction` objects as on any other network.
 
 Leios activates by era: only a Dijkstra block with `leiosCertInBody == true` triggers EB completion. On a network
-that has not reached Dijkstra (mainnet, preprod, preview today), `BlockSync` behaves exactly as on `next`.
-`BlockRangeSync` does not: by default it uses the one-connection path (below) on every network, mainnet included. A
-range is fetched as ChainSync headers plus BlockFetch windows instead of one `RequestRange`, callbacks are delivered
-in order from a delivery thread instead of the Netty event loop, and N2N V16 is offered. The listener callbacks are
-otherwise unchanged. `-Dyaci.leios.oneConnection=false` returns `BlockRangeSync` to `next`'s behaviour.
+that has not reached Dijkstra (mainnet, preprod, preview today), no EB is fetched, but by default both `BlockSync`
+and `BlockRangeSync` use the one-connection path (below) on every network, mainnet included:
+
+- callbacks are delivered in order from a delivery thread instead of the Netty event loop;
+- N2N V16 is offered;
+- `BlockSync` confirms a block, and asks for the next one, only after your `onBlock` returned, so after a reconnect it
+  resumes from the last block you processed;
+- `BlockRangeSync` fetches a range as ChainSync headers plus BlockFetch windows instead of one `RequestRange`.
+
+The listener callbacks are otherwise unchanged. `-Dyaci.leios.oneConnection=false` returns both to `next`'s
+behaviour.
 
 ---
 
@@ -44,12 +50,21 @@ blockSync.startSync(point, new BlockChainDataListener() {
 
 `BlockRangeSync` works the same way for history.
 
-`BlockRangeSync` syncs on **one connection** per peer by default (ADR 0018): ChainSync headers, BlockFetch windows
-along the verified header path, and LeiosFetch for EBs, all on the main connection, with callbacks delivered in
-order from a delivery thread. On Musashi `rc-2026w49` this syncs the chain from genesis in about 11 to 17 minutes,
-against about 1 h 40 min on the side-connection path. `-Dyaci.leios.oneConnection=false` (or
-`LeiosConfig.builder().oneConnection(false)`) returns to the side-connection path described below. `BlockSync`
-always uses the side-connection path for now.
+Both sync on **one connection** per peer by default (ADR 0018): ChainSync, BlockFetch and LeiosFetch for EBs all run
+on the main connection, with callbacks delivered in order from a delivery thread.
+
+- `BlockRangeSync` fetches BlockFetch windows along the verified header path. On Musashi `rc-2026w49` it syncs the
+  chain from genesis in about 11 to 17 minutes, against about 1 h 40 min on the side-connection path.
+- `BlockSync` (ADR 0018 D10) delivers one block at a time: while your callbacks for a block run, or a certifying
+  block waits for its EB, nothing more is asked of the peer.
+- When a sync starts on a certifying block, its parent (which announced the EB) is fetched on the same connection
+  and not delivered. A range whose parent cannot be found that way falls back to a short-lived side connection.
+- After a reconnect, ChainSync offers its last 20 confirmed points, so a block the peer orphaned meanwhile is rolled
+  back with the usual `onRollback`.
+- One case still uses a side connection: a range whose verified header path left the peer's selected chain.
+
+`-Dyaci.leios.oneConnection=false` (or `LeiosConfig.builder().oneConnection(false)`) returns to the side-connection
+path described below.
 
 What happens underneath on the side-connection path, for a certifying block only:
 
@@ -135,7 +150,7 @@ BlockRangeSync rangeSync = new BlockRangeSync(host, port, 164L, leiosConfig);
 | Setting | Default | Meaning |
 | :--- | :--- | :--- |
 | `inlineEndorserBlockTxs` | `true` | `false`: certifying blocks are delivered as received (no EB transactions, `leiosEndorserBlock == null`), and no side connection is opened. |
-| `oneConnection` | `true` (system property `yaci.leios.oneConnection`) | `BlockRangeSync` only: one connection per peer (ADR 0018). `false`: the side-connection path. With it on, `fetch` also throws while the previous range is in progress. |
+| `oneConnection` | `true` (system property `yaci.leios.oneConnection`) | `BlockSync` and `BlockRangeSync`: one connection per peer (ADR 0018). `false`: the side-connection path. With it on, `BlockRangeSync.fetch` also throws while the previous range is in progress. |
 | `endorserBlockReadAhead` | `0` | Experimental (ADR 0017 D4), `BlockRangeSync` on the side-connection path only: how many certifying blocks have their EB transactions fetched ahead of delivery. Ignored, with a warning, when `oneConnection` is on. |
 | `skipUnavailableEndorserBlocks` | `false` | `false` (strict): halt the sync when the 45 s budget runs out. `true`: deliver the block without its EB transactions and report `DELIVERED_WITHOUT_EB_TXS`. |
 
@@ -148,8 +163,7 @@ BlockRangeSync rangeSync = new BlockRangeSync(host, port, 164L, leiosConfig);
   `noBlockFound` is fine. So is one from another thread while that callback runs: it is held and starts when the
   callback returns.
 
-The next two paragraphs apply to the side-connection path only (`BlockSync`, and `BlockRangeSync` with
-`oneConnection(false)`).
+The next two paragraphs apply to the side-connection path only (`oneConnection(false)`).
 
 An EB or transactions reply on the side connection fails its attempt when nothing of it arrives for 15 s; a reply that
 keeps arriving may take the rest of the 45 s budget. A parent-lookup reply must arrive whole within 15 s. A failed

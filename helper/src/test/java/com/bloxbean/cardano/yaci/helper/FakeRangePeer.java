@@ -125,6 +125,8 @@ final class FakeRangePeer implements AutoCloseable {
     /** If set, a LeiosFetch request on a connection it accepts closes that connection (a peer that pruned the EB). */
     volatile java.util.function.IntPredicate closeOnLeiosFetch;
     volatile byte[] leiosBlockReply;
+    /** If set, a {@code FindIntersect} point it matches (connection, point) is not found. */
+    volatile java.util.function.BiPredicate<Integer, Point> hiddenFromIntersect;
     volatile byte[] leiosTxsReply;
 
     FakeRangePeer() throws IOException {
@@ -292,6 +294,9 @@ final class FakeRangePeer implements AutoCloseable {
         Tip tip = tip(chain);
         if (message.tag() == 4) { //FindIntersect
             for (Point point : message.points()) {
+                java.util.function.BiPredicate<Integer, Point> hidden = hiddenFromIntersect;
+                if (hidden != null && hidden.test(message.connection(), point))
+                    continue;
                 RangeTestBlock found = onChain(chain, point);
                 if (found != null) {
                     reader.pointer = found;

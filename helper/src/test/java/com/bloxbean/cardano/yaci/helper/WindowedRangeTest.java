@@ -1007,6 +1007,26 @@ class WindowedRangeTest {
         assertThat(listener.blocks.get(0).getTransactionBodies()).hasSize(236);
         assertThat(listener.blocks.get(0).getLeiosEndorserBlock().getEbHash()).isEqualTo(EndorserBlockResolverTest.EB);
         assertThat(d4c()).isZero();
+        //D4b: from's parent, never read, was found and fetched on the range's own connection
+        assertThat(peer.connections.get()).isEqualTo(1);
+        assertThat(peer.rangesRequested()).contains(List.of(c.get(0).point(), c.get(0).point()));
+    }
+
+    @Test
+    void aParentThatCannotBeFoundOnTheConnectionIsLeftToTheSideConnection() throws Exception {
+        List<RangeTestBlock> c = certifyingChain();
+        peer.leiosBlockReply = FakeN2NPeer.fixture("msg-leios-block-d0a14566.hex");
+        peer.leiosTxsReply = FakeN2NPeer.fixture("msg-leios-block-txs-d0a14566.hex");
+        //the main connection's search finds nothing below from; a side connection's does
+        peer.hiddenFromIntersect = (connection, point) -> connection == 1 && point.getHash().equals(c.get(0).hash());
+        start(LeiosConfig.builder());
+
+        fetch(c.get(1), c.get(1));
+        awaitEnd();
+
+        assertThat(listener.withoutDisconnects()).isEqualTo(batch(List.of(c.get(1))));
+        assertThat(listener.blocks.get(0).getTransactionBodies()).hasSize(236);
+        assertThat(peer.connections.get()).isGreaterThan(1); //the side connection searched
     }
 
     @Test
@@ -1249,15 +1269,19 @@ class WindowedRangeTest {
     }
 
     @Test
-    void blockSyncWithTheFeatureOnIsTodaysPathCallbackForCallbackAndThreadForThread() throws Exception {
+    void blockSyncWithTheFeatureOnHasTodaysCallbacksOnItsDeliveryThread() throws Exception {
         List<RangeTestBlock> c = chain(10);
         peer.select(c);
         List<String> off = tipSync(c, false);
         List<String> on = tipSync(c, true);
 
-        assertThat(on).isEqualTo(off);
-        assertThat(on).anyMatch(call -> call.startsWith("intersactFound on the connection's loop"))
-                .anyMatch(call -> call.startsWith("onRollback on the connection's loop"));
+        //ADR 0018 D10: the same callbacks in the same order, delivered on the start's own thread
+        assertThat(on.stream().map(call -> call.replace(" on yaci-blocksync-delivery", " on the connection's loop"))
+                .toList()).isEqualTo(off);
+        //the connection start's onDisconnect stays on the starting thread (D1's start-up exception)
+        String starting = "disconnect on " + Thread.currentThread().getName().replaceAll("-\\d+$", "");
+        assertThat(on).filteredOn(call -> !call.equals(starting))
+                .isNotEmpty().allMatch(call -> call.endsWith(" on yaci-blocksync-delivery"));
     }
 
     /** BlockSync from block 6 to the tip; each callback with the kind of thread it ran on. */
