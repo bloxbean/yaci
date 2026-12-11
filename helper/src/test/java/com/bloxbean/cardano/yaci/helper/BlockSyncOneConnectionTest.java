@@ -209,6 +209,83 @@ class BlockSyncOneConnectionTest {
                 || call.equals("batchStarted") || call.equals("batchDone"));
     }
 
+    // ---- yaci-store's use (ADR 0018 C3, C5, C9, C11) ----
+
+    /** C5/C3: yaci-store restarts from inside a callback, holding its own monitor. */
+    @Test
+    void aStartSyncFromInsideOnBlockRestartsWithoutDeadlockAndTheOldStartGoesQuiet() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(6);
+        peer.select(c);
+        Object storeMonitor = new Object();
+        java.util.concurrent.atomic.AtomicLong callbackMillis = new java.util.concurrent.atomic.AtomicLong(-1);
+        java.util.concurrent.atomic.AtomicBoolean restarted = new java.util.concurrent.atomic.AtomicBoolean();
+        listener.onCall = call -> {
+            if (call.equals("block " + c.get(3).hash()) && restarted.compareAndSet(false, true)) {
+                long began = System.nanoTime();
+                synchronized (storeMonitor) {
+                    sync.startSync(c.get(1).point(), listener); //back to block 1, as a restart from the cursor
+                }
+                callbackMillis.set((System.nanoTime() - began) / 1_000_000);
+            }
+        };
+        start(c.get(0));
+
+        waitUntil(() -> listener.count("block " + c.get(5).hash()) >= 1 && restarted.get()
+                && listener.calls.lastIndexOf("block " + c.get(5).hash())
+                        > listener.calls.lastIndexOf("block " + c.get(3).hash()), 30_000);
+        Thread.sleep(500);
+
+        assertThat(callbackMillis.get()).isBetween(0L, 5_000L);
+        List<String> calls = listener.withoutDisconnects();
+        List<String> afterRestart = calls.subList(calls.indexOf("block " + c.get(3).hash()) + 1, calls.size());
+        //the new start: intersections and the rollback to block 1, then blocks 2..5 once each
+        assertThat(afterRestart.stream().filter(x -> x.startsWith("block")).toList()).containsExactly(
+                "block " + c.get(2).hash(), "block " + c.get(3).hash(), "block " + c.get(4).hash(),
+                "block " + c.get(5).hash());
+        assertThat(afterRestart).contains("intersactFound", "onRollback").doesNotContain("intersactNotFound");
+        assertThat(sync.isRunning()).isTrue();
+    }
+
+    /** C5/C11: a stop from inside onBlock returns at once; isRunning is false when it returns; nothing follows. */
+    @Test
+    void aStopFromInsideOnBlockReturnsAtOnceAndNothingFollows() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(5);
+        peer.select(c);
+        java.util.concurrent.atomic.AtomicLong stopMillis = new java.util.concurrent.atomic.AtomicLong(-1);
+        java.util.concurrent.atomic.AtomicBoolean runningAfterStop = new java.util.concurrent.atomic.AtomicBoolean(true);
+        listener.onCall = call -> {
+            if (call.equals("block " + c.get(2).hash())) {
+                long began = System.nanoTime();
+                sync.stop();
+                stopMillis.set((System.nanoTime() - began) / 1_000_000);
+                runningAfterStop.set(sync.isRunning());
+            }
+        };
+        start(c.get(0));
+
+        waitUntil(() -> stopMillis.get() >= 0, 20_000);
+        Thread.sleep(1_000);
+
+        assertThat(stopMillis.get()).isLessThan(2_000L);
+        assertThat(runningAfterStop.get()).isFalse();
+        List<String> calls = listener.withoutDisconnects();
+        assertThat(calls.subList(calls.indexOf("block " + c.get(2).hash()) + 1, calls.size()))
+                .noneMatch(x -> x.startsWith("block") || x.equals("rollforward") || x.equals("onRollback"));
+    }
+
+    /** C9: BlockFinder waits for the intersection even when no block follows it. */
+    @Test
+    void theIntersectionIsReportedWhenNoBlockFollows() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(3);
+        peer.select(c);
+        start(c.get(2)); //the tip: nothing follows
+
+        waitUntil(() -> listener.calls.contains("intersactFound"), 20_000);
+        Thread.sleep(500);
+
+        assertThat(listener.withoutDisconnects()).noneMatch(x -> x.startsWith("block"));
+    }
+
     @Test
     void aCallersOwnV16EntryIsKeptAndATableWithoutV15GetsNone() {
         com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable table =
