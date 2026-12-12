@@ -47,15 +47,16 @@ public class Datum {
                 .hash(cborToHash(cbor))
                 .cbor(HexUtil.encodeHexString(cbor));
         try {
-            // Structural deserialization exceptions still propagate; only representation failures
-            // and stack exhaustion in recursive client-library conversion are isolated here.
+            // The client library's PlutusData model only serves the optional JSON, and it does not accept every
+            // encoding the ledger accepts. A datum it cannot convert keeps its CBOR and hash and gets no JSON;
+            // it never fails the block.
             PlutusData plutusData = PlutusData.deserialize(plutusDataDI);
             if (plutusData == null) {
                 return null;
             }
             // JsonUtil falls back to recursive toString() on failure; use Jackson directly instead.
             result.json(JSON_WRITER.writeValueAsString(plutusData));
-        } catch (JsonProcessingException e) {
+        } catch (CborDeserializationException | JsonProcessingException | RuntimeException e) {
             result.parseError("Datum JSON conversion failed: " + e.getClass().getSimpleName());
         } catch (StackOverflowError e) {
             result.parseError("Datum JSON conversion exceeded the available stack");
@@ -65,7 +66,8 @@ public class Datum {
 
     /**
      * Parses an independently bounded datum while retaining its exact source bytes and hash.
-     * Structural CBOR/Plutus errors propagate. Stack exhaustion leaves only optional JSON unavailable.
+     * Malformed CBOR propagates. A datum the client library cannot convert, or stack exhaustion, leaves only the
+     * optional JSON unavailable.
      */
     public static Datum fromCbor(byte[] bytes) throws CborException, CborDeserializationException {
         CborSlice.of(bytes); // Verify the complete boundary without recursive decoding first.
