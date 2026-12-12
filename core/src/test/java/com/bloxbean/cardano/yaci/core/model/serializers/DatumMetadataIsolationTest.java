@@ -65,7 +65,8 @@ class DatumMetadataIsolationTest {
         }
         assertThat(new Datum("hash", "00", "json").getParseError()).isNull();
         assertThat(Datum.from(null)).isNull();
-        assertThatThrownBy(() -> Datum.from(Special.BREAK)).isInstanceOf(CborDeserializationException.class);
+        // Not Plutus data at all: the bytes are kept and only the JSON is missing.
+        assertThat(Datum.from(Special.BREAK).getParseError()).contains("CborDeserializationException");
     }
 
     @Test
@@ -364,17 +365,25 @@ class DatumMetadataIsolationTest {
         CborSlice witness = root.items(MajorType.ARRAY).get(1).items(MajorType.ARRAY)
                 .get(2).items(MajorType.ARRAY).get(0);
         // Each witness contains a deep datum to trigger recovery and a separate semantic error.
-        // All three have valid CBOR boundaries, so rejection must come from the existing serializers.
+        // Both have valid CBOR boundaries, so rejection must come from the existing serializers.
         String[] invalidWitnesses = {
                 "a20481" + deep + "018180",       // Native script is [], missing its type.
-                "a20481" + deep + "05818400000000", // Execution units are an integer, not [mem, steps].
-                "a10482" + deep + "f5"            // Boolean is CBOR, but is not valid Plutus data.
+                "a20481" + deep + "05818400000000" // Execution units are an integer, not [mem, steps].
         };
         for (String invalid : invalidWitnesses) {
             byte[] bytes = root.replacing(Arrays.asList(witness), Arrays.asList(HexUtil.decodeHexString(invalid)));
             assertThatThrownBy(() -> BlockSerializer.INSTANCE.deserialize(bytes))
                     .isInstanceOf(Exception.class);
         }
+        // A sibling datum the client library cannot convert (a boolean is CBOR but not Plutus data) only loses
+        // its JSON: its bytes and hash are kept, and the block is not rejected.
+        byte[] bytes = root.replacing(Arrays.asList(witness),
+                Arrays.asList(HexUtil.decodeHexString("a10482" + deep + "f5")));
+        List<Datum> datums = BlockSerializer.INSTANCE.deserialize(bytes).getTransactionWitness().get(0).getDatums();
+        assertThat(datums).extracting(Datum::getCbor).containsExactly(deep, "f5");
+        assertThat(datums.get(1).getHash()).isEqualTo(Datum.cborToHash(HexUtil.decodeHexString("f5")));
+        assertThat(datums.get(1).getJson()).isNull();
+        assertThat(datums.get(1).getParseError()).isNotNull();
     }
 
     @Test
