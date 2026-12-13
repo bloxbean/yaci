@@ -1,5 +1,6 @@
 package com.bloxbean.cardano.yaci.core.model.serializers;
 
+import co.nstant.in.cbor.CborException;
 import co.nstant.in.cbor.model.MajorType;
 import com.bloxbean.cardano.yaci.core.model.Block;
 import com.bloxbean.cardano.yaci.core.model.Datum;
@@ -16,6 +17,7 @@ import java.util.Arrays;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Plutus data the client library's PlutusData model cannot read, although the ledger accepts it. Yaci uses that
@@ -52,6 +54,41 @@ class DatumConversionFallbackTest {
                 assertThat(datum.getJson()).as(hex).isNull();
                 assertThat(datum.getParseError()).as(hex).contains("Datum JSON conversion failed");
             }
+        }
+    }
+
+    // Well-formed CBOR the client library rejects with a runtime exception rather than a CborDeserializationException.
+    private static final String CONSTR_FIELDS_NOT_A_LIST = "d866820000"; // 102([0, 0])
+
+    // Not well-formed CBOR (RFC 8949 section 3.3: two-byte simple values below 32), alone and nested.
+    private static final String[] MALFORMED = {"f815", "f81f", "81f815"};
+
+    @Test
+    void wellFormedDataTheClientLibraryRejectsAtRuntimeKeepsItsBytes() throws Exception {
+        byte[] bytes = HexUtil.decodeHexString(CONSTR_FIELDS_NOT_A_LIST);
+        Datum datum = Datum.fromCbor(bytes);
+        assertThat(datum.getCbor()).isEqualTo(CONSTR_FIELDS_NOT_A_LIST);
+        assertThat(datum.getHash()).isEqualTo(Datum.cborToHash(bytes));
+        assertThat(datum.getJson()).isNull();
+        assertThat(datum.getParseError()).isEqualTo("Datum JSON conversion failed: ClassCastException");
+
+        Block block = BlockSerializer.INSTANCE.deserialize(DatumMetadataIsolationTest.blockWithData(
+                CborLoader.getHexBytes(BLOCK), CONSTR_FIELDS_NOT_A_LIST, "a10000"));
+        Datum witnessDatum = block.getTransactionWitness().get(0).getDatums().get(0);
+        assertThat(witnessDatum.getCbor()).isEqualTo(CONSTR_FIELDS_NOT_A_LIST);
+        assertThat(witnessDatum.getParseError()).isEqualTo("Datum JSON conversion failed: ClassCastException");
+    }
+
+    @Test
+    void malformedCborIsStillRejected() throws Exception {
+        byte[] original = CborLoader.getHexBytes(BLOCK);
+        for (String hex : MALFORMED) {
+            assertThatThrownBy(() -> Datum.fromCbor(HexUtil.decodeHexString(hex)))
+                    .as(hex).isInstanceOf(CborException.class).hasMessage("Invalid two-byte simple value");
+            assertThatThrownBy(() -> WitnessesSerializer.INSTANCE.deserialize(HexUtil.decodeHexString("a10481" + hex)))
+                    .as(hex).isInstanceOf(CborException.class).hasMessage("Invalid two-byte simple value");
+            assertThatThrownBy(() -> BlockSerializer.INSTANCE.deserialize(withFirstWitness(original, "a10481" + hex)))
+                    .as(hex).isInstanceOf(CborException.class).hasMessage("Invalid two-byte simple value");
         }
     }
 

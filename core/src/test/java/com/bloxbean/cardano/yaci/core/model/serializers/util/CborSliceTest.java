@@ -68,7 +68,7 @@ class CborSliceTest {
         CborSlice map = CborSlice.of(HexUtil.decodeHexString("bf01020304ff"));
         assertThat(map.items(MajorType.MAP)).hasSize(4);
         for (String scalar : new String[]{"1bffffffffffffffff", "3bffffffffffffffff", "f93c00",
-                "fb3ff0000000000000", "d81e820102", "d8268262656e626869"}) {
+                "fb3ff0000000000000", "d81e820102", "d8268262656e626869", "f5", "f820", "f8ff"}) {
             assertThat(CborSlice.of(HexUtil.decodeHexString(scalar)).bytes())
                     .isEqualTo(HexUtil.decodeHexString(scalar));
         }
@@ -79,7 +79,8 @@ class CborSliceTest {
     @Test
     void rejectsTruncatedMalformedAndOverlappingRanges() throws Exception {
         for (String hex : new String[]{"", "00ff", "ff", "81", "a100", "bf00ff", "9f00", "d879",
-                "9bffffffffffffffff", "5f6100ff", "7f5f40ffff", "8101ff", "1e", "1900", "430001"}) {
+                "9bffffffffffffffff", "5f6100ff", "7f5f40ffff", "8101ff", "1e", "1900", "430001",
+                "f800", "f815", "f81f", "81f815", "a100f81f", "d879f815"}) {
             assertThatThrownBy(() -> CborSlice.of(HexUtil.decodeHexString(hex)))
                     .as(hex).isInstanceOf(CborException.class);
         }
