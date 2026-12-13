@@ -32,7 +32,6 @@ public final class CborSlice {
     private static final int ARRAY = 4;
     private static final int MAP = 5;
     private static final int TAG = 6;
-    private static final int SIMPLE = 7;
     private static final int MAJOR_TYPE_SHIFT = 5;
     private static final int ADDITIONAL_INFO_MASK = 0x1f;
     private static final int BYTE_MASK = 0xff;
@@ -278,10 +277,6 @@ public final class CborSlice {
             // Unsigned 64-bit integers/tags and float bit patterns are legal. Lengths must fit the buffer.
             if (major >= BYTE_STRING && major <= MAP && argument < 0) {
                 throw new CborException("CBOR length exceeds supported buffer size");
-            }
-            // RFC 8949 section 3.3: simple values below 32 have only the one-byte form; f8 00 to f8 1f are malformed.
-            if (major == SIMPLE && additional == ONE_BYTE_ARGUMENT && argument < 32) {
-                throw new CborException("Invalid two-byte simple value");
             }
         } else if (additional == INDEFINITE_ARGUMENT && major >= BYTE_STRING && major <= MAP) {
             // Only strings, arrays, and maps can have indefinite length.

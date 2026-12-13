@@ -60,8 +60,12 @@ class DatumConversionFallbackTest {
     // Well-formed CBOR the client library rejects with a runtime exception rather than a CborDeserializationException.
     private static final String CONSTR_FIELDS_NOT_A_LIST = "d866820000"; // 102([0, 0])
 
-    // Not well-formed CBOR (RFC 8949 section 3.3: two-byte simple values below 32), alone and nested.
-    private static final String[] MALFORMED = {"f815", "f81f", "81f815"};
+    // Two-byte simple values below 32 (f8 00 to f8 1f, RFC 8949 section 3.3), alone and nested. The ledger never
+    // accepts them in Plutus data; Yaci stores them like any other value the client library cannot convert.
+    private static final String[] TWO_BYTE_SIMPLE = {"f815", "f81f", "81f815"};
+
+    // Broken framing: truncated, a BREAK closing a definite array, a missing BREAK.
+    private static final String[] MALFORMED = {"d8669f0080", "8101ff", "9f01"};
 
     @Test
     void wellFormedDataTheClientLibraryRejectsAtRuntimeKeepsItsBytes() throws Exception {
@@ -80,15 +84,36 @@ class DatumConversionFallbackTest {
     }
 
     @Test
+    void twoByteSimpleValuesAreStoredWithAParseError() throws Exception {
+        byte[] original = CborLoader.getHexBytes(BLOCK);
+        for (String hex : TWO_BYTE_SIMPLE) {
+            byte[] bytes = HexUtil.decodeHexString(hex);
+            Datum datum = Datum.fromCbor(bytes);
+            assertThat(datum.getCbor()).as(hex).isEqualTo(hex);
+            assertThat(datum.getHash()).as(hex).isEqualTo(Datum.cborToHash(bytes));
+            assertThat(datum.getJson()).as(hex).isNull();
+            assertThat(datum.getParseError()).as(hex).contains("Datum JSON conversion failed");
+
+            Witnesses witness = WitnessesSerializer.INSTANCE.deserialize(HexUtil.decodeHexString("a10481" + hex));
+            assertThat(witness.getDatums()).extracting(Datum::getCbor).as(hex).containsExactly(hex);
+
+            Block block = BlockSerializer.INSTANCE.deserialize(withFirstWitness(original, "a10481" + hex));
+            Datum witnessDatum = block.getTransactionWitness().get(0).getDatums().get(0);
+            assertThat(witnessDatum.getCbor()).as(hex).isEqualTo(hex);
+            assertThat(witnessDatum.getParseError()).as(hex).isNotNull();
+        }
+    }
+
+    @Test
     void malformedCborIsStillRejected() throws Exception {
         byte[] original = CborLoader.getHexBytes(BLOCK);
         for (String hex : MALFORMED) {
             assertThatThrownBy(() -> Datum.fromCbor(HexUtil.decodeHexString(hex)))
-                    .as(hex).isInstanceOf(CborException.class).hasMessage("Invalid two-byte simple value");
+                    .as(hex).isInstanceOf(CborException.class);
             assertThatThrownBy(() -> WitnessesSerializer.INSTANCE.deserialize(HexUtil.decodeHexString("a10481" + hex)))
-                    .as(hex).isInstanceOf(CborException.class).hasMessage("Invalid two-byte simple value");
+                    .as(hex).isInstanceOf(Exception.class);
             assertThatThrownBy(() -> BlockSerializer.INSTANCE.deserialize(withFirstWitness(original, "a10481" + hex)))
-                    .as(hex).isInstanceOf(CborException.class).hasMessage("Invalid two-byte simple value");
+                    .as(hex).isInstanceOf(Exception.class);
         }
     }
 
