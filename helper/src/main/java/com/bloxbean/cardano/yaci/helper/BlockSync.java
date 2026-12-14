@@ -20,7 +20,7 @@ import java.util.function.Supplier;
  * Leios (experimental): a block that certifies an endorser block is delivered complete, with the endorser block's
  * transactions first, as {@link LeiosConfig} describes. Every other block is delivered as received.
  * <p>
- * With {@link LeiosConfig#isOneConnection()} on (the default), the endorser block comes over LeiosFetch on the sync's
+ * With {@code LeiosConfig.oneConnection} on (the default), the endorser block comes over LeiosFetch on the sync's
  * own connection (ADR 0018 D10): the listener is called on a delivery thread of the start's own, in order, and a
  * block is confirmed, and the next one asked for, once its delivery concluded. Off: a side connection, as before.
  */
