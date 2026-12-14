@@ -176,6 +176,7 @@ final class FakeRangePeer implements AutoCloseable {
         while (!server.isClosed()) {
             try {
                 Socket socket = server.accept();
+                socket.setTcpNoDelay(true); //each reply is two writes (header, payload): without this, Linux delays the second ~40 ms
                 sockets.add(socket);
                 int number = connections.incrementAndGet();
                 Thread reader = new Thread(() -> serve(socket, number), "fake-range-peer-" + number);
