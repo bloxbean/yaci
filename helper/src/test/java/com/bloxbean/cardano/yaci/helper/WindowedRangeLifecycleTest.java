@@ -437,6 +437,8 @@ class WindowedRangeLifecycleTest {
     void aFetchWhileARangeIsInProgressFailsFastWithoutWaitingForTheCallback() throws Exception {
         List<RangeTestBlock> c = WindowedRangeTest.chain(10);
         peer.select(c);
+        peer.delayRange = 4; //after the two anchors and the first window: the range stays in progress on the wire,
+        peer.delayRangeMillis = 3_000; //else it can end there (FINISHING) and the fetch below is held, not refused
         CountDownLatch inOnBlock = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         listener.onCall = call -> {
