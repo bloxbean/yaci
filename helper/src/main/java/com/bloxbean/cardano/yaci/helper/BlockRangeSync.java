@@ -18,7 +18,7 @@ import java.util.function.Supplier;
  * transactions first, as {@link LeiosConfig} describes. Every other block is delivered as received. After a halt,
  * resume with {@link #restart(BlockChainDataListener)} then {@link #fetch(Point, Point)}.
  * <p>
- * With {@link LeiosConfig#isOneConnection()} on (the default), a range is fetched in bounded BlockFetch windows along
+ * With {@code LeiosConfig.oneConnection} on (the default), a range is fetched in bounded BlockFetch windows along
  * its verified header path, on one connection (ADR 0018 D4). The listener receives the same callbacks.
  */
 @lombok.extern.slf4j.Slf4j
@@ -27,7 +27,7 @@ public class BlockRangeSync {
     private int port;
     private long protocolMagic;
     private final SyncControl<RangeClient> control;
-    /** The windowed range's limits with {@link LeiosConfig#isOneConnection()} on (ADR 0018 D4); null when off. */
+    /** The windowed range's limits with {@code LeiosConfig.oneConnection} on (ADR 0018 D4); null when off. */
     private final RangeSettings rangeSettings;
     private final NodeClientConfig nodeClientConfig;
 
@@ -94,7 +94,7 @@ public class BlockRangeSync {
     }
 
     /**
-     * ADR 0017 D4 read-ahead, on today's path only. With {@link LeiosConfig#isOneConnection()} the start's delivery
+     * ADR 0017 D4 read-ahead, on today's path only. With {@code LeiosConfig.oneConnection} the start's delivery
      * queue orders delivery (ADR 0018 D2), and the range's resume position is the last block queued: the assembler
      * must hand each block on before the range asks for more, so its read-ahead pool is not used.
      */
@@ -151,7 +151,7 @@ public class BlockRangeSync {
      * anything is sent, after a halt (call {@link #restart(BlockChainDataListener)} then fetch) and while a
      * certifying block of this start waits for its endorser block. Neither happens before Dijkstra.
      * <p>
-     * With {@link LeiosConfig#isOneConnection()} on, it also throws {@link IllegalStateException} while the previous
+     * With {@code LeiosConfig.oneConnection} on, it also throws {@link IllegalStateException} while the previous
      * range is still in progress (until its {@code batchDone} or {@code noBlockFound}; calling it from inside those
      * works), and after {@link #stop()}. The range starts on the connection's event loop, so the call never waits
      * for a callback in progress.
@@ -207,7 +207,7 @@ public class BlockRangeSync {
     }
 
     /**
-     * With {@link LeiosConfig#isOneConnection()} on: the ranges of the current start that went to today's path (ADR
+     * With {@code LeiosConfig.oneConnection} on: the ranges of the current start that went to today's path (ADR
      * 0018 D4c), a metric; 0 otherwise. Package-private until the owner decides on public API.
      */
     long d4cRanges() {

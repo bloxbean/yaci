@@ -20,7 +20,7 @@ import java.util.function.Predicate;
  * MsgInit/MsgInitAck are offered; expired messages are dropped on offer.
  * <p>
  * Pending messages live in insertion-ordered maps keyed by message id, so enqueue, duplicate detection, lookup and
- * removal are constant time (ADR 0019 D2). Messages selected by {@link AppMsgSubmissionConfig#getPriority()} have
+ * removal are constant time (ADR 0019 D2). Messages selected by {@code AppMsgSubmissionConfig.priority} have
  * their own capacity and are offered before ordinary messages (D3). All bookkeeping is guarded by this agent's
  * monitor, the same one {@link Agent#receiveResponse} holds. {@link #enqueueMessage} never writes: its wake runs on
  * the event loop.
