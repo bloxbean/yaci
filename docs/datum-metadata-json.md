@@ -24,6 +24,17 @@ parse the block's other fields. Each isolated value is then decoded independentl
 leaves its source CBOR, datum hash where applicable, and an error reason, with null JSON.
 The same recovery path retains original bytes when decoding succeeds but optional JSON fails.
 
+Two kinds of datum failure are kept apart:
+
+- **Broken CBOR framing** is rejected, and the exception propagates: truncated values, misplaced or
+  missing BREAK markers, and invalid lengths or additional information.
+- **A value the client library's PlutusData model cannot convert** keeps its original bytes and hash.
+  Its JSON is null and `parseError` names the conversion failure. Examples are a general-form
+  constructor `102([alternative, fields])` with an indefinite-length outer array, constructor fields
+  that are not a list, and values that are not Plutus data, such as `true`. The scanner checks
+  framing only, so the two-byte simple values `f8 00` to `f8 1f` (not well-formed under RFC 8949
+  section 3.3) are also kept this way. The ledger never accepts them in Plutus data.
+
 Temporary containers are never returned as block, transaction, witness, or auxiliary CBOR.
 Transaction-body bytes and hashes are preserved, as is the existing auxiliary-data hash check.
 The scanner handles definite and indefinite containers, tags, strings, and complex map keys.
@@ -32,11 +43,10 @@ It rejects truncated values, invalid boundaries, and misplaced BREAK markers.
 This does not introduce a general-purpose CBOR decoder or encoder. The shared codec from
 PR #185 remains unchanged. Recovery is limited to optional datum/redeemer-data and metadata
 values; failures in required block fields still propagate. Other JVM errors are not suppressed.
-Malformed Plutus data still raises its existing error when decoding reaches that validation.
-An opaque value retained after overflow has verified CBOR boundaries, but has not completed
-semantic Plutus/metadata validation. Callers of `deserializeDI`/`Datum.from(DataItem)` do not
-have original bytes and cannot use the byte-level recovery path; use byte-based entry points
-when handling untrusted nesting.
+A retained datum has verified CBOR boundaries, but it may not be valid Plutus data: a conversion
+failure and a stack overflow both leave a value that has not completed semantic Plutus/metadata
+validation. Callers of `deserializeDI`/`Datum.from(DataItem)` do not have original bytes and
+cannot use the byte-level recovery path; use byte-based entry points when handling untrusted nesting.
 
 ## Compatibility
 

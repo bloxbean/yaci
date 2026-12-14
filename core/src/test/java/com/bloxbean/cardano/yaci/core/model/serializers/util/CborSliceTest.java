@@ -68,7 +68,7 @@ class CborSliceTest {
         CborSlice map = CborSlice.of(HexUtil.decodeHexString("bf01020304ff"));
         assertThat(map.items(MajorType.MAP)).hasSize(4);
         for (String scalar : new String[]{"1bffffffffffffffff", "3bffffffffffffffff", "f93c00",
-                "fb3ff0000000000000", "d81e820102", "d8268262656e626869"}) {
+                "fb3ff0000000000000", "d81e820102", "d8268262656e626869", "f5", "f820", "f8ff"}) {
             assertThat(CborSlice.of(HexUtil.decodeHexString(scalar)).bytes())
                     .isEqualTo(HexUtil.decodeHexString(scalar));
         }
