@@ -37,6 +37,7 @@ public class PeerClient {
     private AppProtocolManager appProtocolManager = new AppProtocolManager();
 
     private N2NPeerFetcher n2NPeerFetcher;
+    private PeerLeiosDelivery delivery;
 
     /**
      * Construct a PeerClient instance
@@ -98,17 +99,25 @@ public class PeerClient {
         if (txMaxQueueSize > 0)
             n2NPeerFetcher.setTxMaxQueueSize(txMaxQueueSize);
 
-        BlockFetchAgentListenerAdapter blockfetchAgentListener = new BlockFetchAgentListenerAdapter(blockChainDataListener);
-        ChainSyncListenerAdapter chainSyncAgentListener = new ChainSyncListenerAdapter(blockChainDataListener);
-
-        n2NPeerFetcher.addChainSyncListener(chainSyncAgentListener);
-        n2NPeerFetcher.addBlockFetchListener(blockfetchAgentListener);
+        var lookup = blockChainDataListener.leiosParentLookup();
+        if (delivery != null) delivery.close();
+        delivery = lookup == null ? null : n2NPeerFetcher.enableLeiosDelivery(blockChainDataListener, lookup);
+        var active = delivery;
+        n2NPeerFetcher.addChainSyncListener(active == null ? new ChainSyncListenerAdapter(blockChainDataListener)
+                : active.chainListener());
+        n2NPeerFetcher.addBlockFetchListener(active == null ? new BlockFetchAgentListenerAdapter(blockChainDataListener)
+                : active);
         n2NPeerFetcher.addTxSubmissionListener(txSubmissionListener);
 
         // Add a keep alive thread listener to send periodic keep alive messages
         n2NPeerFetcher.addChainSyncListener(new ChainSyncListenerAdapter(new KeepAliveThreadListener()));
 
-        n2NPeerFetcher.start();
+        try {
+            n2NPeerFetcher.start();
+        } catch (RuntimeException | Error e) {
+            if (active != null) active.close();
+            throw e;
+        }
     }
 
 //    private void initializeAgentAndStart(Point point, BlockChainDataListener blockChainDataListener,
@@ -125,7 +134,13 @@ public class PeerClient {
 //    }
 
     public void fetch(Point from, Point to) {
-        n2NPeerFetcher.fetch(from, to);
+        if (delivery != null) delivery.beginRange();
+        try {
+            n2NPeerFetcher.fetch(from, to);
+        } catch (RuntimeException | Error failure) {
+            if (delivery != null) delivery.close();
+            throw failure;
+        }
     }
 
     public void startSync(Point from) {
@@ -133,6 +148,7 @@ public class PeerClient {
     }
 
     public void startSync(Point from, boolean isPipelined) {
+        if (delivery != null) throw new IllegalStateException("Use startHeaderSync and fetch for a Leios peer");
         n2NPeerFetcher.startSync(from, isPipelined);
     }
 
@@ -183,6 +199,7 @@ public class PeerClient {
      * Stop the fetcher
      */
     public void stop() {
+        if (delivery != null) delivery.close();
         n2NPeerFetcher.shutdown();
     }
 

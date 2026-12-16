@@ -14,12 +14,30 @@ import com.bloxbean.cardano.yaci.helper.model.Transaction;
 import com.bloxbean.cardano.yaci.helper.model.leios.EndorserBlockUnavailableEvent;
 
 import java.util.List;
+import java.util.function.Function;
 
 public interface BlockChainDataListener {
     default void onByronBlock(ByronMainBlock byronBlock) {}
     default void onByronEbBlock(ByronEbBlock byronEbBlock) {}
 
     default void onBlock(Era era, Block block, List<Transaction> transactions) {}
+
+    /**
+     * Opt in to ordered V16 completion for supervised PeerClient header sync and range fetch.
+     * The lookup runs on the delivery thread for a range-start parent missing from this connection.
+     * Return its header by hash or null if unavailable. A null function keeps ordinary peer delivery.
+     */
+    default Function<String, BlockHeader> leiosParentLookup() { return null; }
+
+    /**
+     * A verified endorser payload on the PeerClient connection. The original ranking block,
+     * inner reference map and complete ordered transactions are supplied without re-encoding.
+     * Verification here covers the data commitments, not the certificate signature.
+     */
+    default void onCertifiedBlock(Block block, List<Transaction> transactions, byte[] rankingBlock,
+                                  byte[] references, List<byte[]> endorsedTransactions) {
+        onBlock(block.getEra(), block, transactions);
+    }
 
     /**
      * Leios (experimental): {@link com.bloxbean.cardano.yaci.helper.BlockSync} and

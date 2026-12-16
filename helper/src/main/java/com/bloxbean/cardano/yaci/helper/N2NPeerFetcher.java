@@ -26,14 +26,17 @@ import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant;
 import com.bloxbean.cardano.yaci.core.protocol.keepalive.KeepAliveAgent;
+import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.PipelinedLeiosFetchAgent;
 import com.bloxbean.cardano.yaci.core.protocol.txsubmission.TxSubmissionAgent;
 import com.bloxbean.cardano.yaci.core.protocol.txsubmission.TxSubmissionListener;
 import com.bloxbean.cardano.yaci.core.protocol.txsubmission.messges.RequestTxIds;
 import com.bloxbean.cardano.yaci.core.protocol.txsubmission.messges.RequestTxs;
 import com.bloxbean.cardano.yaci.helper.api.Fetcher;
+import com.bloxbean.cardano.yaci.helper.listener.BlockChainDataListener;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
+import java.util.function.Function;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -65,8 +68,10 @@ public class N2NPeerFetcher implements Fetcher<Block> {
     private KeepAliveAgent keepAliveAgent;
     private ChainsyncAgent chainSyncAgent;
     private BlockfetchAgent blockFetchAgent;
+    private PipelinedLeiosFetchAgent leiosFetch;
     private TxSubmissionAgent txSubmissionAgent;
     private TCPNodeClient n2nClient;
+    private final Object shutdownLock = new Object();
 
     // Tx submission queue size (0 = use agent default)
     private int txMaxQueueSize;
@@ -170,14 +175,22 @@ public class N2NPeerFetcher implements Fetcher<Block> {
         validateAppProtocolConfiguration();
     }
 
+    PeerLeiosDelivery enableLeiosDelivery(BlockChainDataListener listener,
+                                            Function<String, BlockHeader> lookup) {
+        if (nodeClientConfig.isAutoReconnect() || !versionTable.getVersionDataMap().containsKey(N2NVersionTableConstant.PROTOCOL_V16))
+            throw new IllegalArgumentException("Leios delivery needs V16 and a supervised connection");
+        leiosFetch = new PipelinedLeiosFetchAgent();
+        return new PeerLeiosDelivery(listener, lookup, blockFetchAgent, leiosFetch, this::shutdown);
+    }
+
     private void ensureClientInitialized() {
         if (n2nClient != null)
             return;
 
         validateAppProtocolConfiguration();
 
-        List<Agent<?>> allAgents = new ArrayList<>(List.of(
-                keepAliveAgent, chainSyncAgent, blockFetchAgent, txSubmissionAgent));
+        List<Agent<?>> allAgents = new ArrayList<>(List.of(keepAliveAgent, chainSyncAgent, blockFetchAgent));
+        allAgents.add(leiosFetch == null ? txSubmissionAgent : leiosFetch);
         allAgents.addAll(appProtocolManager.getAgents());
         n2nClient = new TCPNodeClient(host, port, nodeClientConfig, handshakeAgent, allAgents.toArray(new Agent<?>[0]));
     }
@@ -205,7 +218,7 @@ public class N2NPeerFetcher implements Fetcher<Block> {
                 //by invoking startXXX() methods.
                 appProtocolManager.onHandshakeComplete(handshakeAgent.getProtocolVersion());
 
-                if (firstTimeHandshake) {
+                if (firstTimeHandshake || leiosFetch != null) {
                     firstTimeHandshake = false;
                     log.info("First time handshake completed. Waiting for explicit sync start.");
                 } else {
@@ -386,6 +399,7 @@ public class N2NPeerFetcher implements Fetcher<Block> {
                 block.getHeader().getHeaderBody().getSlot(),
                 block.getHeader().getHeaderBody().getBlockHash()
         );
+        if (leiosFetch != null) return;
         chainSyncAgent.confirmBlock(fetchedPoint);
 
         sendChainSyncMessage();
@@ -401,6 +415,7 @@ public class N2NPeerFetcher implements Fetcher<Block> {
                 byronBlock.getHeader().getBlockHash()
         );
 
+        if (leiosFetch != null) return;
         chainSyncAgent.confirmBlock(fetchedPoint);
 
         sendChainSyncMessage();
@@ -416,6 +431,7 @@ public class N2NPeerFetcher implements Fetcher<Block> {
                 absoluteSlot,
                 byronEbBlock.getHeader().getBlockHash()
         );
+        if (leiosFetch != null) return;
         chainSyncAgent.confirmBlock(fetchedPoint);
 
         sendChainSyncMessage();
@@ -534,6 +550,7 @@ public class N2NPeerFetcher implements Fetcher<Block> {
     }
 
     public void submitTxBytes(String txHash, byte[] txBytes, TxBodyType txBodyType) {
+        if (leiosFetch != null) throw new IllegalStateException("Leios peer is fetch-only");
         txSubmissionAgent.enqueueTransaction(txHash, txBytes, txBodyType);
     }
 
@@ -544,8 +561,10 @@ public class N2NPeerFetcher implements Fetcher<Block> {
 
     @Override
     public void shutdown() {
-        if (n2nClient != null)
-            n2nClient.shutdown();
+        // Session.dispose waits for the event loop, which may be delivering a synchronized rollback.
+        synchronized (shutdownLock) {
+            if (n2nClient != null) n2nClient.shutdown();
+        }
     }
 
     public void fetch(Point from, Point to) {
@@ -593,6 +612,7 @@ public class N2NPeerFetcher implements Fetcher<Block> {
     }
 
     public void enableTxSubmission() {
+        if (leiosFetch != null) throw new IllegalStateException("Leios peer is fetch-only");
         txSubmissionAgent.sendNextMessage();
     }
 
