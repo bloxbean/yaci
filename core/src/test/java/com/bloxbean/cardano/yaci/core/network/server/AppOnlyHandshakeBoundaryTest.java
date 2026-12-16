@@ -149,6 +149,31 @@ class AppOnlyHandshakeBoundaryTest {
     }
 
     @Test
+    void responderGetsTheNegotiatedVersionEvenWithoutAnExternalListener() {
+        for (boolean offerV16 : List.of(false, true)) {
+            EmbeddedChannel channel = new EmbeddedChannel();
+            CountingAgent agent = new CountingAgent(19);
+            try {
+                var table = N2NVersionTableConstant.forLeiosFetch(MAGIC);
+                var client = offerV16 ? table : N2NVersionTableConstant.v11AndAbove(MAGIC);
+                NodeServerSession session = new NodeServerSession(channel, table, null, null, null,
+                        List.of(() -> agent));
+                channel.pipeline().fireChannelActive();
+                assertNull(agent.getProtocolVersion());
+                channel.writeInbound(frame(0, new ProposedVersions(client).serialize()));
+                assertTrue(channel.isActive());
+                assertNotNull(agent.getProtocolVersion());
+                assertEquals(offerV16 ? 16L : 15L, agent.getProtocolVersion().getVersionNumber());
+                for (Agent<?> responder : session.getAgents()) {
+                    assertSame(session.getHandshakeAgent().getProtocolVersion(), responder.getProtocolVersion());
+                }
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    @Test
     void forgedAcceptanceCannotOpenServerTrafficGate() {
         EmbeddedChannel channel = new EmbeddedChannel();
         CountingAgent agent = new CountingAgent(100);
