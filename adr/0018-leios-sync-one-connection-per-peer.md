@@ -1614,3 +1614,24 @@ stubs:**
   fetch returns normally only when the start's loop is shut down, and a live loop's refusal is surfaced; the F67,
   dial and D4c tests force their orders. `:core:test` 1,414 and `:helper:test` 328 pass (rerun); local on to 20,000
   in 43 s (`7c018e3c`, 11k `3f1e0608`).
+
+### Supervised PeerClient ranges
+
+A caller managing its own ranges can opt in by returning a parent lookup from
+`BlockChainDataListener.leiosParentLookup()`. Offer V16 with
+`forLeiosFetch`, disable automatic reconnection, call `startHeaderSync` and
+request one range at a time with `fetch`. This connection is fetch-only.
+The default lookup is absent and preserves existing PeerClient behaviour.
+
+The connection owns an ordered worker with at most 512 pending callbacks and
+64 MiB of queued ranking bytes. It resolves one certificate at a time with
+the existing reference and transaction verifier, a 16 MiB endorsed payload
+limit and a shared 45 second deadline across up to three attempts.
+`onCertifiedBlock` receives the original ranking bytes, references and ordered
+transaction bytes alongside the completed view. These checks establish data
+availability only. The consumer still owns chain selection and consensus.
+
+Later blocks and batch completion wait for resolution. On exhaustion, queue
+overflow or rollback during a range, retire the socket and discard pending work.
+The supervisor resumes from its own durable point and fences callbacks already
+in progress. Never wait for channel closure with the rollback monitor held.
