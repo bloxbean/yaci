@@ -77,28 +77,29 @@ public class NodeServerSession {
         this.txSubmissionConfig = txSubmissionConfig != null ? txSubmissionConfig : TxSubmissionConfig.createDefault();
         this.agentFactories = agentFactories != null ? agentFactories : Collections.emptyList();
         this.connectionListener = connectionListener;
-        attachConnectionListener();
         this.agents = createAgents();
+        attachConnectionListener();
 
         setupPipeline();
     }
 
     private void attachConnectionListener() {
-        if (connectionListener == null && !appOnly) {
-            return;
-        }
         handshakeAgent.addListener(new HandshakeAgentListener() {
             @Override
             public void handshakeOk() {
+                // Match NodeClient. A responder needs the agreed version even without a session listener.
+                var accepted = handshakeAgent.getProtocolVersion();
+                for (Agent<?> agent : agents) agent.setProtocolVersion(clientChannel, accepted);
                 handshakeComplete = true;
                 if (connectionListener != null) {
-                    connectionListener.onHandshakeComplete(clientChannel, handshakeAgent.getProtocolVersion());
+                    connectionListener.onHandshakeComplete(clientChannel, accepted);
                 }
             }
 
             @Override
             public void handshakeError(Reason reason) {
                 handshakeComplete = false;
+                for (Agent<?> agent : agents) agent.setProtocolVersion(clientChannel, null);
                 try {
                     if (connectionListener != null) {
                         connectionListener.onHandshakeFailed(clientChannel, new IllegalStateException(String.valueOf(reason)));
