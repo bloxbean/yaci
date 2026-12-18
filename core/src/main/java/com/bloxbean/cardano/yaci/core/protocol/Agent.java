@@ -46,7 +46,7 @@ public abstract class Agent<T extends AgentListener> {
         getAgentListeners().forEach(agentListener -> agentListener.onStateUpdate(oldState, currenState));
     }
 
-    public final void sendNextMessage() {
+    public final synchronized void sendNextMessage() {
         if (this.hasAgency()) {
             Message message = this.buildNextMessage();
             if (message == null)
@@ -63,8 +63,11 @@ public abstract class Agent<T extends AgentListener> {
                     .payload(message.serialize())
                     .build();
 
-            channel.writeAndFlush(segment);
+            // Advance to the next state before writing, so a response read on the
+            // Netty event loop can never be processed in the state we just left.
+            // receiveResponse holds this same monitor.
             this.sendRequest(message);
+            channel.writeAndFlush(segment);
         }
     }
 
