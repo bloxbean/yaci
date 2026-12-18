@@ -196,7 +196,8 @@ public class N2NPeerFetcher implements Fetcher<Block> {
         validateAppProtocolConfiguration();
 
         List<Agent<?>> allAgents = new ArrayList<>(List.of(keepAliveAgent, chainSyncAgent, blockFetchAgent));
-        allAgents.add(leiosFetch == null ? txSubmissionAgent : leiosFetch);
+        allAgents.add(txSubmissionAgent);
+        if (leiosFetch != null) allAgents.add(leiosFetch);
         allAgents.addAll(appProtocolManager.getAgents());
         n2nClient = new TCPNodeClient(host, port, nodeClientConfig, handshakeAgent, allAgents.toArray(new Agent<?>[0]));
     }
@@ -556,7 +557,6 @@ public class N2NPeerFetcher implements Fetcher<Block> {
     }
 
     public void submitTxBytes(String txHash, byte[] txBytes, TxBodyType txBodyType) {
-        if (leiosFetch != null) throw new IllegalStateException("Leios peer is fetch-only");
         txSubmissionAgent.enqueueTransaction(txHash, txBytes, txBodyType);
     }
 
@@ -618,7 +618,6 @@ public class N2NPeerFetcher implements Fetcher<Block> {
     }
 
     public void enableTxSubmission() {
-        if (leiosFetch != null) throw new IllegalStateException("Leios peer is fetch-only");
         txSubmissionAgent.sendNextMessage();
     }
 

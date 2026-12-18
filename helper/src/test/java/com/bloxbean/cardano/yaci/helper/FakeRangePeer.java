@@ -280,6 +280,12 @@ final class FakeRangePeer implements AutoCloseable {
                 }
                 return blockFetch(message, out);
             }
+            case 4 -> {
+                // W49 TxSubmission2, independent of our codec. Request a window larger than ten.
+                if (message.tag() == 6) send(out, 4, HexUtil.decodeHexString("8400f5001840"));
+                if (message.tag() == 1) send(out, 4, HexUtil.decodeHexString("82029f82075820" + "ab".repeat(32) + "ff"));
+                if (message.tag() == 3) send(out, 4, HexUtil.decodeHexString("8400f50101"));
+            }
             case 8 -> {
                 Array items = (Array) CborDecoder.decode(message.payload()).get(0);
                 if (message.tag() == 0)

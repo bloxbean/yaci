@@ -6,7 +6,7 @@ import com.bloxbean.cardano.yaci.core.protocol.txsubmission.serializers.TxSubmis
 import com.bloxbean.cardano.yaci.core.util.HexUtil;
 import lombok.Getter;
 
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 @Getter
@@ -14,7 +14,7 @@ public class ReplyTxIds implements Message {
     private Map<TxId, Integer> txIdAndSizeMap;
 
     public ReplyTxIds() {
-        this.txIdAndSizeMap = new HashMap<>();
+        this.txIdAndSizeMap = new LinkedHashMap<>();
     }
 
     public ReplyTxIds(Map<TxId, Integer> txIdAndSizeMap) {
@@ -23,7 +23,7 @@ public class ReplyTxIds implements Message {
 
     public void addTxId(Era era, String id, int size) {
         if (txIdAndSizeMap == null)
-            txIdAndSizeMap = new HashMap<>();
+            txIdAndSizeMap = new LinkedHashMap<>();
 
         var txId = new TxId(era, HexUtil.decodeHexString(id));
         txIdAndSizeMap.put(txId, size);
@@ -31,7 +31,7 @@ public class ReplyTxIds implements Message {
 
     public void addTxId(TxId txId, int size) {
         if (txIdAndSizeMap == null)
-            txIdAndSizeMap = new HashMap<>();
+            txIdAndSizeMap = new LinkedHashMap<>();
 
         txIdAndSizeMap.put(txId, size);
     }

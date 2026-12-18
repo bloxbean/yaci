@@ -9,7 +9,10 @@ import com.bloxbean.cardano.yaci.core.util.HexUtil;
 import io.netty.channel.Channel;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.HashSet;
 import java.util.Optional;
+
+import static com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant.PROTOCOL_V16;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 @Slf4j
@@ -27,6 +30,9 @@ public class TxSubmissionAgent extends Agent<TxSubmissionListener> {
      */
     private final ConcurrentLinkedQueue<TxId> requestedTxIds;
 
+    // Ouroboros TxOutboundV_2 permits smaller local windows than the remote request.
+    private static final int WINDOW = 10;
+    private int requested;
     private final int maxQueueSize;
 
     public TxSubmissionAgent() {
@@ -66,30 +72,23 @@ public class TxSubmissionAgent extends Agent<TxSubmissionListener> {
         }
     }
 
-    private Optional<TxSubmissionRequest> findTxIdAndHash(TxId txId) {
-        return txs.stream().filter(txSubmissionRequest -> txSubmissionRequest.getTxHash().equals(HexUtil.encodeHexString(txId.getTxId()))).findAny();
+    private Optional<TxSubmissionRequest> findTxIdAndHash(TxId id) {
+        var hash = HexUtil.encodeHexString(id.getTxId());
+        return txs.stream().filter(tx -> tx.getTxBodyType().getEra() == id.getEra()
+                && tx.getTxHash().equalsIgnoreCase(hash)).findFirst();
     }
 
-    private Optional<TxSubmissionRequest> removeTxIdAndHash(TxId txId) {
-        var txIdAndHashOpt = txs.stream().filter(txSubmissionRequest -> txSubmissionRequest.getTxHash().equals(HexUtil.encodeHexString(txId.getTxId()))).findAny();
-        txIdAndHashOpt.ifPresent(txs::remove);
-        return txIdAndHashOpt;
-    }
-
-    private ReplyTxIds getReplyTxIds() {
-        if (!pendingTxIds.isEmpty()) {
-            ReplyTxIds replyTxIds = new ReplyTxIds();
-            // Not limiting how many txs to add, as pendingTxIds should be already capped to num of req txs
-            pendingTxIds
-                    .stream()
-                    .flatMap(id -> findTxIdAndHash(id).stream())
-                    .forEach(txSubmissionRequest ->
-                            replyTxIds.addTxId(txSubmissionRequest.getTxBodyType().getEra(), txSubmissionRequest.getTxHash(), txSubmissionRequest.getTxnBytes().length)
-                    );
-            log.info("Sending {} TxId(s) to upstream node", replyTxIds.getTxIdAndSizeMap().size());
-            return replyTxIds;
+    private synchronized ReplyTxIds getReplyTxIds() {
+        var reply = new ReplyTxIds();
+        for (var tx : txs) {
+            if (reply.getTxIdAndSizeMap().size() >= requested) break;
+            var id = new TxId(tx.getTxBodyType().getEra(), HexUtil.decodeHexString(tx.getTxHash()));
+            if (pendingTxIds.contains(id)) continue;
+            pendingTxIds.add(id);
+            reply.addTxId(id, tx.getTxnBytes().length);
         }
-        return new ReplyTxIds();
+        requested = 0;
+        return reply;
     }
 
     private ReplyTxs getReplyTxs() {
@@ -100,8 +99,7 @@ public class TxSubmissionAgent extends Agent<TxSubmissionListener> {
         requestedTxIds.forEach(txId -> findTxIdAndHash(txId).ifPresent(txSubmissionRequest ->
                 replyTxs.addTx(new Tx(txSubmissionRequest.getTxBodyType().getEra(), txSubmissionRequest.getTxnBytes()))
         ));
-        // Proactively clean delivered txs from txs queue — byte[] bodies have been serialized
-        requestedTxIds.forEach(this::removeTxIdAndHash);
+        // A body request does not acknowledge an ID. Keep its position until the peer acks it.
         requestedTxIds.clear();
 
         log.info("Sending {} Tx(s) to upstream node", replyTxs.getTxns().size());
@@ -116,6 +114,7 @@ public class TxSubmissionAgent extends Agent<TxSubmissionListener> {
             log.warn("init");
         } else if (message instanceof RequestTxIds) {
             var requestTxIds = (RequestTxIds) message;
+            acceptWindow(requestTxIds);
             if (requestTxIds.isBlocking()) {
                 if (log.isDebugEnabled())
                     log.debug("RequestTxIds - Blocking, ack: {}, req: {}", requestTxIds.getAckTxIds(), requestTxIds.getReqTxIds());
@@ -131,60 +130,37 @@ public class TxSubmissionAgent extends Agent<TxSubmissionListener> {
     }
 
     private void handleRequestTxs(RequestTxs requestTxs) {
+        if (!pendingTxIds.containsAll(requestTxs.getTxIds())
+                || new HashSet<>(requestTxs.getTxIds()).size() != requestTxs.getTxIds().size())
+            throw new IllegalArgumentException("Requested duplicate or unannounced transaction");
         requestedTxIds.clear();
         requestedTxIds.addAll(requestTxs.getTxIds());
         getAgentListeners().forEach(listener -> listener.handleRequestTxs(requestTxs));
     }
 
     private void handleRequestTxIdsNonBlocking(RequestTxIds requestTxIds) {
-        // process ack
-        removeAcknowledgedTxs(requestTxIds.getAckTxIds());
-        addTxToQueue(requestTxIds.getReqTxIds());
         getAgentListeners().forEach(listener -> listener.handleRequestTxIdsNonBlocking(requestTxIds));
     }
 
     private void handleRequestTxIdsBlocking(RequestTxIds requestTxIds) {
-        // process ack
-        removeAcknowledgedTxs(requestTxIds.getAckTxIds());
-        addTxToQueue(requestTxIds.getReqTxIds());
         getAgentListeners().forEach(listener -> listener.handleRequestTxIdsBlocking(requestTxIds));
     }
 
-    private void addTxToQueue(int numTxToAdd) {
-        // pendingTxIds size can't exceed numTxToAdd
-        var txToAdd = numTxToAdd - pendingTxIds.size();
-        if (!txs.isEmpty()) {
-            txs.stream()
-                    .map(tx -> new TxId(tx.getTxBodyType().getEra(), HexUtil.decodeHexString(tx.getTxHash())))
-                    .filter(txId -> !pendingTxIds.contains(txId))
-                    .limit(txToAdd)
-                    .forEach(pendingTxIds::add);
-        } else {
-            if (log.isDebugEnabled())
-                log.debug("Nothing to do, txs is empty");
+    private void acceptWindow(RequestTxIds message) {
+        int ack = Short.toUnsignedInt(message.getAckTxIds());
+        int count = Short.toUnsignedInt(message.getReqTxIds());
+        int outstanding = pendingTxIds.size() - ack;
+        if (outstanding < 0 || message.isBlocking() != (outstanding == 0)
+                || count == 0 && (message.isBlocking() || ack == 0))
+            throw new IllegalArgumentException("Invalid transaction acknowledgement or blocking mode");
+        int room = WINDOW - outstanding;
+        var version = getProtocolVersion();
+        if (count > room && (version == null || version.getVersionNumber() < PROTOCOL_V16))
+            throw new IllegalArgumentException("Request exceeds transaction window");
+        for (int i = 0; i < ack; i++) {
+            findTxIdAndHash(pendingTxIds.remove()).ifPresent(txs::remove);
         }
-    }
-
-    private void addTxToQueue(TxId txId) {
-        if (!pendingTxIds.contains(txId)) {
-            pendingTxIds.add(txId);
-        }
-    }
-
-    private void removeAcknowledgedTxs(int numAcknowledgedTransactions) {
-        if (numAcknowledgedTransactions > 0) {
-            var numTxToRemove = Math.min(numAcknowledgedTransactions, pendingTxIds.size());
-            for (int i = 0; i < numTxToRemove; i++) {
-                var txHash = pendingTxIds.poll();
-                if (txHash != null) {
-                    removeTxIdAndHash(txHash);
-                }
-            }
-            if (numAcknowledgedTransactions > numTxToRemove) {
-                log.warn("Ack count {} exceeded pendingTxIds size {}", numAcknowledgedTransactions, numTxToRemove);
-            }
-            log.info("Upstream node acknowledged {} tx(s), remaining in queue: {}", numTxToRemove, txs.size());
-        }
+        requested = Math.min(count, room);
     }
 
     /**
@@ -199,14 +175,11 @@ public class TxSubmissionAgent extends Agent<TxSubmissionListener> {
                 log.warn("Tx queue full ({}/{}), rejecting: {}", txs.size(), maxQueueSize, txHash);
                 return false;
             }
-            if (txs.stream().anyMatch(req -> req.getTxHash().equals(txHash))) {
+            if (txs.stream().anyMatch(req -> req.getTxHash().equalsIgnoreCase(txHash))) {
                 return false; // duplicate
             }
             txs.add(TxSubmissionRequest.builder().txHash(txHash).txnBytes(txBytes).txBodyType(txBodyType).build());
-            shouldWake = TxSubmissionState.TxIdsBlocking.equals(currentState);
-            if (shouldWake) {
-                addTxToQueue(new TxId(txBodyType.getEra(), HexUtil.decodeHexString(txHash)));
-            }
+            shouldWake = TxSubmissionState.TxIdsBlocking.equals(currentState) && txs.size() == 1;
         }
         log.info("Transaction enqueued: {}, total txs in queue: {}", txHash, txs.size());
         if (shouldWake) {
@@ -219,7 +192,7 @@ public class TxSubmissionAgent extends Agent<TxSubmissionListener> {
     }
 
     public boolean hasPendingTx() {
-        return !pendingTxIds.isEmpty();
+        return txs.size() > pendingTxIds.size();
     }
 
     public int getQueueSize() {
@@ -233,6 +206,7 @@ public class TxSubmissionAgent extends Agent<TxSubmissionListener> {
 
     @Override
     public void reset() {
+        requested = 0;
         txs.clear();
         pendingTxIds.clear();
         requestedTxIds.clear();
