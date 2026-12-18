@@ -1,5 +1,6 @@
 package com.bloxbean.cardano.yaci.helper;
 
+import com.bloxbean.cardano.yaci.core.common.TxBodyType;
 import com.bloxbean.cardano.client.transaction.raw.RawEbReferences;
 import com.bloxbean.cardano.yaci.core.model.Block;
 import com.bloxbean.cardano.yaci.core.model.BlockHeader;
@@ -86,7 +87,8 @@ class PeerLeiosDeliveryTest {
     @Test
     void deliversOnlyCompleteBlocksOnOneSocket() throws Exception {
         connect();
-        assertThatThrownBy(client::enableTxSubmission).isInstanceOf(IllegalStateException.class);
+        client.enableTxSubmission();
+        client.submitTxBytes("ab".repeat(32), HexUtil.decodeHexString("84a0a0f6f5"), TxBodyType.DIJKSTRA);
         client.fetch(first.point(), last.point());
         waitUntil(() -> calls.contains("done"), 10000);
         assertThat(calls).containsExactly("certified 236", "regular 68", "done");
@@ -95,6 +97,11 @@ class PeerLeiosDeliveryTest {
         assertThat(txs).hasSize(236);
         assertThat(peer.connections.get()).isOne();
         assertThat(peer.received(19, 1)).hasSize(1);
+        waitUntil(() -> !peer.received(4, 3).isEmpty(), 5000);
+        assertThat(HexUtil.encodeHexString(peer.received(4, 1).get(0).payload()))
+                .isEqualTo("82019f8282075820" + "ab".repeat(32) + "05ff");
+        assertThat(HexUtil.encodeHexString(peer.received(4, 3).get(0).payload()))
+                .isEqualTo("82039f8207d8184584a0a0f6f5ff");
     }
 
     @Test
@@ -104,6 +111,15 @@ class PeerLeiosDeliveryTest {
         assertThat(client.getProtocolVersion()).isEmpty();
         assertThat(peer.connections.get()).isOne();
         assertThat(peer.ranges.get()).isZero();
+    }
+
+    @Test
+    void headerOnlyObserverAlsoRetriesAnUndecodableV16Offer() {
+        peer.undecodableV16 = true;
+        client.connect(new BlockChainDataListener() {}, null);
+        assertThat(client.getProtocolVersion().orElseThrow().getVersionNumber()).isEqualTo(15);
+        assertThat(peer.connections.get()).isEqualTo(2);
+        assertThat(peer.received(19, 1)).isEmpty();
     }
 
     @Test
