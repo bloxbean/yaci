@@ -114,6 +114,15 @@ class PeerLeiosDeliveryTest {
     }
 
     @Test
+    void headerOnlyObserverAlsoRetriesAnUndecodableV16Offer() {
+        peer.undecodableV16 = true;
+        client.connect(new BlockChainDataListener() {}, null);
+        assertThat(client.getProtocolVersion().orElseThrow().getVersionNumber()).isEqualTo(15);
+        assertThat(peer.connections.get()).isEqualTo(2);
+        assertThat(peer.received(19, 1)).isEmpty();
+    }
+
+    @Test
     void retriesAnUndecodableV16OfferOnAFreshSocket() throws Exception {
         peer.undecodableV16 = true;
         connect();

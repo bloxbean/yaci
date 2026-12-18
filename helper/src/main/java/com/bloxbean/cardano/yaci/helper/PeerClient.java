@@ -98,7 +98,7 @@ public class PeerClient {
         connectOnce(blockChainDataListener, txSubmissionListener);
         // 11.2 peers reject the entire four-field V16 proposal. HandshakeAgent removed
         // that version from this client's table. Retry once with a fresh supervised socket.
-        if (delivery != null && n2NPeerFetcher.droppedV16()) {
+        if (!nodeClientConfig.isAutoReconnect() && n2NPeerFetcher.droppedV16()) {
             stop();
             connectOnce(blockChainDataListener, txSubmissionListener);
         }
