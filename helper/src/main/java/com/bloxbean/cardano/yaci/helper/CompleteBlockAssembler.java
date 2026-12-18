@@ -31,6 +31,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * The listener delegate of one sync start (ADR 0016 D3b, D3c). It forwards every callback at once, on the calling
@@ -586,6 +587,18 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
         } catch (Exception e) {
             log.error("onEndorserBlockUnavailable failed", e);
         }
+    }
+
+    @Override
+    public Function<String, BlockHeader> leiosParentLookup() {
+        return forwarding ? listener.leiosParentLookup() : null;
+    }
+
+    @Override
+    public void onCertifiedBlock(Block block, List<Transaction> transactions, byte[] rankingBlock,
+                                 byte[] references, List<byte[]> endorsedTransactions) {
+        if (forwarding)
+            inOrder(() -> listener.onCertifiedBlock(block, transactions, rankingBlock, references, endorsedTransactions));
     }
 
     @Override

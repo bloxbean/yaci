@@ -29,6 +29,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /**
@@ -71,7 +72,7 @@ final class PeerLeiosDelivery implements BlockfetchAgentListener, AutoCloseable 
         if (!fetching.compareAndSet(false, true)) throw new IllegalStateException("Range already in progress");
     }
 
-    ChainSyncListenerAdapter chainListener() {
+    ChainSyncListenerAdapter chainListener(BooleanSupplier retryingHandshake) {
         return new ChainSyncListenerAdapter(listener) {
             // Session.start calls disconnected() once as it resets the agents before assigning a channel.
             private boolean starting = true;
@@ -94,7 +95,7 @@ final class PeerLeiosDelivery implements BlockfetchAgentListener, AutoCloseable 
                     return;
                 }
                 close();
-                super.onDisconnect();
+                if (!retryingHandshake.getAsBoolean()) super.onDisconnect();
             }
         };
     }

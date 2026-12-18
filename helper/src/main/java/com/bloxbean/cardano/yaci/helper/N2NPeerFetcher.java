@@ -175,10 +175,16 @@ public class N2NPeerFetcher implements Fetcher<Block> {
         validateAppProtocolConfiguration();
     }
 
+    boolean droppedV16() {
+        return Long.valueOf(N2NVersionTableConstant.PROTOCOL_V16).equals(handshakeAgent.getDroppedVersion());
+    }
+
     PeerLeiosDelivery enableLeiosDelivery(BlockChainDataListener listener,
                                             Function<String, BlockHeader> lookup) {
-        if (nodeClientConfig.isAutoReconnect() || !versionTable.getVersionDataMap().containsKey(N2NVersionTableConstant.PROTOCOL_V16))
-            throw new IllegalArgumentException("Leios delivery needs V16 and a supervised connection");
+        var versions = versionTable.getVersionDataMap();
+        if (nodeClientConfig.isAutoReconnect() || (!versions.containsKey(N2NVersionTableConstant.PROTOCOL_V16)
+                && !versions.containsKey(N2NVersionTableConstant.PROTOCOL_V15)))
+            throw new IllegalArgumentException("Ordered delivery needs V15 or V16 and a supervised connection");
         leiosFetch = new PipelinedLeiosFetchAgent();
         return new PeerLeiosDelivery(listener, lookup, blockFetchAgent, leiosFetch, this::shutdown);
     }

@@ -72,7 +72,6 @@ class PeerLeiosDeliveryTest {
             @Override public void batchDone() { calls.add("done"); }
             @Override public void onDisconnect() { calls.add("disconnected"); }
         }, null);
-        waitUntil(() -> client.getProtocolVersion().isPresent(), 5000);
     }
 
     @AfterEach
@@ -96,6 +95,27 @@ class PeerLeiosDeliveryTest {
         assertThat(txs).hasSize(236);
         assertThat(peer.connections.get()).isOne();
         assertThat(peer.received(19, 1)).hasSize(1);
+    }
+
+    @Test
+    void doesNotRetryVersionMismatch() throws Exception {
+        peer.refuseHandshake.add(1);
+        connect();
+        assertThat(client.getProtocolVersion()).isEmpty();
+        assertThat(peer.connections.get()).isOne();
+        assertThat(peer.ranges.get()).isZero();
+    }
+
+    @Test
+    void retriesAnUndecodableV16OfferOnAFreshSocket() throws Exception {
+        peer.undecodableV16 = true;
+        connect();
+        assertThat(client.getProtocolVersion().orElseThrow().getVersionNumber()).isEqualTo(15);
+        client.fetch(last.point(), last.point());
+        waitUntil(() -> calls.contains("done"), 5000);
+        assertThat(calls).containsExactly("regular 68", "done");
+        assertThat(peer.connections.get()).isEqualTo(2);
+        assertThat(peer.received(19, 1)).isEmpty();
     }
 
     @Test
