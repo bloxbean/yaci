@@ -29,6 +29,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /**
@@ -65,12 +66,13 @@ final class PeerLeiosDelivery implements BlockfetchAgentListener, AutoCloseable 
     void beginRange() {
         var accepted = agent.getProtocolVersion();
         if (closed.get() || !agent.isReady() || accepted == null
-                || accepted.getVersionNumber() != N2NVersionTableConstant.PROTOCOL_V16)
-            throw new IllegalStateException("No live V16 connection");
+                || (accepted.getVersionNumber() != N2NVersionTableConstant.PROTOCOL_V15
+                && accepted.getVersionNumber() != N2NVersionTableConstant.PROTOCOL_V16))
+            throw new IllegalStateException("No live V15 or V16 connection");
         if (!fetching.compareAndSet(false, true)) throw new IllegalStateException("Range already in progress");
     }
 
-    ChainSyncListenerAdapter chainListener() {
+    ChainSyncListenerAdapter chainListener(BooleanSupplier retryingHandshake) {
         return new ChainSyncListenerAdapter(listener) {
             // Session.start calls disconnected() once as it resets the agents before assigning a channel.
             private boolean starting = true;
@@ -93,7 +95,7 @@ final class PeerLeiosDelivery implements BlockfetchAgentListener, AutoCloseable 
                     return;
                 }
                 close();
-                super.onDisconnect();
+                if (!retryingHandshake.getAsBoolean()) super.onDisconnect();
             }
         };
     }
@@ -110,6 +112,9 @@ final class PeerLeiosDelivery implements BlockfetchAgentListener, AutoCloseable 
                 throw new IllegalArgumentException("Mismatched Leios certificate flag");
             }
             if (certifies) {
+                var accepted = agent.getProtocolVersion();
+                if (accepted == null || accepted.getVersionNumber() != N2NVersionTableConstant.PROTOCOL_V16)
+                    throw new IllegalStateException("Certified block requires V16 LeiosFetch");
                 complete(original, header, bytes);
             } else {
                 listener.onBlock(original.getEra(), original, TransactionListBuilder.build(original));

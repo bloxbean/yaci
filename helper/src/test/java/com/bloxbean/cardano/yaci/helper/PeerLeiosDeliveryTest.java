@@ -72,7 +72,6 @@ class PeerLeiosDeliveryTest {
             @Override public void batchDone() { calls.add("done"); }
             @Override public void onDisconnect() { calls.add("disconnected"); }
         }, null);
-        waitUntil(() -> client.getProtocolVersion().isPresent(), 5000);
     }
 
     @AfterEach
@@ -99,11 +98,46 @@ class PeerLeiosDeliveryTest {
     }
 
     @Test
-    void refusesFallbackAndNeverSendsARequestOnV15() throws Exception {
+    void doesNotRetryVersionMismatch() throws Exception {
+        peer.refuseHandshake.add(1);
+        connect();
+        assertThat(client.getProtocolVersion()).isEmpty();
+        assertThat(peer.connections.get()).isOne();
+        assertThat(peer.ranges.get()).isZero();
+    }
+
+    @Test
+    void retriesAnUndecodableV16OfferOnAFreshSocket() throws Exception {
+        peer.undecodableV16 = true;
+        connect();
+        assertThat(client.getProtocolVersion().orElseThrow().getVersionNumber()).isEqualTo(15);
+        client.fetch(last.point(), last.point());
+        waitUntil(() -> calls.contains("done"), 5000);
+        assertThat(calls).containsExactly("regular 68", "done");
+        assertThat(peer.connections.get()).isEqualTo(2);
+        assertThat(peer.received(19, 1)).isEmpty();
+    }
+
+    @Test
+    void v15DeliversOrdinaryBlocksWithoutLeiosFetch() throws Exception {
         peer.acceptV16 = false;
         connect();
-        assertThatThrownBy(() -> client.fetch(first.point(), last.point())).hasMessageContaining("V16");
-        assertThat(peer.ranges.get()).isZero();
+        client.fetch(last.point(), last.point());
+        waitUntil(() -> calls.contains("done"), 5000);
+        assertThat(calls).containsExactly("regular 68", "done");
+        assertThat(peer.connections.get()).isOne();
+        assertThat(peer.received(19, 1)).isEmpty();
+    }
+
+    @Test
+    void v15CertificateClosesTheRangeBeforeAnyLeiosRequestOrTailDelivery() throws Exception {
+        peer.acceptV16 = false;
+        connect();
+        client.fetch(first.point(), last.point());
+        waitUntil(() -> !client.isRunning(), 5000);
+        assertThat(peer.ranges.get()).isOne();
+        assertThat(peer.received(19, 1)).isEmpty();
+        assertThat(calls).filteredOn(c -> !c.equals("disconnected")).isEmpty();
     }
 
     @Test

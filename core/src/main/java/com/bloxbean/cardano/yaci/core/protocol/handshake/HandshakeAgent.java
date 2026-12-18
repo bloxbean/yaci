@@ -248,7 +248,8 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
     }
 
     @Override
-    public boolean isDone() {
+    public synchronized boolean isDone() {
+        // A session must observe the accepted version or refusal after receiveResponse has notified its agents.
         return isAppOnly() ? handshakeFinished : currentState == HandshkeState.Done;
     }
 

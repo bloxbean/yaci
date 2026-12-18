@@ -95,6 +95,16 @@ public class PeerClient {
         if (n2NPeerFetcher != null && n2NPeerFetcher.isRunning())
             throw new IllegalStateException("Already connected. Please call stop() before connecting again.");
 
+        connectOnce(blockChainDataListener, txSubmissionListener);
+        // 11.2 peers reject the entire four-field V16 proposal. HandshakeAgent removed
+        // that version from this client's table. Retry once with a fresh supervised socket.
+        if (delivery != null && n2NPeerFetcher.droppedV16()) {
+            stop();
+            connectOnce(blockChainDataListener, txSubmissionListener);
+        }
+    }
+
+    private void connectOnce(BlockChainDataListener blockChainDataListener, TxSubmissionListener txSubmissionListener) {
         n2NPeerFetcher = new N2NPeerFetcher(host, port, wellKnownPoint, versionTable, nodeClientConfig, appProtocolManager);
         if (txMaxQueueSize > 0)
             n2NPeerFetcher.setTxMaxQueueSize(txMaxQueueSize);
@@ -104,7 +114,7 @@ public class PeerClient {
         delivery = lookup == null ? null : n2NPeerFetcher.enableLeiosDelivery(blockChainDataListener, lookup);
         var active = delivery;
         n2NPeerFetcher.addChainSyncListener(active == null ? new ChainSyncListenerAdapter(blockChainDataListener)
-                : active.chainListener());
+                : active.chainListener(n2NPeerFetcher::droppedV16));
         n2NPeerFetcher.addBlockFetchListener(active == null ? new BlockFetchAgentListenerAdapter(blockChainDataListener)
                 : active);
         n2NPeerFetcher.addTxSubmissionListener(txSubmissionListener);
