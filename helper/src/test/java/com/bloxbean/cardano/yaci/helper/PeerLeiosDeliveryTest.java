@@ -99,11 +99,25 @@ class PeerLeiosDeliveryTest {
     }
 
     @Test
-    void refusesFallbackAndNeverSendsARequestOnV15() throws Exception {
+    void v15DeliversOrdinaryBlocksWithoutLeiosFetch() throws Exception {
         peer.acceptV16 = false;
         connect();
-        assertThatThrownBy(() -> client.fetch(first.point(), last.point())).hasMessageContaining("V16");
-        assertThat(peer.ranges.get()).isZero();
+        client.fetch(last.point(), last.point());
+        waitUntil(() -> calls.contains("done"), 5000);
+        assertThat(calls).containsExactly("regular 68", "done");
+        assertThat(peer.connections.get()).isOne();
+        assertThat(peer.received(19, 1)).isEmpty();
+    }
+
+    @Test
+    void v15CertificateClosesTheRangeBeforeAnyLeiosRequestOrTailDelivery() throws Exception {
+        peer.acceptV16 = false;
+        connect();
+        client.fetch(first.point(), last.point());
+        waitUntil(() -> !client.isRunning(), 5000);
+        assertThat(peer.ranges.get()).isOne();
+        assertThat(peer.received(19, 1)).isEmpty();
+        assertThat(calls).filteredOn(c -> !c.equals("disconnected")).isEmpty();
     }
 
     @Test

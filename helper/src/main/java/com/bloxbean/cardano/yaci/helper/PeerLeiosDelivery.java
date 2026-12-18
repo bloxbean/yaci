@@ -65,8 +65,9 @@ final class PeerLeiosDelivery implements BlockfetchAgentListener, AutoCloseable 
     void beginRange() {
         var accepted = agent.getProtocolVersion();
         if (closed.get() || !agent.isReady() || accepted == null
-                || accepted.getVersionNumber() != N2NVersionTableConstant.PROTOCOL_V16)
-            throw new IllegalStateException("No live V16 connection");
+                || (accepted.getVersionNumber() != N2NVersionTableConstant.PROTOCOL_V15
+                && accepted.getVersionNumber() != N2NVersionTableConstant.PROTOCOL_V16))
+            throw new IllegalStateException("No live V15 or V16 connection");
         if (!fetching.compareAndSet(false, true)) throw new IllegalStateException("Range already in progress");
     }
 
@@ -110,6 +111,9 @@ final class PeerLeiosDelivery implements BlockfetchAgentListener, AutoCloseable 
                 throw new IllegalArgumentException("Mismatched Leios certificate flag");
             }
             if (certifies) {
+                var accepted = agent.getProtocolVersion();
+                if (accepted == null || accepted.getVersionNumber() != N2NVersionTableConstant.PROTOCOL_V16)
+                    throw new IllegalStateException("Certified block requires V16 LeiosFetch");
                 complete(original, header, bytes);
             } else {
                 listener.onBlock(original.getEra(), original, TransactionListBuilder.build(original));

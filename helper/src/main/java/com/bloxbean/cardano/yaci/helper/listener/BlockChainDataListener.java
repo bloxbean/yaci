@@ -23,7 +23,9 @@ public interface BlockChainDataListener {
     default void onBlock(Era era, Block block, List<Transaction> transactions) {}
 
     /**
-     * Opt in to ordered V16 completion for supervised PeerClient header sync and range fetch.
+     * Opt in to ordered delivery for supervised PeerClient header sync and range fetch.
+     * V16 completes certified blocks via LeiosFetch. A V15 peer can deliver ordinary blocks,
+     * but encountering a certificate closes the range before releasing that block or its tail.
      * The lookup runs on the delivery thread for a range-start parent missing from this connection.
      * Return its header by hash or null if unavailable. A null function keeps ordinary peer delivery.
      */
