@@ -45,6 +45,13 @@ public class LocalStateQueryServerAgent extends Agent<LocalStateQueryListener> {
     private LedgerSnapshot snapshot;
     /** Set once the connection is gone, so a provider call completing afterwards closes what it acquired. */
     private boolean disconnected;
+    /** A query is running on the executor against {@link #snapshot}; event loop only. */
+    private boolean queryInFlight;
+    /**
+     * A snapshot released (disconnect, reset) while a query was still running on it: closed only once that query
+     * returns, as a database-backed snapshot must never be closed under a running read. Event loop only.
+     */
+    private LedgerSnapshot closeAfterQuery;
 
     public LocalStateQueryServerAgent(LocalStateProvider provider, Executor executor) {
         super(false);
@@ -110,7 +117,7 @@ public class LocalStateQueryServerAgent extends Agent<LocalStateQueryListener> {
     }
 
     private void acquire(AcquireTarget target) {
-        offEventLoop(() -> provider.acquire(target), this::acquired);
+        offEventLoop(() -> provider.acquire(target), this::acquired, null);
     }
 
     private void acquired(AcquireResult result) {
@@ -139,12 +146,26 @@ public class LocalStateQueryServerAgent extends Agent<LocalStateQueryListener> {
             return;
         }
         LedgerSnapshot held = snapshot;
+        queryInFlight = true;
         offEventLoop(() -> QueryResultEncoder.encodeBytes(query, held, version),
-                bytes -> reply(MsgResult.of(bytes)));
+                bytes -> reply(MsgResult.of(bytes)), this::queryReturned);
     }
 
-    /** Runs {@code work} on the executor, then {@code then} with its result on the event loop. */
-    private <T> void offEventLoop(Supplier<T> work, Consumer<T> then) {
+    /** The query no longer touches its snapshot (it returned or failed): a close deferred meanwhile runs now. */
+    private void queryReturned() {
+        queryInFlight = false;
+        LedgerSnapshot deferred = closeAfterQuery;
+        closeAfterQuery = null;
+        if (deferred != null) {
+            closeOnExecutor(deferred);
+        }
+    }
+
+    /**
+     * Runs {@code work} on the executor, then on the event loop {@code returned} (if any; on success and on failure
+     * alike) followed by {@code then} with the result.
+     */
+    private <T> void offEventLoop(Supplier<T> work, Consumer<T> then, Runnable returned) {
         Channel channel = getChannel();
         try {
             executor.execute(() -> {
@@ -152,12 +173,19 @@ public class LocalStateQueryServerAgent extends Agent<LocalStateQueryListener> {
                 try {
                     result = work.get();
                 } catch (RuntimeException | Error e) {
-                    onEventLoop(channel, () -> fail("a local state provider call failed", e));
+                    onEventLoop(channel, () -> {
+                        if (returned != null) returned.run();
+                        fail("a local state provider call failed", e);
+                    });
                     return;
                 }
-                onEventLoop(channel, () -> then.accept(result));
+                onEventLoop(channel, () -> {
+                    if (returned != null) returned.run();
+                    then.accept(result);
+                });
             });
         } catch (RejectedExecutionException e) {
+            if (returned != null) returned.run(); // the work never ran
             fail("the provider executor rejected the call", e);
         }
     }
@@ -188,15 +216,29 @@ public class LocalStateQueryServerAgent extends Agent<LocalStateQueryListener> {
         writeMessage(getChannel(), message, null);
     }
 
+    /**
+     * Drops the held snapshot and closes it, or, while a query still runs on it, leaves the close to
+     * {@link #queryReturned()}. Release and re-acquire cannot arrive mid-query (the client has no agency in Querying:
+     * they are violations), so only a disconnect or a reset gets here with a query in flight.
+     */
     private void releaseSnapshot() {
         LedgerSnapshot held = snapshot;
         snapshot = null;
-        if (held != null) {
-            try {
-                executor.execute(() -> closeQuietly(held));
-            } catch (RejectedExecutionException e) {
-                closeQuietly(held);
-            }
+        if (held == null) {
+            return;
+        }
+        if (queryInFlight) {
+            closeAfterQuery = held;
+        } else {
+            closeOnExecutor(held);
+        }
+    }
+
+    private void closeOnExecutor(LedgerSnapshot held) {
+        try {
+            executor.execute(() -> closeQuietly(held));
+        } catch (RejectedExecutionException e) {
+            closeQuietly(held);
         }
     }
 

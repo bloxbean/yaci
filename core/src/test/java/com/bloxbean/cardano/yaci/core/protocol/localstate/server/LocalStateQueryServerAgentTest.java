@@ -121,6 +121,7 @@ class LocalStateQueryServerAgentTest {
     private class Client {
         final LocalStateQueryAgent agent = new LocalStateQueryAgent();
         final BlockingQueue<Object> events = new LinkedBlockingQueue<>();
+        final UnixSocketNodeClient connection;
 
         Client(Path socket) throws InterruptedException {
             agent.addListener(new LocalStateQueryListener() {
@@ -155,6 +156,7 @@ class LocalStateQueryServerAgentTest {
             UnixSocketNodeClient client = new UnixSocketNodeClient(socket.toString(),
                     NodeClientConfig.builder().autoReconnect(false).build(), handshake, agent);
             clients.add(client);
+            connection = client;
             client.start();
             assertThat(ok.await(10, TimeUnit.SECONDS)).as("handshake").isTrue();
         }
@@ -299,6 +301,55 @@ class LocalStateQueryServerAgentTest {
         } finally {
             logger.removeAppender(appender);
         }
+    }
+
+    @Test
+    void snapshotNotClosedWhileQueryRuns() throws Exception {
+        List<String> sequence = new CopyOnWriteArrayList<>();
+        CountDownLatch queryStarted = new CountDownLatch(1);
+        CountDownLatch finishQuery = new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger closes = new java.util.concurrent.atomic.AtomicInteger();
+        StubProvider provider = StubProvider.serving(() -> new StubSnapshot() {
+            @Override
+            public Map<TransactionInput, byte[]> utxoByTxIn(Set<TransactionInput> in) {
+                sequence.add("query-start");
+                queryStarted.countDown();
+                try {
+                    finishQuery.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                sequence.add("query-end");
+                return super.utxoByTxIn(in);
+            }
+
+            @Override
+            public void close() {
+                sequence.add("close");
+                closes.incrementAndGet();
+                super.close();
+            }
+        });
+        Path socket = start(provider);
+        LocalNodeServer server = servers.get(servers.size() - 1);
+        Client client = new Client(socket);
+        client.acquire(null);
+        assertThat(client.next()).isEqualTo("acquired");
+
+        client.send(new UtxoByTxInQuery(Era.Conway, Set.of(new TransactionInput(ServerQueryRoundTripTest.H1, 1))));
+        assertThat(queryStarted.await(10, TimeUnit.SECONDS)).isTrue();
+
+        // the client drops mid-query; the server sees the disconnect while the lookup is still running
+        client.connection.shutdown();
+        await(() -> server.activeConnections() == 0, "the server to see the disconnect");
+        Thread.sleep(300); // give a premature close the chance to run
+        assertThat(sequence).as("close() must wait for the running query").doesNotContain("close");
+
+        finishQuery.countDown();
+        await(() -> closes.get() == 1, "the snapshot to be closed once the query returned");
+        Thread.sleep(200);
+        assertThat(sequence).containsExactly("query-start", "query-end", "close");
+        assertThat(closes).hasValue(1);
     }
 
     @Test
