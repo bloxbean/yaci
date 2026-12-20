@@ -8,6 +8,8 @@ import com.bloxbean.cardano.yaci.core.protocol.chainsync.serializers.PointSerial
 import com.bloxbean.cardano.yaci.core.protocol.localstate.messages.MsgAcquire;
 import lombok.NonNull;
 
+import java.util.List;
+
 public enum MsgAcquireSerializer implements Serializer<MsgAcquire> {
     INSTANCE;
 
@@ -17,6 +19,8 @@ public enum MsgAcquireSerializer implements Serializer<MsgAcquire> {
         if (msgAcquire.getPoint() != null) {
             array.add(new UnsignedInteger(0));
             array.add(PointSerializer.INSTANCE.serializeDI(msgAcquire.getPoint()));
+        } else if (msgAcquire.isImmutableTip()) {
+            array.add(new UnsignedInteger(10));
         } else {
             array.add(new UnsignedInteger(8));
         }
@@ -24,5 +28,20 @@ public enum MsgAcquireSerializer implements Serializer<MsgAcquire> {
         return array;
     }
 
-    //TODO -- deserializeDI() is not required now as it's done in Server
+    /** Server side: {@code [0, point]}, {@code [8]} (volatile tip) or {@code [10]} (immutable tip). */
+    @Override
+    public MsgAcquire deserializeDI(DataItem di) {
+        List<DataItem> items = ((Array) di).getDataItems();
+        int key = ((UnsignedInteger) items.get(0)).getValue().intValueExact();
+        return switch (key) {
+            case 0 -> {
+                if (items.size() != 2)
+                    throw new IllegalStateException("MsgAcquire [0, point] has " + items.size() + " items");
+                yield new MsgAcquire(PointSerializer.INSTANCE.deserializeDI(items.get(1)), false);
+            }
+            case 8 -> new MsgAcquire(null, false);
+            case 10 -> new MsgAcquire(null, true);
+            default -> throw new IllegalStateException("Not a MsgAcquire: " + key);
+        };
+    }
 }

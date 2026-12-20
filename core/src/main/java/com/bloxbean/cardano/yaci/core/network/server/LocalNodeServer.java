@@ -2,6 +2,7 @@ package com.bloxbean.cardano.yaci.core.network.server;
 
 import com.bloxbean.cardano.yaci.core.protocol.Agent;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
+import com.bloxbean.cardano.yaci.core.protocol.localstate.LocalStateQueryServerAgent;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2CVersionTableConstant;
 import com.bloxbean.cardano.yaci.core.util.OSUtil;
 import io.netty.bootstrap.ServerBootstrap;
@@ -26,6 +27,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -52,11 +54,19 @@ public class LocalNodeServer {
     private boolean socketBound;
 
     public LocalNodeServer(Path socketPath, long networkMagic, N2CProviders providers) {
-        this(socketPath, networkMagic, () -> {
-            Objects.requireNonNull(providers, "providers");
-            // Tasks 6–9 add LocalChainSync/LocalTxSubmission/LocalStateQuery/LocalTxMonitor server agents here
-            return List.<Agent<?>>of();
-        });
+        this(socketPath, networkMagic, agents(Objects.requireNonNull(providers, "providers")));
+    }
+
+    /** One set of server agents per connection, for the providers given; a null provider leaves its protocol out. */
+    private static Supplier<List<Agent<?>>> agents(N2CProviders providers) {
+        return () -> {
+            List<Agent<?>> agents = new ArrayList<>();
+            if (providers.state() != null) {
+                agents.add(new LocalStateQueryServerAgent(providers.state(), providers.providerExecutor()));
+            }
+            // Tasks 7–9 add the LocalChainSync/LocalTxSubmission/LocalTxMonitor server agents here
+            return agents;
+        };
     }
 
     /**

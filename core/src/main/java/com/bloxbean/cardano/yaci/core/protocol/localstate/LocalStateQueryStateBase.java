@@ -23,6 +23,7 @@ public interface LocalStateQueryStateBase extends State {
             switch (id) {
                 case 0:
                 case 8:
+                case 10:
                     return MsgAcquireSerializer.INSTANCE.deserialize(bytes);
                 case 1:
                     return MsgAcquiredSerializer.INSTANCE.deserialize(bytes);
@@ -36,6 +37,7 @@ public interface LocalStateQueryStateBase extends State {
                     return MsgReleaseSerializer.INSTANCE.deserialize(bytes);
                 case 6:
                 case 9:
+                case 11:
                     return MsgReAcquireSerializer.INSTANCE.deserialize(bytes);
                 case 7:
                     return MsgDoneSerializer.INSTANCE.deserialize(bytes);

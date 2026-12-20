@@ -1,6 +1,7 @@
 package com.bloxbean.cardano.yaci.core.protocol.localstate.serializers;
 
 import co.nstant.in.cbor.model.Array;
+import co.nstant.in.cbor.model.DataItem;
 import co.nstant.in.cbor.model.UnsignedInteger;
 import com.bloxbean.cardano.yaci.core.protocol.Serializer;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.messages.MsgDone;
@@ -21,5 +22,12 @@ public enum MsgDoneSerializer implements Serializer<MsgDone> {
             log.debug("MsgDone (serialized): {}", HexUtil.encodeHexString(CborSerializationUtil.serialize(array)));
 
         return CborSerializationUtil.serialize(array);
+    }
+
+    /** Server side: {@code [7]}. */
+    @Override
+    public MsgDone deserializeDI(DataItem di) {
+        checkMsgType(di, 7);
+        return new MsgDone();
     }
 }
