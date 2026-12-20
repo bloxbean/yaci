@@ -1,6 +1,7 @@
 package com.bloxbean.cardano.yaci.core.network.server;
 
 import com.bloxbean.cardano.yaci.core.protocol.Agent;
+import com.bloxbean.cardano.yaci.core.protocol.chainsync.n2c.LocalChainSyncServerAgent;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.LocalStateQueryServerAgent;
 import com.bloxbean.cardano.yaci.core.protocol.localtx.LocalTxSubmissionServerAgent;
@@ -72,7 +73,9 @@ public class LocalNodeServer {
             if (providers.txMonitor() != null) {
                 agents.add(new LocalTxMonitorServerAgent(providers.txMonitor(), providers.providerExecutor()));
             }
-            // Task 9 adds the LocalChainSync server agent here
+            if (providers.chain() != null) {
+                agents.add(new LocalChainSyncServerAgent(providers.chain()));
+            }
             return agents;
         };
     }
@@ -143,6 +146,25 @@ public class LocalNodeServer {
                 Files.deleteIfExists(socketPath);
             } catch (IOException e) {
                 log.warn("Could not remove the socket file {}: {}", socketPath, e.toString());
+            }
+        }
+    }
+
+    /**
+     * Tells every connection that the chain has changed, so a local chain-sync client parked at the tip gets its
+     * next block or rollback. Call it after each block is stored and after each rollback.
+     */
+    public void notifyNewDataAvailable() {
+        for (NodeServerSession session : sessions.values()) {
+            if (!session.isReadyForProtocolMessages()) {
+                continue;
+            }
+            for (Agent<?> agent : session.getAgents()) {
+                try {
+                    agent.onNewDataAvailable();
+                } catch (RuntimeException e) {
+                    log.warn("Error notifying {} about new data: {}", agent.getClass().getSimpleName(), e.toString());
+                }
             }
         }
     }

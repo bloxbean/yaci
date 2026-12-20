@@ -3,7 +3,6 @@ package com.bloxbean.cardano.yaci.core.protocol.chainsync.serializers;
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.ByteString;
 import co.nstant.in.cbor.model.DataItem;
-import co.nstant.in.cbor.model.UnsignedInteger;
 import com.bloxbean.cardano.yaci.core.common.EraUtil;
 import com.bloxbean.cardano.yaci.core.model.Block;
 import com.bloxbean.cardano.yaci.core.model.Era;
@@ -17,6 +16,7 @@ import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.LocalRollForwa
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Tip;
 import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
 
+import java.io.ByteArrayOutputStream;
 import java.util.List;
 
 import static com.bloxbean.cardano.yaci.core.util.CborSerializationUtil.toInt;
@@ -51,36 +51,30 @@ public enum LocalRollForwardSerializer implements Serializer<LocalRollForward> {
         return new LocalRollForward(byronEbBlock, byronMainBlock, block, tip);
     }
 
-    //TODO -- Need tests
+    /**
+     * Writes {@code [2, block, tip]} with the block copied byte-for-byte from {@link LocalRollForward#getRawBlock()}:
+     * a block is served as stored, never decoded and re-encoded, so it stays byte-identical to what the producer
+     * signed and hashed.
+     */
+    @Override
+    public byte[] serialize(LocalRollForward object) {
+        byte[] block = object.getRawBlock();
+        if (block == null)
+            throw new IllegalArgumentException("A LocalRollForward is written only from its raw block bytes");
+        if (object.getTip() == null)
+            throw new IllegalArgumentException("A LocalRollForward needs a tip");
+        byte[] tip = CborSerializationUtil.serialize(TipSerializer.INSTANCE.serializeDI(object.getTip()));
+        ByteArrayOutputStream out = new ByteArrayOutputStream(2 + block.length + tip.length);
+        out.write(0x83); // array(3)
+        out.write(0x02); // MsgRollForward
+        out.writeBytes(block);
+        out.writeBytes(tip);
+        return out.toByteArray();
+    }
+
+    /** No data-item form: it would re-encode the block. Use {@link #serialize(LocalRollForward)}. */
     @Override
     public DataItem serializeDI(LocalRollForward object) {
-        Array contentArr = new Array();
-
-        // Add the rollForwardType for serialization
-        if (object.getByronEbBlock() != null) {
-            contentArr.add(new UnsignedInteger(0)); // Era 0 for ByronEbBlock
-        } else if (object.getByronBlock() != null) {
-            contentArr.add(new UnsignedInteger(1)); // ByronMainBlock era value TODO ??
-        } else if (object.getBlock() != null) {
-            contentArr.add(new UnsignedInteger(object.getBlock().getEra().getValue())); // Other block's era value
-        } else {
-            throw new IllegalArgumentException("Incomplete LocalRollForward object.");
-        }
-
-        // Add the serialized block
-        byte[] blockBytes;
-        if (object.getByronEbBlock() != null) {
-            blockBytes = ByronEbBlockSerializer.INSTANCE.serialize(object.getByronEbBlock());
-        } else if (object.getByronBlock() != null) {
-            blockBytes = ByronBlockSerializer.INSTANCE.serialize(object.getByronBlock());
-        } else {
-            blockBytes = BlockSerializer.INSTANCE.serialize(object.getBlock());
-        }
-        contentArr.add(new ByteString(blockBytes));
-
-        // Add the serialized Tip
-        contentArr.add(TipSerializer.INSTANCE.serializeDI(object.getTip()));
-
-        return contentArr;
+        throw new UnsupportedOperationException("LocalRollForward is serialized from raw block bytes only");
     }
 }
