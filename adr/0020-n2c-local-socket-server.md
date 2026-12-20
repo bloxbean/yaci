@@ -4,7 +4,7 @@ Date: 2026-12-20
 
 Status: Proposed
 
-Related: design issues (links added when posted)
+Related: design issues [bloxbean/yaci#290](https://github.com/bloxbean/yaci/issues/290) and [bloxbean/yano#432](https://github.com/bloxbean/yano/issues/432).
 
 ## Context
 
