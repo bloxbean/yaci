@@ -73,4 +73,25 @@ class UtxoByTxInQueryTest {
                 .deserializeResult(V23, CborSerializationUtil.deserialize(HexUtil.decodeHexString("8204" + "81" + "a0")));
         assertThat(r.outputs()).isEmpty();
     }
+
+    private String roundTrip(String output) {
+        String result = "8204" + "81" + "a1" + in(H1, 1) + output;
+        UtxoByTxInQueryResult r = new UtxoByTxInQuery(Era.Conway, unsorted())
+                .deserializeResult(V23, CborSerializationUtil.deserialize(HexUtil.decodeHexString(result)));
+        return HexUtil.encodeHexString(r.outputs().get(new TransactionInput(H1, 1)));
+    }
+
+    @Test
+    void keepsUnsortedMapKeysOfTheOutput() {
+        // post-Alonzo output map with keys in order 1, 0 (canonical order would be 0, 1)
+        String output = "a2" + "01" + "1a000f4240" + "00" + "581d60" + "00".repeat(28);
+        assertThat(roundTrip(output)).isEqualTo(output);
+    }
+
+    @Test
+    void keepsIndefiniteLengthArrayInTheOutput() {
+        // legacy output [addr, [coin, {}]] with the value as an indefinite-length array
+        String output = "82" + "581d60" + "00".repeat(28) + "9f" + "1a000f4240" + "a0" + "ff";
+        assertThat(roundTrip(output)).isEqualTo(output);
+    }
 }

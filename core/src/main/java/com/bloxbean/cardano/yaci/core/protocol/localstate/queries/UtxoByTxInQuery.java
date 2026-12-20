@@ -60,7 +60,7 @@ public class UtxoByTxInQuery implements EraQuery<UtxoByTxInQueryResult> {
     @Override
     public UtxoByTxInQueryResult deserializeResult(AcceptVersion protocolVersion, DataItem[] di) {
         // map {[txHash, ix]: output}; shape pinned by golden transcript (plan Task 3/6). Output bytes are
-        // re-serialized from the decoded item, so they are not guaranteed to be the node's original bytes.
+        // re-serialized non-canonically (key order and indefinite lengths kept); integer widths may still differ.
         Map map = (Map) extractResultArray(di[0]).get(0);
         java.util.Map<TransactionInput, byte[]> outputs = new LinkedHashMap<>();
         for (DataItem key : map.getKeys()) {
@@ -68,7 +68,7 @@ public class UtxoByTxInQuery implements EraQuery<UtxoByTxInQueryResult> {
             TransactionInput in = new TransactionInput(
                     HexUtil.encodeHexString(((ByteString) k.get(0)).getBytes()),
                     CborSerializationUtil.toInt(k.get(1)));
-            outputs.put(in, CborSerializationUtil.serialize(map.get(key)));
+            outputs.put(in, CborSerializationUtil.serialize(map.get(key), false));
         }
         return new UtxoByTxInQueryResult(outputs);
     }
