@@ -10,10 +10,11 @@ import lombok.ToString;
 @AllArgsConstructor
 @ToString
 public class MsgRejectTx implements Message {
+    /** Hex of the whole {@code [2, ApplyTxErr]} message, as a client received it. */
     private String reasonCbor;
 
     @Override
-    public byte[] serialize() { //TODO -- Not used as client receives it
+    public byte[] serialize() {
         return LocalTxSubmissionSerializers.MsgRejectTxSerializer.INSTANCE.serialize(this);
     }
 
