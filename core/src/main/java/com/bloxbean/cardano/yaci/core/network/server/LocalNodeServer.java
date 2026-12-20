@@ -4,6 +4,7 @@ import com.bloxbean.cardano.yaci.core.protocol.Agent;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.LocalStateQueryServerAgent;
 import com.bloxbean.cardano.yaci.core.protocol.localtx.LocalTxSubmissionServerAgent;
+import com.bloxbean.cardano.yaci.core.protocol.localtxmonitor.LocalTxMonitorServerAgent;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2CVersionTableConstant;
 import com.bloxbean.cardano.yaci.core.util.OSUtil;
 import io.netty.bootstrap.ServerBootstrap;
@@ -68,7 +69,10 @@ public class LocalNodeServer {
             if (providers.txSubmission() != null) {
                 agents.add(new LocalTxSubmissionServerAgent(providers.txSubmission(), providers.providerExecutor()));
             }
-            // Tasks 8-9 add the LocalChainSync/LocalTxMonitor server agents here
+            if (providers.txMonitor() != null) {
+                agents.add(new LocalTxMonitorServerAgent(providers.txMonitor(), providers.providerExecutor()));
+            }
+            // Task 9 adds the LocalChainSync server agent here
             return agents;
         };
     }

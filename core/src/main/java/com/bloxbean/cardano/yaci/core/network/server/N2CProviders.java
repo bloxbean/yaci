@@ -2,6 +2,7 @@ package com.bloxbean.cardano.yaci.core.network.server;
 
 import com.bloxbean.cardano.yaci.core.protocol.localstate.server.LocalStateProvider;
 import com.bloxbean.cardano.yaci.core.protocol.localtx.server.LocalTxSubmissionProvider;
+import com.bloxbean.cardano.yaci.core.protocol.localtxmonitor.server.LocalTxMonitorProvider;
 import com.bloxbean.cardano.yaci.core.storage.ChainState;
 
 import java.util.concurrent.Executor;

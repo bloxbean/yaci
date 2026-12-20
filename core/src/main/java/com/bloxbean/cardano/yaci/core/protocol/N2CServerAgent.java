@@ -68,6 +68,14 @@ public abstract class N2CServerAgent<L extends AgentListener> extends Agent<L> {
         }
     }
 
+    /**
+     * Runs {@code task} on the connection's event loop, holding the agent's monitor, for a caller that is not itself
+     * on the executor, such as a future's completion callback. Runs inline once the loop is gone.
+     */
+    protected final void postToEventLoop(Runnable task) {
+        onEventLoop(getChannel(), task);
+    }
+
     private void onEventLoop(Channel channel, Runnable task) {
         Runnable locked = () -> {
             synchronized (this) {
