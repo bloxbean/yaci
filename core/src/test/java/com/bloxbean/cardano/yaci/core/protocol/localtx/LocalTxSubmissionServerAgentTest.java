@@ -259,6 +259,22 @@ class LocalTxSubmissionServerAgentTest {
         assertThat(calls.get()).isEqualTo(1);
     }
 
+    @Test
+    void providerExceptionClosesConnection() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        LocalTxSubmissionProvider provider = (eraIndex, tx) -> {
+            calls.incrementAndGet();
+            throw new IllegalStateException("mempool exploded");
+        };
+        SocketChannel connection = rawHandshake(start(provider));
+
+        sendSegment(connection, PROTO, submitTx(6, oddTx()));
+
+        // closed with nothing written: the first read is end-of-stream, not an Accept or Reject segment
+        assertThat(connection.read(ByteBuffer.allocate(1))).as("the server must close the connection").isEqualTo(-1);
+        assertThat(calls.get()).isEqualTo(1);
+    }
+
     // ---- raw socket helpers ----
 
     private SocketChannel rawHandshake(Path socket) throws IOException {

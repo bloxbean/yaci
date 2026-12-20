@@ -1,6 +1,6 @@
 package com.bloxbean.cardano.yaci.core.protocol.localstate;
 
-import com.bloxbean.cardano.yaci.core.protocol.Agent;
+import com.bloxbean.cardano.yaci.core.protocol.N2CServerAgent;
 import com.bloxbean.cardano.yaci.core.protocol.LocalClose;
 import com.bloxbean.cardano.yaci.core.protocol.Message;
 import com.bloxbean.cardano.yaci.core.protocol.State;
@@ -16,14 +16,11 @@ import com.bloxbean.cardano.yaci.core.protocol.localstate.server.QueryResultEnco
 import com.bloxbean.cardano.yaci.core.protocol.localstate.server.ServerQuery;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.server.ServerQueryDecoder;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.server.UnknownQueryException;
-import io.netty.channel.Channel;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.function.Consumer;
-import java.util.function.Supplier;
 
 /**
  * The server (responder) side of the local state query mini-protocol (7), for one node-to-client connection.
@@ -37,14 +34,11 @@ import java.util.function.Supplier;
  * The held snapshot is closed on release, re-acquire and disconnect.
  */
 @Slf4j
-public class LocalStateQueryServerAgent extends Agent<LocalStateQueryListener> {
+public class LocalStateQueryServerAgent extends N2CServerAgent<LocalStateQueryListener> {
     private final LocalStateProvider provider;
-    private final Executor executor;
 
     /** The acquired snapshot; read and written on the event loop only. */
     private LedgerSnapshot snapshot;
-    /** Set once the connection is gone, so a provider call completing afterwards closes what it acquired. */
-    private boolean disconnected;
     /** A query is running on the executor against {@link #snapshot}; event loop only. */
     private boolean queryInFlight;
     /**
@@ -54,9 +48,8 @@ public class LocalStateQueryServerAgent extends Agent<LocalStateQueryListener> {
     private LedgerSnapshot closeAfterQuery;
 
     public LocalStateQueryServerAgent(LocalStateProvider provider, Executor executor) {
-        super(false);
+        super("local state query", executor);
         this.provider = Objects.requireNonNull(provider, "provider");
-        this.executor = Objects.requireNonNull(executor, "executor");
         this.currentState = LocalStateQueryState.Idle;
     }
 
@@ -122,7 +115,7 @@ public class LocalStateQueryServerAgent extends Agent<LocalStateQueryListener> {
 
     private void acquired(AcquireResult result) {
         if (result instanceof AcquireResult.Acquired acquired) {
-            if (disconnected || currentState != LocalStateQueryState.Acquiring) {
+            if (isDisconnected() || currentState != LocalStateQueryState.Acquiring) {
                 closeQuietly(acquired.snapshot());
                 return;
             }
@@ -162,61 +155,6 @@ public class LocalStateQueryServerAgent extends Agent<LocalStateQueryListener> {
     }
 
     /**
-     * Runs {@code work} on the executor, then on the event loop {@code returned} (if any; on success and on failure
-     * alike) followed by {@code then} with the result.
-     */
-    private <T> void offEventLoop(Supplier<T> work, Consumer<T> then, Runnable returned) {
-        Channel channel = getChannel();
-        try {
-            executor.execute(() -> {
-                T result;
-                try {
-                    result = work.get();
-                } catch (RuntimeException | Error e) {
-                    onEventLoop(channel, () -> {
-                        if (returned != null) returned.run();
-                        fail("a local state provider call failed", e);
-                    });
-                    return;
-                }
-                onEventLoop(channel, () -> {
-                    if (returned != null) returned.run();
-                    then.accept(result);
-                });
-            });
-        } catch (RejectedExecutionException e) {
-            if (returned != null) returned.run(); // the work never ran
-            fail("the provider executor rejected the call", e);
-        }
-    }
-
-    private void onEventLoop(Channel channel, Runnable task) {
-        Runnable locked = () -> {
-            synchronized (this) {
-                task.run();
-            }
-        };
-        if (channel == null || channel.eventLoop().isShuttingDown()) {
-            locked.run(); // nothing will be written; still release what the task holds
-            return;
-        }
-        try {
-            channel.eventLoop().execute(locked);
-        } catch (RejectedExecutionException e) {
-            locked.run();
-        }
-    }
-
-    /** Moves the state as the message is sent, then writes it; called on the event loop. */
-    private void reply(Message message) {
-        if (disconnected) {
-            return;
-        }
-        sendRequest(message);
-        writeMessage(getChannel(), message, null);
-    }
-
-    /**
      * Drops the held snapshot and closes it, or, while a query still runs on it, leaves the close to
      * {@link #queryReturned()}. Release and re-acquire cannot arrive mid-query (the client has no agency in Querying:
      * they are violations), so only a disconnect or a reset gets here with a query in flight.
@@ -236,7 +174,7 @@ public class LocalStateQueryServerAgent extends Agent<LocalStateQueryListener> {
 
     private void closeOnExecutor(LedgerSnapshot held) {
         try {
-            executor.execute(() -> closeQuietly(held));
+            executor().execute(() -> closeQuietly(held));
         } catch (RejectedExecutionException e) {
             closeQuietly(held);
         }
@@ -250,27 +188,8 @@ public class LocalStateQueryServerAgent extends Agent<LocalStateQueryListener> {
         }
     }
 
-    private void violation(String what) {
-        log.warn("Local state query protocol violation, closing the connection: {}", what);
-        close("a local state query protocol violation: " + what);
-    }
-
-    private void fail(String what, Throwable cause) {
-        log.error("Closing the connection: {}", what, cause);
-        close(what);
-    }
-
-    private void close(String cause) {
-        Channel channel = getChannel();
-        if (channel != null) {
-            LocalClose.mark(channel, cause);
-            channel.close();
-        }
-    }
-
     @Override
     public synchronized void disconnected() {
-        disconnected = true;
         releaseSnapshot();
         super.disconnected();
     }

@@ -1,7 +1,6 @@
 package com.bloxbean.cardano.yaci.core.protocol.localtx;
 
-import com.bloxbean.cardano.yaci.core.protocol.Agent;
-import com.bloxbean.cardano.yaci.core.protocol.LocalClose;
+import com.bloxbean.cardano.yaci.core.protocol.N2CServerAgent;
 import com.bloxbean.cardano.yaci.core.protocol.Message;
 import com.bloxbean.cardano.yaci.core.protocol.State;
 import com.bloxbean.cardano.yaci.core.protocol.localtx.messages.MsgAcceptTx;
@@ -10,12 +9,10 @@ import com.bloxbean.cardano.yaci.core.protocol.localtx.messages.MsgSubmitTx;
 import com.bloxbean.cardano.yaci.core.protocol.localtx.serializers.LocalTxSubmissionSerializers;
 import com.bloxbean.cardano.yaci.core.protocol.localtx.server.LocalTxSubmissionProvider;
 import com.bloxbean.cardano.yaci.core.protocol.localtx.server.LocalTxSubmissionProvider.SubmitResult;
-import io.netty.channel.Channel;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.Objects;
 import java.util.concurrent.Executor;
-import java.util.concurrent.RejectedExecutionException;
 
 /**
  * The server (responder) side of the local tx submission mini-protocol (6), for one node-to-client connection.
@@ -30,17 +27,12 @@ import java.util.concurrent.RejectedExecutionException;
  * arrives after the connection is gone is dropped.
  */
 @Slf4j
-public class LocalTxSubmissionServerAgent extends Agent<LocalTxSubmissionListener> {
+public class LocalTxSubmissionServerAgent extends N2CServerAgent<LocalTxSubmissionListener> {
     private final LocalTxSubmissionProvider provider;
-    private final Executor executor;
-
-    /** Set once the connection is gone, so a provider answer completing afterwards writes nothing. */
-    private boolean disconnected;
 
     public LocalTxSubmissionServerAgent(LocalTxSubmissionProvider provider, Executor executor) {
-        super(false);
+        super("local tx submission", executor);
         this.provider = Objects.requireNonNull(provider, "provider");
-        this.executor = Objects.requireNonNull(executor, "executor");
         this.currentState = LocalTxSubmissionState.Idle;
     }
 
@@ -85,23 +77,9 @@ public class LocalTxSubmissionServerAgent extends Agent<LocalTxSubmissionListene
     }
 
     private void submit(MsgSubmitTx message) {
-        Channel channel = getChannel();
         int eraIndex = message.getEraIndex();
         byte[] tx = message.getTxnBytes();
-        try {
-            executor.execute(() -> {
-                SubmitResult result;
-                try {
-                    result = provider.submit(eraIndex, tx);
-                } catch (RuntimeException | Error e) {
-                    onEventLoop(channel, () -> fail("a local tx submission provider call failed", e));
-                    return;
-                }
-                onEventLoop(channel, () -> answer(result));
-            });
-        } catch (RejectedExecutionException e) {
-            fail("the provider executor rejected the call", e);
-        }
+        offEventLoop(() -> provider.submit(eraIndex, tx), this::answer, null);
     }
 
     /** Called on the event loop. */
@@ -114,56 +92,6 @@ public class LocalTxSubmissionServerAgent extends Agent<LocalTxSubmissionListene
         } else {
             fail("the provider returned no submit result", null);
         }
-    }
-
-    private void onEventLoop(Channel channel, Runnable task) {
-        Runnable locked = () -> {
-            synchronized (this) {
-                task.run();
-            }
-        };
-        if (channel == null || channel.eventLoop().isShuttingDown()) {
-            locked.run(); // nothing will be written
-            return;
-        }
-        try {
-            channel.eventLoop().execute(locked);
-        } catch (RejectedExecutionException e) {
-            locked.run();
-        }
-    }
-
-    /** Moves the state as the message is sent, then writes it; called on the event loop. */
-    private void reply(Message message) {
-        if (disconnected) {
-            return;
-        }
-        sendRequest(message);
-        writeMessage(getChannel(), message, null);
-    }
-
-    private void violation(String what) {
-        log.warn("Local tx submission protocol violation, closing the connection: {}", what);
-        close("a local tx submission protocol violation: " + what);
-    }
-
-    private void fail(String what, Throwable cause) {
-        log.error("Closing the connection: {}", what, cause);
-        close(what);
-    }
-
-    private void close(String cause) {
-        Channel channel = getChannel();
-        if (channel != null) {
-            LocalClose.mark(channel, cause);
-            channel.close();
-        }
-    }
-
-    @Override
-    public synchronized void disconnected() {
-        disconnected = true;
-        super.disconnected();
     }
 
     @Override
