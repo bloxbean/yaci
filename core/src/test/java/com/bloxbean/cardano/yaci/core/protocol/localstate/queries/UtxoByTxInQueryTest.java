@@ -1,0 +1,76 @@
+package com.bloxbean.cardano.yaci.core.protocol.localstate.queries;
+
+import co.nstant.in.cbor.model.DataItem;
+import com.bloxbean.cardano.client.transaction.spec.TransactionInput;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.N2CVersionData;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2CVersionTableConstant;
+import com.bloxbean.cardano.yaci.core.protocol.localstate.api.Era;
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
+import com.bloxbean.cardano.yaci.core.util.HexUtil;
+import org.junit.jupiter.api.Test;
+
+import java.util.LinkedHashSet;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class UtxoByTxInQueryTest {
+    private static final AcceptVersion V23 =
+            new AcceptVersion(N2CVersionTableConstant.PROTOCOL_V23, new N2CVersionData(1, false));
+    private static final AcceptVersion V16 =
+            new AcceptVersion(N2CVersionTableConstant.PROTOCOL_V16, new N2CVersionData(1, false));
+    private static final String H1 = "11".repeat(32);
+    private static final String H2 = "22".repeat(32);
+
+    private static Set<TransactionInput> unsorted() {
+        Set<TransactionInput> s = new LinkedHashSet<>();
+        s.add(new TransactionInput(H2, 0));
+        s.add(new TransactionInput(H1, 5));
+        s.add(new TransactionInput(H1, 1));
+        return s;
+    }
+
+    private static String in(String hash, int ix) {
+        return "82" + "5820" + hash + String.format("%02x", ix);
+    }
+
+    @Test
+    void encodesSortedInputSet() {
+        // [0, [0, [6, [15, 258([ [H1,1], [H1,5], [H2,0] ])]]]]
+        String expected = "82" + "00" + "82" + "00" + "82" + "06" + "82" + "0f"
+                + "d90102" + "83" + in(H1, 1) + in(H1, 5) + in(H2, 0);
+
+        DataItem di = new UtxoByTxInQuery(Era.Conway, unsorted()).serialize(V23);
+
+        assertThat(HexUtil.encodeHexString(CborSerializationUtil.serialize(di))).isEqualTo(expected);
+    }
+
+    @Test
+    void omitsTagBeforeV17() {
+        DataItem di = new UtxoByTxInQuery(Era.Conway, unsorted()).serialize(V16);
+        assertThat(HexUtil.encodeHexString(CborSerializationUtil.serialize(di)))
+                .contains("0f" + "83" + in(H1, 1));
+    }
+
+    @Test
+    void decodesOutputsKeepingRawCbor() {
+        String output = "a2" + "00" + "581d60" + "00".repeat(28) + "01" + "1a000f4240";
+        // [4, [ {[H1,1]: output} ]]
+        String result = "8204" + "81" + "a1" + in(H1, 1) + output;
+
+        UtxoByTxInQueryResult r = new UtxoByTxInQuery(Era.Conway, unsorted())
+                .deserializeResult(V23, CborSerializationUtil.deserialize(HexUtil.decodeHexString(result)));
+
+        assertThat(r.outputs()).hasSize(1);
+        byte[] bytes = r.outputs().get(new TransactionInput(H1, 1));
+        assertThat(HexUtil.encodeHexString(bytes)).isEqualTo(output);
+    }
+
+    @Test
+    void decodesEmptyMap() {
+        UtxoByTxInQueryResult r = new UtxoByTxInQuery(Era.Conway, Set.of())
+                .deserializeResult(V23, CborSerializationUtil.deserialize(HexUtil.decodeHexString("8204" + "81" + "a0")));
+        assertThat(r.outputs()).isEmpty();
+    }
+}
