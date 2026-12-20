@@ -54,46 +54,58 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
     }
 
     private Message prepareConfirmMessage() {
-        var versionDataMap = proposedVersions.getVersionTable().getVersionDataMap();
+        var proposed = proposedVersions.getVersionTable().getVersionDataMap();
+        var supported = versionTable.getVersionDataMap();
 
-        List<Long> supportedProtocolVersions = new ArrayList<>();
-        for (var entry : versionDataMap.entrySet()) {
-            long proposedVersion = entry.getKey();
-            if (versionTable.getVersionDataMap().containsKey(proposedVersion) &&
-                versionTable.getVersionDataMap().get(proposedVersion).getNetworkMagic() ==
-                entry.getValue().getNetworkMagic()) {
-                supportedProtocolVersions.add(proposedVersion);
-            }
+        // Versions both sides know, with version data of the same kind (N2N, N2C, or pre-V15 N2C).
+        // N2N keeps its behaviour: a proposal for another network is not a common version. N2C is refused
+        // with its reason below, so the client learns the network is the problem.
+        List<Long> commonVersions = new ArrayList<>();
+        for (var entry : proposed.entrySet()) {
+            VersionData ours = supported.get(entry.getKey());
+            if (ours == null || ours.getClass() != entry.getValue().getClass())
+                continue;
+            if (ours instanceof N2NVersionData && ours.getNetworkMagic() != entry.getValue().getNetworkMagic())
+                continue;
+            commonVersions.add(entry.getKey());
         }
 
-        if (supportedProtocolVersions.size() > 0) {
-            supportedProtocolVersions.sort(Long::compareTo);
-            long highestVersion = supportedProtocolVersions.get(supportedProtocolVersions.size() - 1);
+        if (commonVersions.isEmpty()) {
+            var versions = proposed.keySet().stream().collect(Collectors.toList());
+            return new Refuse(new ReasonVersionMismatch(versions));
+        }
 
-            N2NVersionData requestedVersionData = (N2NVersionData) versionDataMap.get(highestVersion);
-            N2NVersionData supportedVersionData = (N2NVersionData) versionTable.getVersionDataMap().get(highestVersion);
+        commonVersions.sort(Long::compareTo);
+        long highestVersion = commonVersions.get(commonVersions.size() - 1);
+        VersionData requested = proposed.get(highestVersion);
+        VersionData ours = supported.get(highestVersion);
 
+        if (requested.getNetworkMagic() != ours.getNetworkMagic()) {
+            return new Refuse(new ReasonRefused(highestVersion, "Network magic mismatch: proposed "
+                    + requested.getNetworkMagic() + ", this node serves network magic " + ours.getNetworkMagic()));
+        }
+
+        if (requested instanceof N2NVersionData requestedN2N) {
+            N2NVersionData supportedN2N = (N2NVersionData) ours;
             var acceptedVersionData = new N2NVersionData(
-                    requestedVersionData.getNetworkMagic(),
-                    requestedVersionData.getInitiatorOnlyDiffusionMode(),
-                    negotiatedPeerSharing(requestedVersionData, supportedVersionData),
-                    Boolean.TRUE.equals(requestedVersionData.getQuery())
-                            && Boolean.TRUE.equals(supportedVersionData.getQuery()));
+                    requestedN2N.getNetworkMagic(),
+                    requestedN2N.getInitiatorOnlyDiffusionMode(),
+                    negotiatedPeerSharing(requestedN2N, supportedN2N),
+                    Boolean.TRUE.equals(requestedN2N.getQuery())
+                            && Boolean.TRUE.equals(supportedN2N.getQuery()));
 
             // Accept the highest version
-            var acceptVersion = new AcceptVersion(highestVersion, acceptedVersionData);
-            System.out.println("Accept Version constructed !!!");
-            return acceptVersion;
+            return new AcceptVersion(highestVersion, acceptedVersionData);
+        } else if (requested instanceof N2CVersionData requestedN2C) {
+            if (requestedN2C.isQuery())
+                return new MsgQueryReply(versionTable);
+
+            return new AcceptVersion(highestVersion,
+                    new N2CVersionData(requestedN2C.getNetworkMagic(), false));
         } else {
-            var versions = proposedVersions.getVersionTable().getVersionDataMap().keySet()
-                    .stream().collect(Collectors.toList());
-
-            Reason reason = new ReasonVersionMismatch(versions);
-            Refuse refuse = new Refuse(reason);
-
-            return refuse;
+            // pre-V15 N2C: the version data is the network magic alone
+            return new AcceptVersion(highestVersion, new OldN2CVersionData(requested.getNetworkMagic()));
         }
-
     }
 
     private int negotiatedPeerSharing(N2NVersionData requestedVersionData, N2NVersionData supportedVersionData) {
