@@ -1,6 +1,5 @@
 package com.bloxbean.cardano.yaci.core.network.server.handlers;
 
-import com.bloxbean.cardano.yaci.core.network.server.NodeServer;
 import com.bloxbean.cardano.yaci.core.network.server.NodeServerSession;
 import com.bloxbean.cardano.yaci.core.protocol.Agent;
 import com.bloxbean.cardano.yaci.core.protocol.Message;
@@ -120,8 +119,7 @@ public class MiniProtoServerInboundHandler extends SimpleChannelInboundHandler<S
             agent.disconnected();
         }
 
-        // Remove session from NodeServer when client disconnects
-        session.close();
-        NodeServer.removeSession(ctx.channel());
+        // Close the session and release it from whatever tracks it when the client disconnects
+        session.channelClosed(ctx.channel());
     }
 }

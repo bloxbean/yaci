@@ -1,0 +1,21 @@
+package com.bloxbean.cardano.yaci.core.network.server;
+
+import com.bloxbean.cardano.yaci.core.storage.ChainState;
+
+import java.util.concurrent.Executor;
+
+/**
+ * What a {@link LocalNodeServer} serves node-to-client queries from.
+ *
+ * @param chain            the chain the local chain-sync mini-protocol serves
+ * @param state            answers local state queries
+ * @param txSubmission     accepts transactions submitted over the local socket
+ * @param txMonitor        answers local tx-monitor requests
+ * @param providerExecutor runs provider calls, so a slow provider never blocks a connection's event loop
+ */
+public record N2CProviders(ChainState chain,
+                           LocalStateProvider state,
+                           LocalTxSubmissionProvider txSubmission,
+                           LocalTxMonitorProvider txMonitor,
+                           Executor providerExecutor) {
+}

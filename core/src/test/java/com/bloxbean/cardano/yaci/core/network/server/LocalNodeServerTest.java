@@ -1,0 +1,282 @@
+package com.bloxbean.cardano.yaci.core.network.server;
+
+import com.bloxbean.cardano.yaci.core.network.NodeClientConfig;
+import com.bloxbean.cardano.yaci.core.network.UnixSocketNodeClient;
+import com.bloxbean.cardano.yaci.core.protocol.Agent;
+import com.bloxbean.cardano.yaci.core.protocol.AgentListener;
+import com.bloxbean.cardano.yaci.core.protocol.Message;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgent;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgentListener;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.*;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2CVersionTableConstant;
+import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.timeout.IdleStateHandler;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.net.StandardProtocolFamily;
+import java.net.UnixDomainSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+// the raw clients block on read; a server that never closes must fail a test, not hang the build
+@Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+class LocalNodeServerTest {
+    private static final long MAGIC = 2;
+
+    @TempDir
+    Path dir;
+
+    private final List<LocalNodeServer> servers = new ArrayList<>();
+    private final List<UnixSocketNodeClient> clients = new ArrayList<>();
+    private final List<SocketChannel> raw = new ArrayList<>();
+
+    @AfterEach
+    void cleanUp() throws IOException {
+        for (SocketChannel c : raw) c.close();
+        clients.forEach(UnixSocketNodeClient::shutdown);
+        servers.forEach(LocalNodeServer::shutdown);
+    }
+
+    /** An agent that records the version it is told about. Never exchanges messages. */
+    static class ProbeAgent extends Agent<AgentListener> {
+        ProbeAgent() {
+            super(false);
+        }
+
+        @Override
+        public int getProtocolId() {
+            return 7;
+        }
+
+        @Override
+        public boolean isDone() {
+            return false;
+        }
+
+        @Override
+        protected Message buildNextMessage() {
+            return null;
+        }
+
+        @Override
+        protected void processResponse(Message message) {
+        }
+    }
+
+    private LocalNodeServer server(Path socket, ProbeAgent... probes) {
+        LocalNodeServer server = new LocalNodeServer(socket, MAGIC, () -> List.<Agent<?>>of(probes));
+        servers.add(server);
+        return server;
+    }
+
+    private UnixSocketNodeClient client(Path socket, CountDownLatch ok, HandshakeAgent handshake) {
+        handshake.addListener(new HandshakeAgentListener() {
+            @Override
+            public void handshakeOk() {
+                ok.countDown();
+            }
+        });
+        UnixSocketNodeClient client = new UnixSocketNodeClient(socket.toString(),
+                NodeClientConfig.builder().autoReconnect(false).build(), handshake);
+        clients.add(client);
+        return client;
+    }
+
+    private SocketChannel rawConnect(Path socket) throws IOException {
+        SocketChannel channel = SocketChannel.open(UnixDomainSocketAddress.of(socket));
+        raw.add(channel);
+        return channel;
+    }
+
+    private static void sendHandshake(SocketChannel channel, VersionTable table) throws IOException {
+        byte[] payload = new ProposedVersions(table).serialize();
+        ByteBuffer buf = ByteBuffer.allocate(8 + payload.length);
+        buf.putInt(0).putShort((short) 0).putShort((short) payload.length).put(payload).flip();
+        while (buf.hasRemaining()) channel.write(buf);
+    }
+
+    private static ByteBuffer readFully(SocketChannel channel, int n) throws IOException {
+        ByteBuffer buf = ByteBuffer.allocate(n);
+        while (buf.hasRemaining()) {
+            if (channel.read(buf) < 0) throw new IOException("closed before " + n + " bytes were read");
+        }
+        return buf.flip();
+    }
+
+    /** Reads one mux segment; returns its payload. */
+    private static byte[] readSegment(SocketChannel channel) throws IOException {
+        ByteBuffer header = readFully(channel, 8);
+        header.getInt();
+        header.getShort();
+        int length = header.getShort() & 0xFFFF;
+        byte[] payload = new byte[length];
+        readFully(channel, length).get(payload);
+        return payload;
+    }
+
+    private static void await(BooleanSupplier condition, String what) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) fail("timed out waiting for " + what);
+            Thread.sleep(20);
+        }
+    }
+
+    @Test
+    void handshakeOverUnixSocket() throws Exception {
+        Path socket = dir.resolve("n2c.sock");
+        server(socket).start();
+
+        CountDownLatch ok = new CountDownLatch(1);
+        HandshakeAgent handshake = new HandshakeAgent(N2CVersionTableConstant.v17ToV23(MAGIC));
+        client(socket, ok, handshake).start();
+
+        assertTrue(ok.await(10, TimeUnit.SECONDS), "handshakeOk did not fire");
+        assertEquals(N2CVersionTableConstant.PROTOCOL_V23, handshake.getProtocolVersion().getVersionNumber());
+    }
+
+    @Test
+    void agentsReceiveNegotiatedVersion() throws Exception {
+        Path socket = dir.resolve("n2c.sock");
+        ProbeAgent probe = new ProbeAgent();
+        server(socket, probe).start();
+
+        CountDownLatch ok = new CountDownLatch(1);
+        client(socket, ok, new HandshakeAgent(N2CVersionTableConstant.v17ToV23(MAGIC))).start();
+        assertTrue(ok.await(10, TimeUnit.SECONDS));
+
+        await(() -> probe.getProtocolVersion() != null, "the probe agent to hear the version");
+        assertEquals(32791, probe.getProtocolVersion().getVersionNumber());
+    }
+
+    @Test
+    void idleConnectionStaysOpen() {
+        // The N2N 10-minute idle disconnect must not apply to a local socket: Ogmios holds its connection idle.
+        // Netty's IdleStateHandler reads the system clock, so an EmbeddedChannel cannot age it; assert instead that
+        // the N2C session installs no IdleStateHandler (and that the N2N flag still does).
+        EmbeddedChannel n2c = new EmbeddedChannel();
+        EmbeddedChannel withIdle = new EmbeddedChannel();
+        try {
+            new NodeServerSession(n2c, N2CVersionTableConstant.v17ToV23(MAGIC), List.of(), false, ch -> {
+            });
+            assertNull(n2c.pipeline().get(IdleStateHandler.class));
+
+            new NodeServerSession(withIdle, N2CVersionTableConstant.v17ToV23(MAGIC), List.of(), true, ch -> {
+            });
+            assertNotNull(withIdle.pipeline().get(IdleStateHandler.class));
+        } finally {
+            n2c.finishAndReleaseAll();
+            withIdle.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void staleSocketFileIsReplaced() throws Exception {
+        Path socket = dir.resolve("n2c.sock");
+        try (ServerSocketChannel stale = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
+            stale.bind(UnixDomainSocketAddress.of(socket));
+        }
+        assertTrue(Files.exists(socket), "precondition: a dropped server leaves its socket file behind");
+
+        server(socket).start();
+
+        CountDownLatch ok = new CountDownLatch(1);
+        client(socket, ok, new HandshakeAgent(N2CVersionTableConstant.v17ToV23(MAGIC))).start();
+        assertTrue(ok.await(10, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void refusesToDeleteRegularFile() throws Exception {
+        Path file = dir.resolve("precious.txt");
+        Files.writeString(file, "do not delete");
+
+        IllegalStateException e = assertThrows(IllegalStateException.class, () -> server(file).start());
+
+        assertTrue(e.getMessage().contains(file.toString()), e.getMessage());
+        assertEquals("do not delete", Files.readString(file));
+    }
+
+    @Test
+    void refusesToReplaceSocketOfLiveServer() throws Exception {
+        Path socket = dir.resolve("n2c.sock");
+        server(socket).start();
+
+        IllegalStateException e = assertThrows(IllegalStateException.class, () -> server(socket).start());
+
+        assertTrue(e.getMessage().contains(socket.toString()), e.getMessage());
+        // the first server still answers
+        CountDownLatch ok = new CountDownLatch(1);
+        client(socket, ok, new HandshakeAgent(N2CVersionTableConstant.v17ToV23(MAGIC))).start();
+        assertTrue(ok.await(10, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void shutdownUnlinksSocket() throws Exception {
+        Path socket = dir.resolve("n2c.sock");
+        LocalNodeServer server = server(socket);
+        server.start();
+        SocketChannel connection = rawConnect(socket);
+        await(() -> server.activeConnections() == 1, "the connection to be counted");
+
+        server.shutdown();
+
+        assertFalse(Files.exists(socket));
+        assertEquals(0, server.activeConnections());
+        assertEquals(-1, connection.read(ByteBuffer.allocate(1)), "the server must close its connections");
+    }
+
+    @Test
+    void twoServersInOneJvmAreIndependent() throws Exception {
+        Path socketA = dir.resolve("a.sock");
+        Path socketB = dir.resolve("b.sock");
+        LocalNodeServer a = server(socketA);
+        LocalNodeServer b = server(socketB);
+        a.start();
+        b.start();
+        SocketChannel toA = rawConnect(socketA);
+        SocketChannel toB = rawConnect(socketB);
+        await(() -> a.activeConnections() == 1 && b.activeConnections() == 1, "both connections");
+
+        a.shutdown();
+
+        assertEquals(-1, toA.read(ByteBuffer.allocate(1)));
+        assertEquals(1, b.activeConnections());
+        // B's connection is still served: it answers a handshake
+        sendHandshake(toB, N2CVersionTableConstant.v17ToV23(MAGIC));
+        byte[] reply = readSegment(toB);
+        assertTrue(reply.length > 0);
+        assertTrue(Files.exists(socketB));
+    }
+
+    @Test
+    void queryOnlyHandshakeClosesConnection() throws Exception {
+        Path socket = dir.resolve("n2c.sock");
+        LocalNodeServer server = server(socket);
+        server.start();
+        SocketChannel connection = rawConnect(socket);
+
+        sendHandshake(connection, new VersionTable(Map.of(
+                N2CVersionTableConstant.PROTOCOL_V23, new N2CVersionData(MAGIC, true))));
+
+        byte[] reply = readSegment(connection);
+        assertEquals(0x82, reply[0] & 0xFF, "MsgQueryReply is a two-element array");
+        assertEquals(3, reply[1], "MsgQueryReply has tag 3");
+        assertEquals(-1, connection.read(ByteBuffer.allocate(1)), "the server must close after a query reply");
+        await(() -> server.activeConnections() == 0, "the session to be released");
+    }
+}
