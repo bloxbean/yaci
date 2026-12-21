@@ -4,6 +4,8 @@ import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.DataItem;
 import com.bloxbean.cardano.client.transaction.spec.TransactionInput;
 import com.bloxbean.cardano.yaci.core.model.ProtocolParamUpdate;
+import com.bloxbean.cardano.yaci.core.n2c.golden.GoldenProviders;
+import com.bloxbean.cardano.yaci.core.n2c.golden.GoldenProviders.GoldenSnapshot;
 import com.bloxbean.cardano.yaci.core.n2c.golden.N2cTranscript;
 import com.bloxbean.cardano.yaci.core.network.server.LocalNodeServer;
 import com.bloxbean.cardano.yaci.core.network.server.N2CProviders;
@@ -43,6 +45,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import static com.bloxbean.cardano.yaci.core.n2c.golden.GoldenProviders.*;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -53,15 +56,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class ServerQueryCodecGoldenTest {
-    private static final N2cTranscript T = N2cTranscript.load("/n2c/golden/node-11.0.1-preview/transcript.jsonl");
-    private static final int LSQ = 7;
-    private static final long MAGIC = 2;
-    /** The version the node accepted on every recorded connection. */
-    private static final AcceptVersion V23 =
-            new AcceptVersion(N2CVersionTableConstant.PROTOCOL_V23, new N2CVersionData(MAGIC, false));
-
-    /** The connections that carry a whole acquire, queries, release cycle (README's table). */
-    private static final List<Integer> LSQ_REQUEST_CONNS = List.of(3, 5, 7, 9, 11, 12);
+    private static final N2cTranscript T = GoldenProviders.transcript();
 
     @TempDir
     Path dir;
@@ -77,15 +72,6 @@ class ServerQueryCodecGoldenTest {
     }
 
     // ---- the recorded queries ----
-
-    private static boolean isQuery(byte[] message) {
-        return message.length >= 2 && (message[0] & 0xFF) == 0x82 && message[1] == 0x03;
-    }
-
-    private static DataItem queryOf(byte[] msgQuery) {
-        MsgQuery q = (MsgQuery) LocalStateQueryState.Acquired.handleInbound(msgQuery);
-        return ((RawQuery) q.getQuery()).getQuery();
-    }
 
     /** Every recorded query exchange: (conn, request, response). */
     private record Recorded(int conn, byte[] request, byte[] response) {
@@ -133,40 +119,6 @@ class ServerQueryCodecGoldenTest {
     }
 
     // ---- results: decode with the client, re-encode, compare bytes ----
-
-    /** The client query that reads the answer to {@code q}. */
-    private static Query<?> clientQuery(ServerQuery q) {
-        return switch (q) {
-            case ServerQuery.SystemStart x -> new SystemStartQuery();
-            case ServerQuery.ChainBlockNo x -> new BlockHeightQuery();
-            case ServerQuery.ChainPoint x -> new ChainPointQuery();
-            case ServerQuery.CurrentEra x -> new CurrentEraQuery();
-            case ServerQuery.Interpreter x -> new InterpreterQuery();
-            case ServerQuery.LedgerTip x -> new LedgerTipQuery(x.era());
-            case ServerQuery.CurrentPParams x -> new CurrentProtocolParamsQuery(x.era());
-            case ServerQuery.UtxoByTxIn x -> new UtxoByTxInQuery(x.era(), x.inputs());
-            case ServerQuery.UtxoByAddress x -> throw new IllegalStateException("not recorded");
-        };
-    }
-
-    /** Puts the value a client decoder read from a recorded result into the snapshot that answers it. */
-    private static void feed(GoldenSnapshot s, QueryResult result) {
-        switch (result) {
-            case SystemStartResult r -> s.systemStart = r;
-            case CurrentEraQueryResult r -> s.era = r.era();
-            case InterpreterQueryResult r -> s.interpreter = r.eras();
-            case ChainPointQueryResult r -> s.point = r.getChainPoint();
-            case LedgerTipQueryResult r -> s.point = r.point();
-            case CurrentProtocolParamQueryResult r -> s.pparams = r.getProtocolParams();
-            case UtxoByTxInQueryResult r -> s.utxos.putAll(r.outputs());
-            case BlockHeightQueryResult r -> s.blockNo = OptionalLong.of(r.getBlockHeight());
-            default -> throw new IllegalStateException("unexpected result " + result);
-        }
-    }
-
-    private static QueryResult decodeRecorded(ServerQuery q, byte[] response) {
-        return clientQuery(q).deserializeResult(V23, CborSerializationUtil.deserialize(response));
-    }
 
     @Test
     void reencodesEveryNodeResult() throws Exception {
@@ -283,17 +235,6 @@ class ServerQueryCodecGoldenTest {
 
     // ---- whole recorded connections through the server ----
 
-    /** A snapshot answering whatever one recorded connection's results said. */
-    private static GoldenSnapshot snapshotFor(int conn) throws Exception {
-        GoldenSnapshot s = new GoldenSnapshot();
-        for (N2cTranscript.Exchange e : T.exchanges(conn, LSQ)) {
-            if (!isQuery(e.request())) continue;
-            ServerQuery q = ServerQueryDecoder.decode(queryOf(e.request()), V23);
-            feed(s, decodeRecorded(q, e.response()));
-        }
-        return s;
-    }
-
     @Test
     void recordedConnectionsReplayByteForByte() throws Exception {
         for (int conn : LSQ_REQUEST_CONNS) {
@@ -369,76 +310,5 @@ class ServerQueryCodecGoldenTest {
         byte[] r = Arrays.copyOf(a, a.length + b.length);
         System.arraycopy(b, 0, r, a.length, b.length);
         return r;
-    }
-
-    /** A snapshot whose answers are set from recorded results. */
-    static final class GoldenSnapshot implements LedgerSnapshot {
-        Point point = Point.ORIGIN;
-        OptionalLong blockNo = OptionalLong.empty();
-        SystemStartResult systemStart;
-        Era era = Era.Conway;
-        List<EraSummary> interpreter = List.of();
-        ProtocolParamUpdate pparams;
-        final Map<TransactionInput, byte[]> utxos = new LinkedHashMap<>();
-
-        GoldenSnapshot copy() {
-            GoldenSnapshot c = new GoldenSnapshot();
-            c.point = point;
-            c.blockNo = blockNo;
-            c.systemStart = systemStart;
-            c.era = era;
-            c.interpreter = interpreter;
-            c.pparams = pparams;
-            c.utxos.putAll(utxos);
-            return c;
-        }
-
-        @Override
-        public Point point() {
-            return point;
-        }
-
-        @Override
-        public OptionalLong blockNo() {
-            return blockNo;
-        }
-
-        @Override
-        public SystemStartResult systemStart() {
-            return systemStart;
-        }
-
-        @Override
-        public Era currentEra() {
-            return era;
-        }
-
-        @Override
-        public List<EraSummary> interpreter() {
-            return interpreter;
-        }
-
-        @Override
-        public ProtocolParamUpdate currentPParams() {
-            return pparams;
-        }
-
-        @Override
-        public Map<TransactionInput, byte[]> utxoByTxIn(Set<TransactionInput> in) {
-            Map<TransactionInput, byte[]> found = new LinkedHashMap<>();
-            utxos.forEach((k, v) -> {
-                if (in.contains(k)) found.put(k, v);
-            });
-            return found;
-        }
-
-        @Override
-        public Map<TransactionInput, byte[]> utxoByAddress(Set<byte[]> addrs) {
-            return Map.of();
-        }
-
-        @Override
-        public void close() {
-        }
     }
 }

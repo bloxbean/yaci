@@ -4,6 +4,8 @@ import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.UnsignedInteger;
 import com.bloxbean.cardano.client.common.cbor.CborSpan;
 import com.bloxbean.cardano.client.exception.CborRuntimeException;
+import com.bloxbean.cardano.yaci.core.n2c.golden.GoldenProviders;
+import com.bloxbean.cardano.yaci.core.n2c.golden.GoldenProviders.RecordedChain;
 import com.bloxbean.cardano.yaci.core.n2c.golden.N2cTranscript;
 import com.bloxbean.cardano.yaci.core.network.server.LocalNodeServer;
 import com.bloxbean.cardano.yaci.core.network.server.N2CProviders;
@@ -49,6 +51,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import static com.bloxbean.cardano.yaci.core.n2c.golden.GoldenProviders.rollForwardTip;
+import static com.bloxbean.cardano.yaci.core.n2c.golden.GoldenProviders.storedForm;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Raw sockets against a {@link LocalNodeServer} serving a stub {@link ChainState} over local chain sync. */
@@ -115,19 +119,9 @@ class LocalChainSyncServerAgentTest {
     void rollForwardBytesMatchNode() throws Exception {
         List<N2cTranscript.Exchange> exchanges = TRANSCRIPT.exchanges(19, PROTO);
         assertThat(exchanges).hasSize(6);
-        RecordedChain chain = new RecordedChain();
-        // The points FindIntersect offered, and the tip every reply reports
-        Tip tip = IntersectFoundSerializer.INSTANCE.deserialize(exchanges.get(0).response()).getTip();
-        chain.put(FindIntersectSerializer.INSTANCE.deserialize(exchanges.get(1).request()).getPoints()[0], null, 0);
-        Point behind = FindIntersectSerializer.INSTANCE.deserialize(exchanges.get(2).request()).getPoints()[0];
-        chain.put(behind, null, 0);
-        // The two blocks rolled forward, stored as block-fetch would have stored them
-        for (int i = 4; i <= 5; i++) {
-            byte[] stored = storedForm(exchanges.get(i).response());
-            chain.put(new Point(headerSlot(stored), syntheticHash(i)), stored, 0);
-        }
-        chain.put(tip.getPoint(), null, tip.getBlock());
-        chain.setTip(tip);
+        // The points FindIntersect offered, the tip every reply reports, and the two blocks rolled forward, stored
+        // as block-fetch would have stored them
+        RecordedChain chain = GoldenProviders.driverChain();
 
         SocketChannel connection = rawHandshake(socketOf(server(chain)));
         for (int i = 0; i < exchanges.size(); i++) {
@@ -365,34 +359,6 @@ class LocalChainSyncServerAgentTest {
      * MsgBlock carries, so it is put in a MsgBlock {@code [4, item]} and read back the way {@code BlockfetchAgent}
      * gets the bytes it hands on to be stored.
      */
-    private static byte[] storedForm(byte[] rollForward) {
-        int end = CborSpan.skip(rollForward, 2, rollForward.length);
-        ByteArrayOutputStream msgBlock = new ByteArrayOutputStream();
-        msgBlock.write(0x82);
-        msgBlock.write(0x04);
-        msgBlock.write(rollForward, 2, end - 2);
-        return MsgBlockSerializer.INSTANCE.deserialize(msgBlock.toByteArray()).getBytes();
-    }
-
-    private static Tip rollForwardTip(byte[] rollForward) {
-        int end = CborSpan.skip(rollForward, 2, rollForward.length);
-        return TipSerializer.INSTANCE.deserializeDI(CborSerializationUtil.deserializeOne(
-                Arrays.copyOfRange(rollForward, end, rollForward.length)));
-    }
-
-    /** The slot in a stored post-Byron block {@code [era, [[header body [blockNo, slot, ...], sig], ...]]}. */
-    private static long headerSlot(byte[] stored) {
-        Array block = (Array) ((Array) CborSerializationUtil.deserializeOne(stored)).getDataItems().get(1);
-        Array header = (Array) block.getDataItems().get(0);
-        Array body = (Array) header.getDataItems().get(0);
-        return ((UnsignedInteger) body.getDataItems().get(1)).getValue().longValueExact();
-    }
-
-    /** A block's hash never goes on the wire in a RollForward, so the stub may name it freely. */
-    private static String syntheticHash(int i) {
-        return String.format("%064x", i);
-    }
-
     /** One whole message, joined from as many segments as it takes. */
     private static byte[] readMessage(SocketChannel channel) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream();
@@ -556,65 +522,6 @@ class LocalChainSyncServerAgentTest {
             return findNextBlock(Point.ORIGIN);
         }
 
-        @Override public void storeBlock(byte[] blockHash, Long blockNumber, Long slot, byte[] block) { }
-        @Override public void storeBlockHeader(byte[] blockHash, Long blockNumber, Long slot, byte[] blockHeader) { }
-        @Override public byte[] getBlockHeader(byte[] blockHash) { return null; }
-        @Override public byte[] getBlockByNumber(Long blockNumber) { return null; }
-        @Override public byte[] getBlockHeaderByNumber(Long blockNumber) { return null; }
-        @Override public Point findNextBlockHeader(Point currentPoint) { return null; }
-        @Override public List<Point> findBlocksInRange(Point from, Point to) { return List.of(); }
-        @Override public Point findLastPointAfterNBlocks(Point from, long batchSize) { return null; }
-        @Override public Long getBlockNumberBySlot(Long slot) { return null; }
-        @Override public Long getSlotByBlockNumber(Long blockNumber) { return null; }
-    }
-
-    /** Points taken from a recording; a point stored with null bytes is on the chain but has no body here. */
-    private static class RecordedChain implements ChainState {
-        private record Entry(Point point, byte[] stored, long number) {
-        }
-
-        private final ConcurrentSkipListMap<Long, Entry> bySlot = new ConcurrentSkipListMap<>();
-        private final Map<String, Entry> byHash = new ConcurrentHashMap<>();
-        private volatile ChainTip tip;
-
-        void put(Point point, byte[] stored, long number) {
-            Entry entry = new Entry(point, stored, number);
-            bySlot.put(point.getSlot(), entry);
-            byHash.put(point.getHash(), entry);
-        }
-
-        void setTip(Tip t) {
-            tip = new ChainTip(t.getPoint().getSlot(), HexUtil.decodeHexString(t.getPoint().getHash()), t.getBlock());
-        }
-
-        @Override public ChainTip getTip() { return tip; }
-        @Override public ChainTip getHeaderTip() { return tip; }
-
-        @Override
-        public byte[] getBlock(byte[] blockHash) {
-            Entry e = byHash.get(HexUtil.encodeHexString(blockHash));
-            return e == null ? null : e.stored;
-        }
-
-        @Override
-        public boolean hasBlock(byte[] blockHash) {
-            return getBlock(blockHash) != null;
-        }
-
-        @Override
-        public Point findNextBlock(Point currentPoint) {
-            Long next = currentPoint.getHash() == null ? bySlot.ceilingKey(0L) : bySlot.higherKey(currentPoint.getSlot());
-            return next == null ? null : bySlot.get(next).point;
-        }
-
-        @Override
-        public boolean hasPoint(Point point) {
-            if (point.getHash() == null) return tip != null;
-            return byHash.containsKey(point.getHash());
-        }
-
-        @Override public Point getFirstBlock() { return findNextBlock(Point.ORIGIN); }
-        @Override public void rollbackTo(Long slot) { throw new UnsupportedOperationException(); }
         @Override public void storeBlock(byte[] blockHash, Long blockNumber, Long slot, byte[] block) { }
         @Override public void storeBlockHeader(byte[] blockHash, Long blockNumber, Long slot, byte[] blockHeader) { }
         @Override public byte[] getBlockHeader(byte[] blockHash) { return null; }
