@@ -217,7 +217,7 @@ class OgmiosOnLocalNodeServerTest {
             } catch (IOException e) {
                 last[0] = e.toString();
                 return false;
-            } catch (InterruptedException e) {
+            } catch (InterruptedException _) {
                 Thread.currentThread().interrupt();
                 return false;
             }
