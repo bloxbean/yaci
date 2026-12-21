@@ -4,6 +4,7 @@ import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.DataItem;
 import co.nstant.in.cbor.model.UnsignedInteger;
 import com.bloxbean.cardano.yaci.core.common.TxBodyType;
+import com.bloxbean.cardano.yaci.core.n2c.golden.N2cTranscript;
 import com.bloxbean.cardano.yaci.core.network.NodeClientConfig;
 import com.bloxbean.cardano.yaci.core.network.UnixSocketNodeClient;
 import com.bloxbean.cardano.yaci.core.network.server.LocalNodeServer;
@@ -14,6 +15,7 @@ import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.ProposedVersio
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2CVersionTableConstant;
 import com.bloxbean.cardano.yaci.core.protocol.localtx.messages.MsgAcceptTx;
 import com.bloxbean.cardano.yaci.core.protocol.localtx.messages.MsgRejectTx;
+import com.bloxbean.cardano.yaci.core.protocol.localtx.messages.MsgSubmitTx;
 import com.bloxbean.cardano.yaci.core.protocol.localtx.model.TxSubmissionRequest;
 import com.bloxbean.cardano.yaci.core.protocol.localtx.serializers.LocalTxSubmissionSerializers;
 import com.bloxbean.cardano.yaci.core.protocol.localtx.server.LocalTxSubmissionProvider;
@@ -127,49 +129,118 @@ class LocalTxSubmissionServerAgentTest {
         return out.toByteArray();
     }
 
-    @Test
-    void decodesOgmiosSubmit() throws Exception {
-        // TODO(golden T7b): compare against the transcript's proto 6 exchange
-        StubProvider provider = new StubProvider();
-        SocketChannel connection = rawHandshake(start(provider));
-        byte[] tx = oddTx();
+    private static final String TRANSCRIPT = "/n2c/golden/node-11.0.1-preview/transcript.jsonl";
+    private static final int SUBMIT_CONN = 14;
+    /** RejectTx [2, ApplyTxErr]; ApplyTxErr = [[eraIndex, eraError]] with eraIndex 6 (Conway): what precedes the era error. */
+    private static final byte[] REJECT_HEADER = HexUtil.decodeHexString("8202818206");
 
-        sendSegment(connection, PROTO, submitTx(6, tx));
-        assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("8101");
+    /** What cardano-node 11.0.1 recorded for Ogmios's submitTransaction: the SubmitTx and its RejectTx. */
+    private static N2cTranscript.Exchange recordedSubmit() {
+        List<N2cTranscript.Exchange> exchanges = N2cTranscript.load(TRANSCRIPT).exchanges(SUBMIT_CONN, PROTO);
+        assertThat(exchanges).as("conn 14, protocol 6").hasSize(1);
+        return exchanges.get(0);
+    }
 
-        assertThat(provider.eras).containsExactly(6);
-        assertThat(provider.txs).hasSize(1);
-        assertThat(provider.txs.get(0)).isEqualTo(tx);
+    /** The era error inside the recorded RejectTx: everything after the HFC envelope header. */
+    private static byte[] recordedEraError(byte[] recordedReject) {
+        assertThat(Arrays.copyOfRange(recordedReject, 0, REJECT_HEADER.length))
+                .as("the recorded RejectTx starts with the HFC ApplyTxErr envelope").isEqualTo(REJECT_HEADER);
+        return Arrays.copyOfRange(recordedReject, REJECT_HEADER.length, recordedReject.length);
     }
 
     @Test
-    void rejectEnvelopeRoundTrip() throws Exception {
-        // TODO(golden T7b): compare against the transcript's proto 6 exchange
-        // [_ [1, {_ 0: h'aa'}]]: an indefinite-length era error that a re-encode would not reproduce
-        byte[] eraError = HexUtil.decodeHexString("9f8201bf0041aaffff");
+    void decodesOgmiosSubmit() throws Exception {
+        N2cTranscript.Exchange recorded = recordedSubmit();
+        // Ogmios's SubmitTx: [0, [6, tag24(bstr tx)]]; the tx is what the node's own decoder read out of the tag
+        Array msg = (Array) CborSerializationUtil.deserializeOne(recorded.request());
+        Array tagged = (Array) msg.getDataItems().get(1);
+        int recordedEra = ((UnsignedInteger) tagged.getDataItems().get(0)).getValue().intValue();
+        byte[] recordedTx = ((co.nstant.in.cbor.model.ByteString) tagged.getDataItems().get(1)).getBytes();
+        assertThat(recordedEra).isEqualTo(6);
+        assertThat(recordedTx.length).isGreaterThan(255);
+        assertThat(Arrays.copyOfRange(recorded.request(), recorded.request().length - recordedTx.length,
+                recorded.request().length)).as("the tx is the tail of the recorded SubmitTx").isEqualTo(recordedTx);
+
         StubProvider provider = new StubProvider();
-        provider.answer = new SubmitResult.Rejected(6, eraError);
+        SocketChannel connection = rawHandshake(start(provider));
+        sendSegment(connection, PROTO, recorded.request());
+        readFrame(connection);
+
+        assertThat(provider.eras).containsExactly(recordedEra);
+        assertThat(provider.txs).hasSize(1);
+        assertThat(provider.txs.get(0)).isEqualTo(recordedTx);
+    }
+
+    @Test
+    void rejectBytesMatchNode() throws Exception {
+        N2cTranscript.Exchange recorded = recordedSubmit();
+        byte[] recordedReject = recorded.response();
+        StubProvider provider = new StubProvider();
+        provider.answer = new SubmitResult.Rejected(6, recordedEraError(recordedReject));
         SocketChannel connection = rawHandshake(start(provider));
 
-        sendSegment(connection, PROTO, submitTx(6, oddTx()));
-        byte[] reply = readSegment(connection);
+        sendSegment(connection, PROTO, recorded.request());
+        Frame reply = readFrame(connection);
 
-        // RejectTx [2, ApplyTxErr]; ApplyTxErr = [[eraIndex, eraError]], with the era error spliced in unchanged
-        byte[] header = HexUtil.decodeHexString("82028182" + "06");
-        assertThat(reply).hasSize(header.length + eraError.length);
-        assertThat(Arrays.copyOfRange(reply, 0, header.length)).isEqualTo(header);
-        assertThat(Arrays.copyOfRange(reply, header.length, reply.length)).isEqualTo(eraError);
+        assertThat(reply.protocol()).as("server-to-client protocol 6").isEqualTo(0x8000 | PROTO);
+        assertThat(HexUtil.encodeHexString(reply.payload())).isEqualTo(HexUtil.encodeHexString(recordedReject));
+    }
 
-        // and Yaci's client decoder reads it back to the same era index and era error
-        MsgRejectTx decoded = LocalTxSubmissionSerializers.MsgRejectTxSerializer.INSTANCE.deserialize(reply);
-        Array msg = (Array) CborSerializationUtil.deserializeOne(HexUtil.decodeHexString(decoded.getReasonCbor()));
-        assertThat(((UnsignedInteger) msg.getDataItems().get(0)).getValue().intValue()).isEqualTo(2);
-        Array applyTxErr = (Array) msg.getDataItems().get(1);
-        assertThat(applyTxErr.getDataItems()).hasSize(1);
-        Array era = (Array) applyTxErr.getDataItems().get(0);
-        assertThat(((UnsignedInteger) era.getDataItems().get(0)).getValue().intValue()).isEqualTo(6);
-        DataItem decodedEraError = era.getDataItems().get(1);
-        assertThat(decodedEraError).isEqualTo(CborSerializationUtil.deserializeOne(eraError));
+    /** The whole recorded connection 14, replayed from Ogmios's side against a LocalNodeServer. */
+    @Test
+    void replaysRecordedSubmitConnection() throws Exception {
+        N2cTranscript transcript = N2cTranscript.load(TRANSCRIPT);
+        assertThat(transcript.protocols(SUBMIT_CONN)).containsExactly(0, PROTO);
+        N2cTranscript.Exchange handshake = transcript.exchanges(SUBMIT_CONN, 0).get(0);
+        N2cTranscript.Exchange submit = recordedSubmit();
+
+        StubProvider provider = new StubProvider();
+        provider.answer = new SubmitResult.Rejected(6, recordedEraError(submit.response()));
+        Path socket = start(provider);
+        SocketChannel connection = SocketChannel.open(UnixDomainSocketAddress.of(socket));
+        raw.add(connection);
+
+        sendSegment(connection, 0, handshake.request());
+        Frame accepted = readFrame(connection);
+        assertThat(accepted.protocol()).isEqualTo(0x8000);
+        assertThat(HexUtil.encodeHexString(accepted.payload())).as("the handshake reply")
+                .isEqualTo(HexUtil.encodeHexString(handshake.response()));
+
+        sendSegment(connection, PROTO, submit.request());
+        Frame rejected = readFrame(connection);
+        assertThat(rejected.protocol()).isEqualTo(0x8000 | PROTO);
+        assertThat(HexUtil.encodeHexString(rejected.payload())).as("the RejectTx")
+                .isEqualTo(HexUtil.encodeHexString(submit.response()));
+    }
+
+    /**
+     * The shape of what cardano-node 11.0.1 sent for an already-spent tx: the era error is itself CBOR the server
+     * must carry untouched, here [[7, "All inputs are spent..."]], a Conway failure list holding a mempool-level
+     * failure (constructor 7, text), not a structured ledger-rule error such as BadInputsUTxO.
+     */
+    @Test
+    void recordedRejectIsAnOpaqueEraError() {
+        byte[] eraError = recordedEraError(recordedSubmit().response());
+        Array failures = (Array) CborSerializationUtil.deserializeOne(eraError);
+        Array failure = (Array) failures.getDataItems().get(0);
+        assertThat(((UnsignedInteger) failure.getDataItems().get(0)).getValue().intValue()).isEqualTo(7);
+        assertThat(failure.getDataItems().get(1).toString()).startsWith("All inputs are spent.");
+    }
+
+    @Test
+    void rejectedRejectsNegativeEraIndex() {
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new SubmitResult.Rejected(-1, new byte[]{(byte) 0x80}))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void msgSubmitTxRejectsConflictingEraIndex() {
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new MsgSubmitTx(TxBodyType.CONWAY, new byte[]{1}, 5))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new MsgSubmitTx(null, new byte[]{1}, null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(new MsgSubmitTx(TxBodyType.CONWAY, new byte[]{1}, 6).getEraIndex()).isEqualTo(6);
+        assertThat(new MsgSubmitTx(null, new byte[]{1}, 2).getEraIndex()).isEqualTo(2);
     }
 
     @Test
@@ -257,6 +328,53 @@ class LocalTxSubmissionServerAgentTest {
         release.countDown();
         Thread.sleep(200); // the late provider answer must go nowhere, and the second submit never reaches it
         assertThat(calls.get()).isEqualTo(1);
+        assertThat(connection.read(ByteBuffer.allocate(1))).as("still closed, nothing written late").isEqualTo(-1);
+    }
+
+    @Test
+    void acceptReplyIsProtocolSixResponse() throws Exception {
+        SocketChannel connection = rawHandshake(start(new StubProvider()));
+
+        sendSegment(connection, PROTO, submitTx(6, oddTx()));
+        Frame reply = readFrame(connection);
+
+        assertThat(reply.protocol()).isEqualTo(0x8006);
+        assertThat(HexUtil.encodeHexString(reply.payload())).isEqualTo("8101");
+    }
+
+    @Test
+    void nullProviderResultClosesConnection() throws Exception {
+        SocketChannel connection = rawHandshake(start((eraIndex, tx) -> null));
+
+        sendSegment(connection, PROTO, submitTx(6, oddTx()));
+
+        assertThat(connection.read(ByteBuffer.allocate(1))).as("the server must close the connection").isEqualTo(-1);
+    }
+
+    @Test
+    void undecodableSubmitClosesConnection() throws Exception {
+        StubProvider provider = new StubProvider();
+        SocketChannel connection = rawHandshake(start(provider));
+
+        sendSegment(connection, PROTO, HexUtil.decodeHexString("82008206" + "42aabb")); // bstr without tag 24
+
+        assertThat(connection.read(ByteBuffer.allocate(1))).as("the server must close the connection").isEqualTo(-1);
+        assertThat(provider.txs).isEmpty();
+    }
+
+    @Test
+    void doneEndsTheProtocolWithoutSubmitting() throws Exception {
+        StubProvider provider = new StubProvider();
+        SocketChannel connection = rawHandshake(start(provider));
+
+        sendSegment(connection, PROTO, HexUtil.decodeHexString("8103")); // MsgDone
+        sendSegment(connection, PROTO, submitTx(6, oddTx())); // nothing may be submitted after it
+
+        Thread.sleep(300);
+        assertThat(provider.txs).isEmpty();
+        connection.configureBlocking(false);
+        assertThat(connection.read(ByteBuffer.allocate(1))).as("no reply to Done or to the late SubmitTx")
+                .isLessThanOrEqualTo(0);
     }
 
     @Test
@@ -300,13 +418,20 @@ class LocalTxSubmissionServerAgentTest {
         return buf.flip();
     }
 
-    private static byte[] readSegment(SocketChannel channel) throws IOException {
+    private record Frame(int protocol, byte[] payload) {
+    }
+
+    private static Frame readFrame(SocketChannel channel) throws IOException {
         ByteBuffer header = readFully(channel, 8);
         header.getInt();
-        header.getShort();
+        int protocol = header.getShort() & 0xFFFF;
         int length = header.getShort() & 0xFFFF;
         byte[] payload = new byte[length];
         readFully(channel, length).get(payload);
-        return payload;
+        return new Frame(protocol, payload);
+    }
+
+    private static byte[] readSegment(SocketChannel channel) throws IOException {
+        return readFrame(channel).payload();
     }
 }

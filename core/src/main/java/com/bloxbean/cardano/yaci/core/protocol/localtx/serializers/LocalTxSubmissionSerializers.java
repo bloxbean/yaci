@@ -86,7 +86,7 @@ public class LocalTxSubmissionSerializers {
         /** The message as received: {@code reasonCbor} is the hex of the whole {@code [2, ApplyTxErr]}. */
         @Override
         public byte[] serialize(MsgRejectTx message) {
-            return HexUtil.decodeHexString(message.getReasonCbor());
+            return message.wire() != null ? message.wire() : HexUtil.decodeHexString(message.getReasonCbor());
         }
 
         /**
@@ -101,7 +101,7 @@ public class LocalTxSubmissionSerializers {
             out.write(0x82); // array(2): era index, era error
             out.writeBytes(CborSerializationUtil.serialize(new UnsignedInteger(eraIndex)));
             out.writeBytes(eraErrorCbor);
-            return new MsgRejectTx(HexUtil.encodeHexString(out.toByteArray()));
+            return new MsgRejectTx(out.toByteArray());
         }
 
         @Override

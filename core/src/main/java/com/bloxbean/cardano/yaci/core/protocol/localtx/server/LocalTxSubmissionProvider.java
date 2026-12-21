@@ -25,6 +25,11 @@ public interface LocalTxSubmissionProvider {
          * of {@code eraIndex}'s era), sent to the client unchanged inside the hard-fork-combinator envelope.
          */
         record Rejected(int eraIndex, byte[] eraErrorCbor) implements SubmitResult {
+            public Rejected {
+                if (eraIndex < 0) {
+                    throw new IllegalArgumentException("eraIndex must not be negative: " + eraIndex);
+                }
+            }
         }
     }
 }

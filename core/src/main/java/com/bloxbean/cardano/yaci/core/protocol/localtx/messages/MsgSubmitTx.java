@@ -17,12 +17,23 @@ public class MsgSubmitTx implements Message {
     private int eraIndex;
 
     public MsgSubmitTx(TxBodyType txBodyType, byte[] txnBytes) {
-        this(txBodyType, txnBytes, txBodyType != null ? txBodyType.getValue() : 0);
+        this(txBodyType, txnBytes, null);
     }
 
-    /** @param eraIndex ignored when {@code txBodyType} is given: the type decides it */
+    /**
+     * @param eraIndex the era index on the wire; may be omitted (null) when {@code txBodyType} gives it, and must
+     *                 equal it when both are given
+     * @throws IllegalArgumentException if neither is given, or they disagree
+     */
     @Builder
-    public MsgSubmitTx(TxBodyType txBodyType, byte[] txnBytes, int eraIndex) {
+    public MsgSubmitTx(TxBodyType txBodyType, byte[] txnBytes, Integer eraIndex) {
+        if (txBodyType == null && eraIndex == null) {
+            throw new IllegalArgumentException("MsgSubmitTx needs a txBodyType or an eraIndex");
+        }
+        if (txBodyType != null && eraIndex != null && txBodyType.getValue() != eraIndex) {
+            throw new IllegalArgumentException("eraIndex " + eraIndex + " conflicts with " + txBodyType
+                    + " (era index " + txBodyType.getValue() + ")");
+        }
         this.txBodyType = txBodyType;
         this.txnBytes = txnBytes;
         this.eraIndex = txBodyType != null ? txBodyType.getValue() : eraIndex;
