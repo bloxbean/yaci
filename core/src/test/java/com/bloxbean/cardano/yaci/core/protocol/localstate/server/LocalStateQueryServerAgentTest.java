@@ -393,6 +393,131 @@ class LocalStateQueryServerAgentTest {
         assertThat(((UtxoByTxInQueryResult) a.next()).outputs()).hasSize(1);
     }
 
+    /** Captures the agent's log lines for the duration of {@code body}. */
+    private static List<String> capturingLogs(ThrowingRunnable body) throws Exception {
+        List<String> logs = new CopyOnWriteArrayList<>();
+        AppenderSkeleton appender = new AppenderSkeleton() {
+            @Override
+            protected void append(LoggingEvent event) {
+                logs.add(event.getLevel() + " " + event.getRenderedMessage());
+            }
+
+            @Override
+            public void close() {
+            }
+
+            @Override
+            public boolean requiresLayout() {
+                return false;
+            }
+        };
+        Logger logger = Logger.getLogger(LocalStateQueryServerAgent.class);
+        logger.addAppender(appender);
+        try {
+            body.run(logs);
+        } finally {
+            logger.removeAppender(appender);
+        }
+        return logs;
+    }
+
+    @FunctionalInterface
+    private interface ThrowingRunnable {
+        void run(List<String> logs) throws Exception;
+    }
+
+    @Test
+    void unknownQueryLogsTheBytesReceived() throws Exception {
+        capturingLogs(logs -> {
+            StubProvider provider = StubProvider.serving(StubSnapshot::new);
+            SocketChannel connection = rawHandshake(start(provider));
+            sendSegment(connection, 7, "8108");
+            assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("8101");
+
+            // GetStakePools with its query tag 16 in a 5-byte head: re-encoding would log 8200820082068110
+            String received = "820082008206811a00000010";
+            sendSegment(connection, 7, "8203" + received);
+            assertThat(connection.read(ByteBuffer.allocate(1))).isEqualTo(-1);
+            await(() -> logs.stream().anyMatch(l -> l.contains(received)), "the received bytes in the log");
+        });
+    }
+
+    @Test
+    void nonConwayPParamsIsAnUnknownQuery() throws Exception {
+        capturingLogs(logs -> {
+            StubProvider provider = StubProvider.serving(() -> {
+                StubSnapshot s = new StubSnapshot();
+                s.era = Era.Babbage;
+                return s;
+            });
+            SocketChannel connection = rawHandshake(start(provider));
+            sendSegment(connection, 7, "8108");
+            assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("8101");
+
+            String babbagePParams = "82008200820581" + "03"; // QueryIfCurrent Babbage GetCurrentPParams
+            sendSegment(connection, 7, "8203" + babbagePParams);
+            assertThat(connection.read(ByteBuffer.allocate(1))).isEqualTo(-1);
+            await(() -> logs.stream().anyMatch(l -> l.startsWith("WARN") && l.contains(babbagePParams)),
+                    "a warning with the query's hex");
+            assertThat(logs).noneMatch(l -> l.startsWith("ERROR"));
+        });
+    }
+
+    @Test
+    void immutableTipAcquireAndReAcquire() throws Exception {
+        StubProvider provider = StubProvider.serving(StubSnapshot::new);
+        SocketChannel connection = rawHandshake(start(provider));
+
+        sendSegment(connection, 7, "810a"); // MsgAcquire ImmutableTip
+        assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("8101");
+        sendSegment(connection, 7, "810b"); // MsgReAcquire ImmutableTip
+        assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("8101");
+
+        assertThat(provider.targets).containsExactly(new AcquireTarget.ImmutableTip(), new AcquireTarget.ImmutableTip());
+        await(() -> provider.handedOut.get(0).closed, "the first snapshot to be closed on re-acquire");
+        assertThat(provider.handedOut.get(1).closed).isFalse();
+    }
+
+    @Test
+    void failedReAcquireDropsTheOldSnapshotAndReturnsToIdle() throws Exception {
+        StubProvider provider = StubProvider.serving(StubSnapshot::new);
+        SocketChannel connection = rawHandshake(start(provider));
+        sendSegment(connection, 7, "8108");
+        assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("8101");
+
+        java.util.function.Function<AcquireTarget, LocalStateProvider.AcquireResult> serving = provider.answer;
+        provider.answer = target ->
+                new LocalStateProvider.AcquireResult.Failure(MsgFailure.Reason.ACQUIRE_FAILURE_POINT_NOT_ON_CHAIN);
+        sendSegment(connection, 7, "8206" + "821a05397fb1" + "5820" + "ab".repeat(32)); // MsgReAcquire a point
+        assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("820201");
+        await(() -> provider.handedOut.get(0).closed, "the old snapshot to be closed");
+
+        // Idle again: a query is a violation, an acquire is served
+        provider.answer = serving;
+        sendSegment(connection, 7, "8108");
+        assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("8101");
+        assertThat(provider.targets).hasSize(3);
+    }
+
+    @Test
+    void msgDoneEndsTheProtocol() throws Exception {
+        StubProvider provider = StubProvider.serving(StubSnapshot::new);
+        SocketChannel connection = rawHandshake(start(provider));
+        sendSegment(connection, 7, "8108");
+        assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("8101");
+        sendSegment(connection, 7, "8105" + "8107"); // MsgRelease, MsgDone
+        await(() -> provider.handedOut.get(0).closed, "the released snapshot to be closed");
+
+        // Done: the protocol is over; the server routes nothing more to it (as for every finished N2C agent), and
+        // the connection stays open for the other protocols
+        sendSegment(connection, 7, "8108");
+        Thread.sleep(300);
+        assertThat(provider.targets).hasSize(1);
+        connection.configureBlocking(false);
+        assertThat(connection.read(ByteBuffer.allocate(1))).as("open, nothing sent").isZero();
+    }
+
+
     // ---- raw socket helpers ----
 
     private SocketChannel rawHandshake(Path socket) throws IOException {

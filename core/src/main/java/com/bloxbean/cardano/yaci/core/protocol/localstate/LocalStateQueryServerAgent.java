@@ -1,7 +1,6 @@
 package com.bloxbean.cardano.yaci.core.protocol.localstate;
 
 import com.bloxbean.cardano.yaci.core.protocol.N2CServerAgent;
-import com.bloxbean.cardano.yaci.core.protocol.LocalClose;
 import com.bloxbean.cardano.yaci.core.protocol.Message;
 import com.bloxbean.cardano.yaci.core.protocol.State;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
@@ -16,6 +15,7 @@ import com.bloxbean.cardano.yaci.core.protocol.localstate.server.QueryResultEnco
 import com.bloxbean.cardano.yaci.core.protocol.localstate.server.ServerQuery;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.server.ServerQueryDecoder;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.server.UnknownQueryException;
+import com.bloxbean.cardano.yaci.core.util.HexUtil;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.Objects;
@@ -130,18 +130,42 @@ public class LocalStateQueryServerAgent extends N2CServerAgent<LocalStateQueryLi
 
     private void query(MsgQuery msgQuery) {
         AcceptVersion version = getProtocolVersion();
+        RawQuery raw = (RawQuery) msgQuery.getQuery();
         ServerQuery query;
         try {
-            query = ServerQueryDecoder.decode(((RawQuery) msgQuery.getQuery()).getQuery(), version);
+            query = ServerQueryDecoder.decode(raw.getQuery(), version);
         } catch (UnknownQueryException e) {
-            log.warn("Closing the connection on a local state query this server does not answer: {}", e.queryHex());
-            close("an unknown local state query");
+            unknownQuery(raw, e);
             return;
         }
         LedgerSnapshot held = snapshot;
         queryInFlight = true;
-        offEventLoop(() -> QueryResultEncoder.encodeBytes(query, held, version),
-                bytes -> reply(MsgResult.of(bytes)), this::queryReturned);
+        offEventLoop(() -> {
+            try {
+                return new Answer(QueryResultEncoder.encodeBytes(query, held, version), null);
+            } catch (UnknownQueryException e) {
+                return new Answer(null, e);
+            }
+        }, answer -> {
+            if (answer.unknown() != null) {
+                unknownQuery(raw, answer.unknown());
+            } else {
+                reply(MsgResult.of(answer.result()));
+            }
+        }, this::queryReturned);
+    }
+
+    /** A query's encoded result, or why this server does not answer it. */
+    private record Answer(byte[] result, UnknownQueryException unknown) {
+    }
+
+    /** As cardano-node does for a query it cannot decode: close the connection; the query is logged as received. */
+    private void unknownQuery(RawQuery raw, UnknownQueryException e) {
+        byte[] received = raw.getBytes();
+        String hex = received != null ? HexUtil.encodeHexString(received) : e.queryHex();
+        log.warn("Closing the connection on a local state query this server does not answer ({}): {}",
+                e.getMessage(), hex);
+        close("an unknown local state query");
     }
 
     /** The query no longer touches its snapshot (it returned or failed): a close deferred meanwhile runs now. */

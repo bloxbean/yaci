@@ -3,6 +3,7 @@ package com.bloxbean.cardano.yaci.core.protocol.localstate.server;
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.DataItem;
 import co.nstant.in.cbor.model.Map;
+import co.nstant.in.cbor.model.Special;
 import co.nstant.in.cbor.model.UnsignedInteger;
 import com.bloxbean.cardano.yaci.core.model.DrepVoteThresholds;
 import com.bloxbean.cardano.yaci.core.model.PoolVotingThresholds;
@@ -30,9 +31,8 @@ import java.util.TreeMap;
  * </pre>
  * Rationals are tag 30 {@code [numerator, denominator]}, as stored (not reduced).
  */
-// TODO(golden T6b): unchecked against cardano-node's bytes: cost models as a definite map keyed 0,1,2 ascending with
-//  definite-length value lists (the model's hex is decoded and re-encoded, so a node's indefinite lists or key order
-//  would not survive); rationals as stored rather than reduced; integer widths minimal (cborg's default)
+// Byte-exact with cardano-node 11.0.1 (ServerQueryCodecGoldenTest, preview conn 7): a 31-element definite list, cost
+// models as above, rationals as tag 30 [n, d] as stored, integers in their shortest form.
 public final class ConwayPParamsEncoder {
     private static final int CONWAY_PPARAMS_SIZE = 31;
 
@@ -79,12 +79,23 @@ public final class ConwayPParamsEncoder {
         return CborSerializationUtil.serialize(a, false);
     }
 
-    /** {@code {language: [cost, ...]}}, languages ascending; each value is the model's stored CBOR. */
+    /**
+     * {@code {language: [cost, ...]}}: a definite map, languages ascending, each model an indefinite list of its costs,
+     * as cardano-node 11.0.1 sends them whatever form the stored model's CBOR has.
+     */
     private static Map costModels(java.util.Map<Integer, String> costModels) {
         Objects.requireNonNull(costModels, "costModels");
         Map map = new Map();
-        new TreeMap<>(costModels).forEach((language, hex) ->
-                map.put(new UnsignedInteger(language), CborSerializationUtil.deserializeOne(HexUtil.decodeHexString(hex))));
+        new TreeMap<>(costModels).forEach((language, hex) -> {
+            Array stored = (Array) CborSerializationUtil.deserializeOne(HexUtil.decodeHexString(hex));
+            Array costs = new Array();
+            costs.setChunked(true);
+            for (DataItem cost : stored.getDataItems()) {
+                if (!Special.BREAK.equals(cost)) costs.add(cost);
+            }
+            costs.add(Special.BREAK);
+            map.put(new UnsignedInteger(language), costs);
+        });
         return map;
     }
 

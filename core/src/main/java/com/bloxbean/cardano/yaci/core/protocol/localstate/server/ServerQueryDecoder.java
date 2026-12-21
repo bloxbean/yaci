@@ -75,7 +75,9 @@ public final class ServerQueryDecoder {
                 return null;
             }
             Era era = Era.fromInt(uint(ns.get(0)));
-            if (era == null || era == Era.Byron) { // Byron queries have other shapes; none is served
+            // Byron queries have other shapes, none served. cardano-node 11.0.1's hard-fork list ends at Conway (its
+            // interpreter answer has 7 eras, Byron to Conway): it does not answer a Dijkstra query, nor does this.
+            if (era == null || era == Era.Byron || era.getValue() > Era.Conway.getValue()) {
                 return null;
             }
             return eraQuery(era, items(ns.get(1)));

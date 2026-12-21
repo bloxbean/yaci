@@ -30,7 +30,11 @@ public interface LedgerSnapshot extends AutoCloseable {
     /** The era of the ledger at {@link #point()}. Answers GetCurrentEra; era queries for another era get a mismatch. */
     Era currentEra();
 
-    /** The hard-fork interpreter, one summary per era from Byron; the last is open (end null). */
+    /**
+     * The hard-fork interpreter, one summary per era from Byron; the last is open (end null). Answers GetInterpreter.
+     * {@link EraSummary.Bound#time()} is in picoseconds since the system start, as cardano-node sends it (preview's
+     * Conway start is 55814400 s, sent as 55814400000000000000); slot lengths are in milliseconds.
+     */
     List<EraSummary> interpreter();
 
     /** The protocol parameters in force. Answers GetCurrentPParams. */

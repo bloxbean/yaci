@@ -226,6 +226,29 @@ class ServerQueryRoundTripTest {
     }
 
     @Test
+    void costModelsAreIndefiniteListsWhateverTheStoredForm() {
+        // cardano-node 11.0.1 sends each cost model as an indefinite list (golden conn 7); a model stored as a
+        // definite list must come out the same way
+        ProtocolParamUpdate definite = conwayPParams();
+        Map<Integer, String> models = new LinkedHashMap<>();
+        models.put(1, "83" + "01" + "02" + "03"); // [1, 2, 3], definite, and inserted out of key order
+        models.put(0, "9f" + "0a" + "ff");       // [10], already indefinite
+        String hex = HexUtil.encodeHexString(ConwayPParamsEncoder.encode(withCostModels(definite, models)));
+        assertThat(hex).contains("a2" + "00" + "9f0aff" + "01" + "9f010203ff");
+    }
+
+    private static ProtocolParamUpdate withCostModels(ProtocolParamUpdate p, Map<Integer, String> models) {
+        DataItem di = CborSerializationUtil.deserializeOne(ConwayPParamsEncoder.encode(p)); // all fields set
+        CurrentProtocolParamQueryResult r = new CurrentProtocolParamsQuery(Era.Conway).deserializeResult(V23,
+                CborSerializationUtil.deserialize(MsgResult.of(HexUtil.decodeHexString(
+                        "81" + HexUtil.encodeHexString(CborSerializationUtil.serialize(di, false)))).serialize()));
+        ProtocolParamUpdate copy = r.getProtocolParams();
+        copy.getCostModels().clear();
+        copy.getCostModels().putAll(models);
+        return copy;
+    }
+
+    @Test
     void conwayPParamsAre31Fields() {
         DataItem di = CborSerializationUtil.deserializeOne(ConwayPParamsEncoder.encode(conwayPParams()));
         assertThat(((Array) di).getDataItems()).hasSize(31);
@@ -353,10 +376,13 @@ class ServerQueryRoundTripTest {
         return new UnitInterval(BigInteger.valueOf(n), BigInteger.valueOf(d));
     }
 
+    /** A cost model as cardano-node sends it: an indefinite list. */
     private static String costModel(long... values) {
         Array a = new Array();
+        a.setChunked(true);
         for (long v : values) a.add(v < 0 ? new NegativeInteger(v) : new UnsignedInteger(v));
-        return HexUtil.encodeHexString(CborSerializationUtil.serialize(a));
+        a.add(co.nstant.in.cbor.model.Special.BREAK);
+        return HexUtil.encodeHexString(CborSerializationUtil.serialize(a, false));
     }
 
     static byte[] output(long lovelace) {

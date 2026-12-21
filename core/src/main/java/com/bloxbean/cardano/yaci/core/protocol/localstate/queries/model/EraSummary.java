@@ -15,7 +15,8 @@ public record EraSummary(Bound start, Bound end, EraParams params) {
     /**
      * A point where an era starts or ends.
      *
-     * @param time  the integer cardano-node sends as relative time (its unit is pinned by the golden transcript)
+     * @param time  time since the system start, in picoseconds (cardano-node's RelativeTime as sent on the wire:
+     *              preview's Babbage start is 55814400000000000000, above 2^64, so a CBOR bignum)
      * @param slot  absolute slot
      * @param epoch epoch number
      */

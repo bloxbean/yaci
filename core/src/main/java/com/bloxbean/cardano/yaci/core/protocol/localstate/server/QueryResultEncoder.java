@@ -38,13 +38,14 @@ public final class QueryResultEncoder {
     private QueryResultEncoder() {
     }
 
-    /** The answer as a CBOR tree; prefer {@link #encodeBytes}, which keeps UTxO output bytes exactly as stored. */
-    public static DataItem encode(ServerQuery q, LedgerSnapshot s, AcceptVersion v) {
-        return CborSerializationUtil.deserializeOne(encodeBytes(q, s, v));
-    }
-
-    /** The answer's CBOR bytes, as they go into {@code MsgResult}. */
-    public static byte[] encodeBytes(ServerQuery q, LedgerSnapshot s, AcceptVersion v) {
+    /**
+     * The answer's CBOR bytes, as they go into {@code MsgResult}: byte-exact with cardano-node 11.0.1 for every query
+     * Ogmios v7.0.0 sends (pinned by the golden transcript).
+     *
+     * @throws UnknownQueryException for a query this server does not answer against this snapshot: GetCurrentPParams
+     *                               in an era other than Conway
+     */
+    public static byte[] encodeBytes(ServerQuery q, LedgerSnapshot s, AcceptVersion v) throws UnknownQueryException {
         if (q instanceof ServerQuery.EraScoped eraScoped) {
             Era ledgerEra = s.currentEra();
             if (eraScoped.era() != ledgerEra) {
@@ -62,16 +63,14 @@ public final class QueryResultEncoder {
         };
     }
 
-    private static byte[] eraResult(ServerQuery.EraScoped q, LedgerSnapshot s) {
+    private static byte[] eraResult(ServerQuery.EraScoped q, LedgerSnapshot s) throws UnknownQueryException {
+        if (q instanceof ServerQuery.CurrentPParams x && x.era() != Era.Conway) {
+            throw new UnknownQueryException("GetCurrentPParams is served for Conway only, not " + x.era(), null);
+        }
         return switch (q) {
-            // TODO(golden T6b): Shelley GetLedgerTip result is the ledger Point, [] at origin, [slot, hash] otherwise
+            // GetLedgerTip: the ledger's Point, [slot, hash] ([] at origin); golden conn 9
             case ServerQuery.LedgerTip x -> cbor(point(s.point()));
-            case ServerQuery.CurrentPParams x -> {
-                if (x.era() != Era.Conway) {
-                    throw new IllegalStateException("GetCurrentPParams is served for Conway only, not " + x.era());
-                }
-                yield ConwayPParamsEncoder.encode(s.currentPParams());
-            }
+            case ServerQuery.CurrentPParams x -> ConwayPParamsEncoder.encode(s.currentPParams());
             case ServerQuery.UtxoByTxIn x -> {
                 Map<TransactionInput, byte[]> asked = new TreeMap<>(ServerQuery.TX_IN_ORDER);
                 s.utxoByTxIn(x.inputs()).forEach((in, out) -> {
@@ -86,8 +85,11 @@ public final class QueryResultEncoder {
     /**
      * QueryIfCurrent's mismatch: {@code [[queryEra, "QueryEraName"], [ledgerEra, "LedgerEraName"]]}, each an NS of the
      * era's index and its name ({@code MismatchEraInfo}: the query's era, then the ledger's).
+     * <p>
+     * Not in the golden transcript: Ogmios asks GetCurrentEra first and queries only that era, so cardano-node never
+     * sent a mismatch. The shape follows ouroboros-consensus (encodeEitherMismatch, encodeNS of SingleEraInfo) and is
+     * unverified against node bytes; the client decoder reads it ({@code ServerQueryRoundTripTest}).
      */
-    // TODO(golden T6b): shape from ouroboros-consensus encodeEitherMismatch/encodeNS, not yet checked against node bytes
     static byte[] eraMismatch(Era queryEra, Era ledgerEra) {
         Array mismatch = new Array();
         mismatch.add(eraInfo(queryEra));
@@ -134,12 +136,11 @@ public final class QueryResultEncoder {
     }
 
     /**
-     * The HFC Summary: a list of {@code [start, end | null, params]}; {@code Bound = [time, slot, epoch]},
-     * {@code EraParams = [epochSize, slotLengthMs, safeZone, genesisWindow]}, safe zone {@code [0, n, [0]]}
-     * (StandardSafeZone) or {@code [1]} (UnsafeIndefiniteSafeZone).
+     * The HFC Summary: an indefinite list of {@code [start, end | null, params]}; {@code Bound = [time, slot, epoch]}
+     * with time in picoseconds (a bignum past 2^64), {@code EraParams = [epochSize, slotLengthMs, safeZone,
+     * genesisWindow]}, safe zone {@code [0, n, [0]]} (StandardSafeZone) or {@code [1]} (UnsafeIndefiniteSafeZone).
+     * Byte-exact with cardano-node 11.0.1 (golden conns 1, 5, 12: seven eras, Byron to Conway).
      */
-    // TODO(golden T6b): the list as indefinite (cborg's default list encoding), the safe zone's trailing [0], and the
-    //  Bound time unit (EraSummary.Bound.time is passed through as given) are unchecked against node bytes
     private static Array interpreter(List<EraSummary> eras) {
         Array list = new Array();
         list.setChunked(true);
@@ -183,9 +184,9 @@ public final class QueryResultEncoder {
 
     /**
      * UTxO: a definite map {@code {[txId, ix]: output}} in cardano-node's key order (Data.Map over TxIn: tx id bytes,
-     * then index), each output's bytes copied as given.
+     * then index), each output's bytes copied as given; {@code a0} when nothing matched. Byte-exact with
+     * cardano-node 11.0.1 (golden conns 11 and 12).
      */
-    // TODO(golden T6b): definite-length map assumed (Data.Map encodes definite); check against the node's bytes
     static byte[] utxo(Map<TransactionInput, byte[]> outputs) {
         TreeMap<TransactionInput, byte[]> sorted = new TreeMap<>(ServerQuery.TX_IN_ORDER);
         sorted.putAll(outputs);
