@@ -1,5 +1,6 @@
 package com.bloxbean.cardano.yaci.core.n2c;
 
+import com.bloxbean.cardano.yaci.core.util.Waits;
 import com.bloxbean.cardano.yaci.core.n2c.golden.GoldenProviders;
 import com.bloxbean.cardano.yaci.core.network.server.LocalNodeServer;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -75,7 +76,7 @@ class OgmiosOnLocalNodeServerTest {
      * HealthFailedToConnect before each retry and HealthShutdown when it dies; a lost connection also resets the
      * reported status to disconnected.
      */
-    private static final Pattern RECONNECT = Pattern.compile(
+    static final Pattern RECONNECT = Pattern.compile(
             "HealthFailedToConnect|HealthShutdown|\"connectionStatus\"\\s*:\\s*\"disconnected\"");
     private static final Duration CALL_TIMEOUT = Duration.ofSeconds(60);
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -121,7 +122,7 @@ class OgmiosOnLocalNodeServerTest {
         Supplier<String> logs;
         if (external) {
             server = startServer(Path.of(externalSocket), golden);
-            wsBase = externalUrl.replaceAll("/+$", "");
+            wsBase = stripTrailingSlashes(externalUrl);
             httpBase = wsBase.replaceFirst("^ws", "http");
             String logFile = System.getProperty("n2c.ogmios.log");
             logs = notBlank(logFile) ? () -> readQuietly(Path.of(logFile)) : null;
@@ -206,20 +207,31 @@ class OgmiosOnLocalNodeServerTest {
         return JSON.readTree(r.body());
     }
 
-    private void awaitConnected(String httpBase, Duration timeout) throws InterruptedException {
-        long deadline = System.nanoTime() + timeout.toNanos();
-        String last = "no answer";
-        while (System.nanoTime() < deadline) {
+    private void awaitConnected(String httpBase, Duration timeout) {
+        String[] last = {"no answer"};
+        boolean connected = Waits.within(timeout, Duration.ofSeconds(1), () -> {
             try {
                 JsonNode h = health(httpBase);
-                last = h.toString();
-                if ("connected".equals(h.path("connectionStatus").asText())) return;
+                last[0] = h.toString();
+                return "connected".equals(h.path("connectionStatus").asText());
             } catch (IOException e) {
-                last = e.toString();
+                last[0] = e.toString();
+                return false;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
             }
-            Thread.sleep(1000);
+        });
+        if (!connected) {
+            throw new AssertionError("Ogmios did not report connectionStatus connected within " + timeout + ": " + last[0]);
         }
-        throw new AssertionError("Ogmios did not report connectionStatus connected within " + timeout + ": " + last);
+    }
+
+    /** {@code url} without trailing slashes; a plain scan, where a {@code /+$} regex backtracks on every slash run. */
+    static String stripTrailingSlashes(String url) {
+        int end = url.length();
+        while (end > 0 && url.charAt(end - 1) == '/') end--;
+        return url.substring(0, end);
     }
 
     private static boolean notBlank(String s) {
@@ -281,7 +293,7 @@ class OgmiosOnLocalNodeServerTest {
         public void close() {
             try {
                 ws.sendClose(WebSocket.NORMAL_CLOSURE, "").get(10, TimeUnit.SECONDS);
-            } catch (Exception e) {
+            } catch (Exception _) {
                 ws.abort();
             }
         }

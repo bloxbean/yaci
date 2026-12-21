@@ -1,5 +1,6 @@
 package com.bloxbean.cardano.yaci.core.protocol.handshake;
 
+import com.bloxbean.cardano.yaci.core.n2c.golden.N2cTranscript;
 import com.bloxbean.cardano.yaci.core.protocol.Message;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.*;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.serializers.HandshakeSerializers;
@@ -16,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class N2CHandshakeServerTest {
 
     private static final long PREVIEW_MAGIC = 2;
+    private static final String GOLDEN_TRANSCRIPT = "/n2c/golden/node-11.0.1-preview/transcript.jsonl";
 
     private static HandshakeAgent server(VersionTable table) {
         return new HandshakeAgent(table, false);
@@ -39,8 +41,15 @@ class N2CHandshakeServerTest {
         assertFalse(data.isQuery());
 
         // [1, 32791, [2, false]] as canonical CBOR, built by hand from the spec
-        // TODO(golden): re-point at N2cTranscript handshake reply (Task 3)
         assertEquals("83011980178202f4", HexUtil.encodeHexString(accepted.serialize()));
+        // and byte for byte what cardano-node 11.0.1 replied on every recorded connection
+        N2cTranscript golden = N2cTranscript.load(GOLDEN_TRANSCRIPT);
+        for (int conn : golden.connections()) {
+            for (N2cTranscript.Message recorded : golden.messages(conn, 0, false)) {
+                assertEquals(HexUtil.encodeHexString(recorded.bytes()), HexUtil.encodeHexString(accepted.serialize()),
+                        "the handshake reply on golden connection " + conn);
+            }
+        }
     }
 
     @Test

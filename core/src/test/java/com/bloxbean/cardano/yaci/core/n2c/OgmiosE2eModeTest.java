@@ -28,4 +28,27 @@ class OgmiosE2eModeTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("n2c.ogmios.url");
     }
+
+    @Test
+    void trailingSlashesAreStrippedFromTheExternalUrl() {
+        assertThat(OgmiosOnLocalNodeServerTest.stripTrailingSlashes("ws://localhost:1337///")).isEqualTo("ws://localhost:1337");
+        assertThat(OgmiosOnLocalNodeServerTest.stripTrailingSlashes("ws://localhost:1337")).isEqualTo("ws://localhost:1337");
+        assertThat(OgmiosOnLocalNodeServerTest.stripTrailingSlashes("ws://host/a/b/")).isEqualTo("ws://host/a/b");
+        assertThat(OgmiosOnLocalNodeServerTest.stripTrailingSlashes("///")).isEmpty();
+    }
+
+    @Test
+    void reconnectPatternMatchesALostConnectionLine() {
+        assertThat(OgmiosOnLocalNodeServerTest.RECONNECT.matcher(
+                "{\"severity\":\"Warning\",\"message\":{\"tag\":\"HealthFailedToConnect\",\"retryingIn\":5}}").find())
+                .isTrue();
+        assertThat(OgmiosOnLocalNodeServerTest.RECONNECT.matcher(
+                "{\"health\":{\"connectionStatus\" : \"disconnected\"}}").find()).isTrue();
+    }
+
+    @Test
+    void reconnectPatternIgnoresAConnectedLine() {
+        assertThat(OgmiosOnLocalNodeServerTest.RECONNECT.matcher(
+                "{\"health\":{\"connectionStatus\":\"connected\",\"currentEra\":\"conway\"}}").find()).isFalse();
+    }
 }

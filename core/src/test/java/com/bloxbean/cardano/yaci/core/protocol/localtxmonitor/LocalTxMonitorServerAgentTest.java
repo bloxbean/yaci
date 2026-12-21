@@ -1,5 +1,6 @@
 package com.bloxbean.cardano.yaci.core.protocol.localtxmonitor;
 
+import com.bloxbean.cardano.yaci.core.util.Waits;
 import com.bloxbean.cardano.yaci.core.network.server.LocalNodeServer;
 import com.bloxbean.cardano.yaci.core.network.server.N2CProviders;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.ProposedVersions;
@@ -28,6 +29,7 @@ import java.net.UnixDomainSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -409,7 +411,8 @@ class LocalTxMonitorServerAgentTest {
         awaitCalled(provider);
 
         parked.close();
-        Thread.sleep(200); // let the server see the disconnect
+        LocalNodeServer server = servers.get(servers.size() - 1);
+        Waits.await(Duration.ofSeconds(10), () -> server.activeConnections() == 0, "the server to see the disconnect");
         provider.change.complete(snapshot(20, 2)); // must go nowhere, and must not throw into the provider
 
         // the server is unharmed
@@ -420,21 +423,14 @@ class LocalTxMonitorServerAgentTest {
 
     // ---- helpers ----
 
-    private static void awaitCalled(StubProvider provider) throws InterruptedException {
-        long deadline = System.nanoTime() + 10_000_000_000L;
-        while (provider.changedAfterCalls.isEmpty() && System.nanoTime() < deadline) Thread.sleep(10);
+    private static void awaitCalled(StubProvider provider) {
+        Waits.within(Duration.ofSeconds(10), () -> !provider.changedAfterCalls.isEmpty());
         assertThat(provider.changedAfterCalls).as("changedAfter was called").isNotEmpty();
     }
 
     /** Nothing has been written to {@code channel} (waits a moment first, so a wrong reply has time to arrive). */
     private static void assertNothingPending(SocketChannel channel) throws Exception {
-        Thread.sleep(150);
-        channel.configureBlocking(false);
-        try {
-            assertThat(channel.read(ByteBuffer.allocate(1))).as("no reply while parked").isZero();
-        } finally {
-            channel.configureBlocking(true);
-        }
+        assertThat(Waits.readWithin(channel, Duration.ofMillis(150))).as("no reply while parked").isZero();
     }
 
     private SocketChannel rawHandshake(Path socket) throws IOException {

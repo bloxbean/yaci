@@ -1,5 +1,6 @@
 package com.bloxbean.cardano.yaci.core.network.server;
 
+import com.bloxbean.cardano.yaci.core.util.Waits;
 import com.bloxbean.cardano.yaci.core.network.NodeClientConfig;
 import com.bloxbean.cardano.yaci.core.network.UnixSocketNodeClient;
 import com.bloxbean.cardano.yaci.core.protocol.Agent;
@@ -30,6 +31,7 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -91,6 +93,7 @@ class LocalNodeServerTest {
 
         @Override
         protected void processResponse(Message message) {
+            // this stub agent only needs to exist; what it receives does not matter
         }
     }
 
@@ -148,12 +151,8 @@ class LocalNodeServerTest {
         return payload;
     }
 
-    private static void await(BooleanSupplier condition, String what) throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (!condition.getAsBoolean()) {
-            if (System.nanoTime() > deadline) fail("timed out waiting for " + what);
-            Thread.sleep(20);
-        }
+    private static void await(BooleanSupplier condition, String what) {
+        Waits.await(Duration.ofSeconds(10), condition, what);
     }
 
     @Test
@@ -404,6 +403,7 @@ class LocalNodeServerTest {
 
             @Override
             public void close() {
+                // an in-memory capture holds nothing to release
             }
 
             @Override

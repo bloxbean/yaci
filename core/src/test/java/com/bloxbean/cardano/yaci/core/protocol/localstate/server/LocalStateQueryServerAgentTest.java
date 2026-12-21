@@ -1,5 +1,6 @@
 package com.bloxbean.cardano.yaci.core.protocol.localstate.server;
 
+import com.bloxbean.cardano.yaci.core.util.Waits;
 import com.bloxbean.cardano.client.transaction.spec.TransactionInput;
 import com.bloxbean.cardano.yaci.core.network.NodeClientConfig;
 import com.bloxbean.cardano.yaci.core.network.UnixSocketNodeClient;
@@ -38,6 +39,7 @@ import java.net.UnixDomainSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -276,6 +278,7 @@ class LocalStateQueryServerAgentTest {
 
             @Override
             public void close() {
+                // an in-memory capture holds nothing to release
             }
 
             @Override
@@ -316,7 +319,7 @@ class LocalStateQueryServerAgentTest {
                 queryStarted.countDown();
                 try {
                     finishQuery.await(10, TimeUnit.SECONDS);
-                } catch (InterruptedException e) {
+                } catch (InterruptedException _) {
                     Thread.currentThread().interrupt();
                 }
                 sequence.add("query-end");
@@ -342,12 +345,13 @@ class LocalStateQueryServerAgentTest {
         // the client drops mid-query; the server sees the disconnect while the lookup is still running
         client.connection.shutdown();
         await(() -> server.activeConnections() == 0, "the server to see the disconnect");
-        Thread.sleep(300); // give a premature close the chance to run
-        assertThat(sequence).as("close() must wait for the running query").doesNotContain("close");
+        // give a premature close the chance to run
+        assertThat(Waits.within(Duration.ofMillis(300), () -> sequence.contains("close")))
+                .as("close() must wait for the running query").isFalse();
 
         finishQuery.countDown();
         await(() -> closes.get() == 1, "the snapshot to be closed once the query returned");
-        Thread.sleep(200);
+        assertThat(Waits.within(Duration.ofMillis(200), () -> closes.get() > 1)).as("a second close").isFalse();
         assertThat(sequence).containsExactly("query-start", "query-end", "close");
         assertThat(closes).hasValue(1);
     }
@@ -355,6 +359,7 @@ class LocalStateQueryServerAgentTest {
     @Test
     void slowProviderDoesNotBlockOtherConnections() throws Exception {
         CountDownLatch slowCallStarted = new CountDownLatch(1);
+        CountDownLatch releaseSlowCall = new CountDownLatch(1);
         java.util.concurrent.atomic.AtomicReference<String> slowCallThread = new java.util.concurrent.atomic.AtomicReference<>();
         StubProvider provider = StubProvider.serving(() -> new StubSnapshot() {
             @Override
@@ -362,8 +367,8 @@ class LocalStateQueryServerAgentTest {
                 slowCallThread.set(Thread.currentThread().getName());
                 slowCallStarted.countDown();
                 try {
-                    Thread.sleep(3000);
-                } catch (InterruptedException e) {
+                    releaseSlowCall.await(3, TimeUnit.SECONDS); // a slow lookup, until the test lets it go
+                } catch (InterruptedException _) {
                     Thread.currentThread().interrupt();
                 }
                 return super.utxoByTxIn(in);
@@ -388,6 +393,7 @@ class LocalStateQueryServerAgentTest {
         long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
         assertThat(start.getYear()).isEqualTo(2022);
         assertThat(elapsedMs).as("B's GetSystemStart while A's lookup sleeps").isLessThan(1000);
+        releaseSlowCall.countDown();
 
         // A still gets its answer
         assertThat(((UtxoByTxInQueryResult) a.next()).outputs()).hasSize(1);
@@ -404,6 +410,7 @@ class LocalStateQueryServerAgentTest {
 
             @Override
             public void close() {
+                // an in-memory capture holds nothing to release
             }
 
             @Override
@@ -571,11 +578,7 @@ class LocalStateQueryServerAgentTest {
         return payload;
     }
 
-    private static void await(BooleanSupplier condition, String what) throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (!condition.getAsBoolean()) {
-            if (System.nanoTime() > deadline) fail("timed out waiting for " + what);
-            Thread.sleep(20);
-        }
+    private static void await(BooleanSupplier condition, String what) {
+        Waits.await(Duration.ofSeconds(10), condition, what);
     }
 }

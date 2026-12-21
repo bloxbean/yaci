@@ -169,7 +169,7 @@ public final class N2cTranscript {
         try {
             while (pos < prefix.length)
                 pos = CborSpan.skip(prefix, pos, prefix.length);
-        } catch (CborRuntimeException incomplete) {
+        } catch (CborRuntimeException _) {
             return false;
         }
         return pos == prefix.length;
@@ -207,7 +207,7 @@ public final class N2cTranscript {
                 int end;
                 try {
                     end = CborSpan.skip(all, pos, consumed);
-                } catch (CborRuntimeException incomplete) {
+                } catch (CborRuntimeException _) {
                     break; //the rest arrives in a later segment
                 }
                 pos = end;

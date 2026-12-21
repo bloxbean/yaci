@@ -3,6 +3,7 @@ package com.bloxbean.cardano.yaci.core.protocol.localtx;
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.DataItem;
 import co.nstant.in.cbor.model.UnsignedInteger;
+import com.bloxbean.cardano.yaci.core.util.Waits;
 import com.bloxbean.cardano.yaci.core.common.TxBodyType;
 import com.bloxbean.cardano.yaci.core.n2c.golden.N2cTranscript;
 import com.bloxbean.cardano.yaci.core.network.NodeClientConfig;
@@ -33,6 +34,7 @@ import java.net.UnixDomainSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -313,7 +315,7 @@ class LocalTxSubmissionServerAgentTest {
             inProvider.countDown();
             try {
                 release.await(10, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
+            } catch (InterruptedException _) {
                 Thread.currentThread().interrupt();
             }
             return new SubmitResult.Accepted();
@@ -326,7 +328,8 @@ class LocalTxSubmissionServerAgentTest {
 
         assertThat(connection.read(ByteBuffer.allocate(1))).as("the server must close the connection").isEqualTo(-1);
         release.countDown();
-        Thread.sleep(200); // the late provider answer must go nowhere, and the second submit never reaches it
+        // the late provider answer must go nowhere, and the second submit never reaches it
+        assertThat(Waits.within(Duration.ofMillis(200), () -> calls.get() > 1)).as("a second provider call").isFalse();
         assertThat(calls.get()).isEqualTo(1);
         assertThat(connection.read(ByteBuffer.allocate(1))).as("still closed, nothing written late").isEqualTo(-1);
     }
@@ -370,7 +373,7 @@ class LocalTxSubmissionServerAgentTest {
         sendSegment(connection, PROTO, HexUtil.decodeHexString("8103")); // MsgDone
         sendSegment(connection, PROTO, submitTx(6, oddTx())); // nothing may be submitted after it
 
-        Thread.sleep(300);
+        assertThat(Waits.within(Duration.ofMillis(300), () -> !provider.txs.isEmpty())).as("a late submit").isFalse();
         assertThat(provider.txs).isEmpty();
         connection.configureBlocking(false);
         assertThat(connection.read(ByteBuffer.allocate(1))).as("no reply to Done or to the late SubmitTx")

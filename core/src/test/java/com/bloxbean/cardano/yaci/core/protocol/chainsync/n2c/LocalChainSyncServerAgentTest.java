@@ -1,5 +1,6 @@
 package com.bloxbean.cardano.yaci.core.protocol.chainsync.n2c;
 
+import com.bloxbean.cardano.yaci.core.util.Waits;
 import com.bloxbean.cardano.client.common.cbor.CborSpan;
 import com.bloxbean.cardano.client.exception.CborRuntimeException;
 import com.bloxbean.cardano.yaci.core.n2c.golden.GoldenProviders;
@@ -36,6 +37,7 @@ import java.net.UnixDomainSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -302,6 +304,7 @@ class LocalChainSyncServerAgentTest {
 
             @Override
             public void close() {
+                // an in-memory capture holds nothing to release
             }
 
             @Override
@@ -358,20 +361,14 @@ class LocalChainSyncServerAgentTest {
             try {
                 if (CborSpan.skip(all, 0, all.length) == all.length)
                     return all;
-            } catch (CborRuntimeException incomplete) {
+            } catch (CborRuntimeException _) {
                 // the rest is in the next segment
             }
         }
     }
 
     private static void assertNothingPending(SocketChannel channel) throws Exception {
-        Thread.sleep(150);
-        channel.configureBlocking(false);
-        try {
-            assertThat(channel.read(ByteBuffer.allocate(1))).as("nothing more is written").isZero();
-        } finally {
-            channel.configureBlocking(true);
-        }
+        assertThat(Waits.readWithin(channel, Duration.ofMillis(150))).as("nothing more is written").isZero();
     }
 
     private SocketChannel rawHandshake(Path socket) throws IOException {
@@ -504,7 +501,7 @@ class LocalChainSyncServerAgentTest {
 
         @Override
         public ChainTip getHeaderTip() {
-            return tip;
+            return getTip(); // headers and bodies share one tip here
         }
 
         @Override
@@ -512,8 +509,8 @@ class LocalChainSyncServerAgentTest {
             return findNextBlock(Point.ORIGIN);
         }
 
-        @Override public void storeBlock(byte[] blockHash, Long blockNumber, Long slot, byte[] block) { }
-        @Override public void storeBlockHeader(byte[] blockHash, Long blockNumber, Long slot, byte[] blockHeader) { }
+        @Override public void storeBlock(byte[] blockHash, Long blockNumber, Long slot, byte[] block) { /* read-only: the server never stores */ }
+        @Override public void storeBlockHeader(byte[] blockHash, Long blockNumber, Long slot, byte[] blockHeader) { /* read-only: the server never stores */ }
         @Override public byte[] getBlockHeader(byte[] blockHash) { return null; }
         @Override public byte[] getBlockByNumber(Long blockNumber) { return null; }
         @Override public byte[] getBlockHeaderByNumber(Long blockNumber) { return null; }

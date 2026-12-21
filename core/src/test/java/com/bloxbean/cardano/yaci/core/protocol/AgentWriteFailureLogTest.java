@@ -35,6 +35,7 @@ class AgentWriteFailureLogTest {
 
         @Override
         public void close() {
+            // an in-memory capture holds nothing to release
         }
 
         @Override

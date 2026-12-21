@@ -103,15 +103,15 @@ public final class GoldenProviders {
     /** The client query that reads the answer to {@code q}. */
     public static Query<?> clientQuery(ServerQuery q) {
         return switch (q) {
-            case ServerQuery.SystemStart x -> new SystemStartQuery();
-            case ServerQuery.ChainBlockNo x -> new BlockHeightQuery();
-            case ServerQuery.ChainPoint x -> new ChainPointQuery();
-            case ServerQuery.CurrentEra x -> new CurrentEraQuery();
-            case ServerQuery.Interpreter x -> new InterpreterQuery();
+            case ServerQuery.SystemStart _ -> new SystemStartQuery();
+            case ServerQuery.ChainBlockNo _ -> new BlockHeightQuery();
+            case ServerQuery.ChainPoint _ -> new ChainPointQuery();
+            case ServerQuery.CurrentEra _ -> new CurrentEraQuery();
+            case ServerQuery.Interpreter _ -> new InterpreterQuery();
             case ServerQuery.LedgerTip x -> new LedgerTipQuery(x.era());
             case ServerQuery.CurrentPParams x -> new CurrentProtocolParamsQuery(x.era());
             case ServerQuery.UtxoByTxIn x -> new UtxoByTxInQuery(x.era(), x.inputs());
-            case ServerQuery.UtxoByAddress x -> throw new IllegalStateException("not recorded");
+            case ServerQuery.UtxoByAddress _ -> throw new IllegalStateException("not recorded");
         };
     }
 
@@ -236,6 +236,7 @@ public final class GoldenProviders {
 
         @Override
         public void close() {
+            // the recorded snapshot holds nothing to release
         }
     }
 
@@ -330,7 +331,7 @@ public final class GoldenProviders {
         }
 
         @Override public ChainTip getTip() { return tip; }
-        @Override public ChainTip getHeaderTip() { return tip; }
+        @Override public ChainTip getHeaderTip() { return getTip(); } // headers and bodies share one tip here
 
         @Override
         public byte[] getBlock(byte[] blockHash) {
@@ -357,8 +358,8 @@ public final class GoldenProviders {
 
         @Override public Point getFirstBlock() { return findNextBlock(Point.ORIGIN); }
         @Override public void rollbackTo(Long slot) { throw new UnsupportedOperationException(); }
-        @Override public void storeBlock(byte[] blockHash, Long blockNumber, Long slot, byte[] block) { }
-        @Override public void storeBlockHeader(byte[] blockHash, Long blockNumber, Long slot, byte[] blockHeader) { }
+        @Override public void storeBlock(byte[] blockHash, Long blockNumber, Long slot, byte[] block) { /* read-only: the server never stores */ }
+        @Override public void storeBlockHeader(byte[] blockHash, Long blockNumber, Long slot, byte[] blockHeader) { /* read-only: the server never stores */ }
         @Override public byte[] getBlockHeader(byte[] blockHash) { return null; }
         @Override public byte[] getBlockByNumber(Long blockNumber) { return null; }
         @Override public byte[] getBlockHeaderByNumber(Long blockNumber) { return null; }
