@@ -268,14 +268,17 @@ class ServerQueryCodecGoldenTest {
     }
 
     @Test
-    void recordedInterpreterHasNoDijkstraEra() throws Exception {
-        // cardano-node 11.0.1's hard-fork list ends at Conway: an era query for Dijkstra (7) is not one it answers
-        Recorded r = recordedQueries().stream()
-                .filter(x -> HexUtil.encodeHexString(x.request()).equals("8203820082028100")).findFirst().orElseThrow();
-        InterpreterQueryResult eras = (InterpreterQueryResult) decodeRecorded(new ServerQuery.Interpreter(), r.response());
-        assertThat(eras.eras()).hasSize(Era.Conway.getValue() + 1);
+    void dijkstraScopedQueryDecodes() throws Exception {
+        // Not settled by the transcript: GetInterpreter lists eras only up to the current era's horizon (the recorded
+        // Conway summary ends at [131241600000000000000, 131241600, 1519]). The source settles it: node 11.0.1 pins
+        // ouroboros-consensus ^>= 3.0.1, whose CardanoEras ends ConwayEra, DijkstraEra (TagDijkstra = era 7), and
+        // CardanoNodeToClientVersion13-19 (N2C V17-V23) all enable it. So a Dijkstra-scoped QueryIfCurrent decodes,
+        // and on a Conway ledger gets the era mismatch.
         DataItem dijkstraTip = CborSerializationUtil.deserializeOne(HexUtil.decodeHexString("8200820082078100"));
-        assertThatThrownBy(() -> ServerQueryDecoder.decode(dijkstraTip, V23)).isInstanceOf(UnknownQueryException.class);
+        ServerQuery q = ServerQueryDecoder.decode(dijkstraTip, V23);
+        assertThat(q).isEqualTo(new ServerQuery.LedgerTip(Era.Dijkstra));
+        assertThat(HexUtil.encodeHexString(QueryResultEncoder.encodeBytes(q, new GoldenSnapshot(), V23)))
+                .isEqualTo(HexUtil.encodeHexString(QueryResultEncoder.eraMismatch(Era.Dijkstra, Era.Conway)));
     }
 
     // ---- whole recorded connections through the server ----

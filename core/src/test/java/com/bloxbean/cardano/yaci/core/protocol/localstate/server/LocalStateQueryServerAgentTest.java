@@ -464,6 +464,24 @@ class LocalStateQueryServerAgentTest {
     }
 
     @Test
+    void dijkstraScopedQueryGetsTheEraMismatch() throws Exception {
+        // node 11.0.1 (ouroboros-consensus 3.0.1.0) has Dijkstra in CardanoEras, enabled on N2C V17-V23: on a Conway
+        // ledger a Dijkstra-scoped QueryIfCurrent is answered with EraMismatch, and the connection stays open
+        StubProvider provider = StubProvider.serving(StubSnapshot::new);
+        SocketChannel connection = rawHandshake(start(provider));
+        sendSegment(connection, 7, "8108");
+        assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("8101");
+
+        sendSegment(connection, 7, "8203" + "8200820082078100"); // QueryIfCurrent Dijkstra GetLedgerTip
+        String dijkstra = "8207" + "68" + HexUtil.encodeHexString("Dijkstra".getBytes());
+        String conway = "8206" + "66" + HexUtil.encodeHexString("Conway".getBytes());
+        assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("8204" + "82" + dijkstra + conway);
+
+        sendSegment(connection, 7, "8203" + "820082028101"); // GetCurrentEra: still served
+        assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("820406");
+    }
+
+    @Test
     void immutableTipAcquireAndReAcquire() throws Exception {
         StubProvider provider = StubProvider.serving(StubSnapshot::new);
         SocketChannel connection = rawHandshake(start(provider));
@@ -492,7 +510,7 @@ class LocalStateQueryServerAgentTest {
         assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("820201");
         await(() -> provider.handedOut.get(0).closed, "the old snapshot to be closed");
 
-        // Idle again: a query is a violation, an acquire is served
+        // Idle again: an acquire is served
         provider.answer = serving;
         sendSegment(connection, 7, "8108");
         assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("8101");

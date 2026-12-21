@@ -75,9 +75,11 @@ public final class ServerQueryDecoder {
                 return null;
             }
             Era era = Era.fromInt(uint(ns.get(0)));
-            // Byron queries have other shapes, none served. cardano-node 11.0.1's hard-fork list ends at Conway (its
-            // interpreter answer has 7 eras, Byron to Conway): it does not answer a Dijkstra query, nor does this.
-            if (era == null || era == Era.Byron || era.getValue() > Era.Conway.getValue()) {
+            // Byron queries have other shapes; none is served. Dijkstra (7) is decoded: cardano-node 11.0.1 pins
+            // ouroboros-consensus ^>= 3.0.1, whose CardanoEras ends ConwayEra, DijkstraEra and whose
+            // CardanoNodeToClientVersion13-19 (N2C V17-V23) enable it, so the node answers such a query (with the
+            // era mismatch while the ledger is in Conway) rather than closing the connection.
+            if (era == null || era == Era.Byron) {
                 return null;
             }
             return eraQuery(era, items(ns.get(1)));
