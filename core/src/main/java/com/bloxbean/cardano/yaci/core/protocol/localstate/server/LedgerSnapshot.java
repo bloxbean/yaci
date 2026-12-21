@@ -49,6 +49,10 @@ public interface LedgerSnapshot extends AutoCloseable {
 
     /**
      * The unspent outputs at any of {@code addrs} (raw address bytes).
+     * <p>
+     * {@code addrs} is a {@link java.util.SortedSet} ordered by {@link ServerQuery#BYTES_ORDER}, so membership is by
+     * the bytes' content: {@code contains} and the like work on a copy of an address. Do not copy it into a
+     * {@code HashSet}, whose {@code byte[]} members compare by identity and would match nothing.
      *
      * @return each output's input with the output's CBOR exactly as stored on chain
      */

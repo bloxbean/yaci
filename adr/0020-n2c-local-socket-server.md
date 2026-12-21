@@ -14,8 +14,9 @@ cannot run on it. The goal of this work is to run Ogmios v7.0.0 on Yano instead 
 cardano-node, with no change to Ogmios.
 
 The scope is the calls Ogmios v7.0.0 makes for `submitTransaction`, `evaluateTransaction`,
-`queryNetwork/tip`, `queryLedgerState/eraSummaries`, `queryLedgerState/utxo` (by output
-reference only), and `acquireMempool` / `hasTransaction` / `releaseMempool`. Ogmios also makes
+`queryNetwork/tip`, `queryLedgerState/eraSummaries`, `queryLedgerState/protocolParameters`,
+`queryLedgerState/tip`, `queryLedgerState/utxo` (by output reference only), and
+`acquireMempool` / `hasTransaction` / `nextTransaction` / `sizeOfMempool` / `releaseMempool`. Ogmios also makes
 calls of its own, whatever its clients ask:
 
 - **Handshake.** It proposes N2C V17–V23 (wire `0x8000|n`) with version data `[magic, false]`.
@@ -30,8 +31,8 @@ calls of its own, whatever its clients ask:
   the scripts itself with the Haskell ledger, so the result is exact only if these answers are
   byte-exact. It also reads pending transactions through local tx monitor (`Acquire`, `NextTx`
   until empty, `AwaitAcquire`).
-- **Chain sync** serves full blocks, era-wrapped as `[eraIdx, tag24(block)]`, with up to 1000
-  pipelined `RequestNext`.
+- **Chain sync** serves full blocks: a RollForward carries `tag24(bstr([eraIdx, block]))`, with
+  up to 1000 pipelined `RequestNext`.
 - **Tx monitor** `HasTx` is asked once per era (Conway, Babbage, Alonzo, Mary) for the same
   32-byte id.
 - **Tx submission** `RejectTx` carries the ledger's `ApplyTxError` CBOR, which Ogmios decodes
@@ -45,7 +46,8 @@ completeness; Ogmios does not call it for these methods.
 What Yaci has today (`next` at c6c1f43e):
 
 - `NodeServer` binds TCP only (`NioServerSocketChannel`), and `NodeServerSession.createAgents()`
-  builds a fixed N2N agent set (chain sync, block fetch, tx submission, keep-alive). Sessions
+  builds the N2N agent set (chain sync, block fetch, tx submission, keep-alive, plus whatever
+  app-layer `AgentFactory`s the host registers); there is no way to pass an N2C agent set. Sessions
   are kept in a static map on `NodeServer`, and `MiniProtoServerInboundHandler` removes a closed
   channel through the static `NodeServer.removeSession`.
 - `NodeServerSession` installs `IdleStateHandler(0, 0, 600)`, which closes a connection after 10
@@ -88,9 +90,12 @@ int activeConnections();
 ```
 
 - **Stale socket file.** If a host crashed, its socket file is left at the path. `start()`
-  removes it only if the path is a socket (`Files.isOther`) and a connect attempt is refused. A
-  regular file or directory at the path is never deleted: `start()` throws
-  `IllegalStateException` naming the path.
+  removes it only if the path is a socket (`isOther()`, without following links) and a connect
+  attempt is refused. A regular file or directory at the path is never deleted, and the socket of
+  a live server is never replaced: `start()` throws `IllegalStateException` naming the path.
+- **Failed bind.** Any bind failure (for example a missing parent directory) releases both event
+  loop groups, whose threads are not daemons, and is thrown as `IllegalStateException` with the
+  bind's error as its cause.
 - **No idle timeout.** N2C sessions install no `IdleStateHandler`. The new session constructor
   takes an `idleTimeout` flag; the N2N constructors keep today's 600 s handler.
 - **Per-server state.** A session reports its close through an `onClose` callback instead of the
@@ -99,7 +104,8 @@ int activeConnections();
 ### D2: One connection carries all four local protocols
 
 Ogmios registers all four local mini-protocols on every connection, so every N2C connection
-gets all four server agents, built per connection from `N2CProviders`:
+gets a server agent for each provider the host supplies (all four for Ogmios), built per
+connection from `N2CProviders`:
 
 - `LocalChainSyncServerAgent` (protocol 5)
 - `LocalTxSubmissionServerAgent` (protocol 6)
@@ -111,7 +117,15 @@ gets all four server agents, built per connection from `N2CProviders`:
 Consumer<Channel> onClose)`. After `AcceptVersion`, every agent of a session gets
 `setProtocolVersion(acceptVersion)`, so the query codec can follow the negotiated version.
 
-### D3: The host answers through provider interfaces, called off the event loop
+On an N2C session, a segment for a protocol that no agent serves (its provider was left out, or
+its agent has reached `Done`) closes the connection with a WARN: nothing would ever answer it,
+and the client would wait forever. The N2N session keeps logging it only. Connects, disconnects
+and session closes of N2C sessions are logged at DEBUG, because Ogmios opens two connections per
+request; a write that fails because the peer has gone (inactive channel, closed channel, broken
+pipe, connection reset) is logged at DEBUG instead of ERROR, for N2N too. Other write failures
+stay ERROR.
+
+### D3: The host answers through provider interfaces
 
 Yaci owns the transport and the protocols. The answers come from interfaces the host
 implements:
@@ -120,13 +134,22 @@ implements:
 record N2CProviders(ChainState chain, LocalStateProvider state,
                     LocalTxSubmissionProvider txSubmission,
                     LocalTxMonitorProvider txMonitor, Executor providerExecutor)
+
+new LocalNodeServer(Path socketPath, long networkMagic, N2CProviders providers)
+new LocalChainSyncServerAgent(ChainState chainState)
+new LocalStateQueryServerAgent(LocalStateProvider provider, Executor executor)
+new LocalTxSubmissionServerAgent(LocalTxSubmissionProvider provider, Executor executor)
+new LocalTxMonitorServerAgent(LocalTxMonitorProvider provider, Executor executor)
 ```
+
+A null provider leaves its protocol out; `providerExecutor` is required.
 
 - **Chain sync** uses the existing `ChainState`, which Yano already implements for its N2N
   server. `LocalChainSyncServerAgent(ChainState chainState)` follows `ChainSyncServerAgent`
   (intersection, pipelining, the rollback rule of ADR 0015) with full blocks instead of headers.
-  Blocks are sent as stored: `LocalRollForward.ofRawBlock(byte[] wrappedBlock, Tip tip)` writes
-  `[2, wrappedBlock, tip]` and copies the block bytes unchanged. If the next block's body is no
+  Blocks are sent as stored: `LocalRollForward.ofRawBlock(byte[] wrappedBlock, Tip tip)` takes the
+  era-wrapped block `[era, block]` as block-fetch stores it and writes
+  `[2, tag24(bstr(wrappedBlock)), tip]`, with the block bytes copied unchanged inside the tag. If the next block's body is no
   longer stored (pruned), the agent logs the point and closes the connection instead of waiting.
 - **State query.**
 
@@ -142,13 +165,18 @@ record N2CProviders(ChainState chain, LocalStateProvider state,
   }
   ```
 
-  A snapshot is fixed at the acquired point and is closed on `Release` or `ReAcquire`. UTxO
-  outputs are raw CBOR, so a host that keeps the original output bytes can return them unchanged.
+  A snapshot is fixed at the acquired point and is closed on `Release`, on `ReAcquire` and when
+  the connection closes. A close that comes while a query is still running on the snapshot is
+  deferred until that query returns, so a database-backed snapshot is never closed under a read.
+  UTxO outputs are raw CBOR, so a host that keeps the original output bytes can return them
+  unchanged. `utxoByAddress` receives a `SortedSet<byte[]>` ordered by content, so membership is
+  by the address bytes; a host must not copy it into a `HashSet`.
 - **Tx submission.**
   `interface LocalTxSubmissionProvider { SubmitResult submit(int eraIndex, byte[] txCbor); }`,
   with `SubmitResult` either `Accepted` or `Rejected(int eraIndex, byte[] eraErrorCbor)`. The host
-  supplies the era's error CBOR; Yaci wraps it in the hard-fork `ApplyTxErr` envelope
-  `[1, [2, eraIdx, eraErr]]`.
+  supplies the era's error CBOR; Yaci writes `MsgRejectTx` as `[2, [[eraIdx, eraErr]]]`, the
+  hard-fork `ApplyTxErr` envelope around the era's error exactly as cardano-node 11.0.1 sent it
+  in the recording, with the error bytes spliced in unchanged.
 - **Tx monitor.**
   `interface LocalTxMonitorProvider { MempoolSnapshot current();
   CompletableFuture<MempoolSnapshot> changedAfter(long version); }`, with
@@ -157,19 +185,29 @@ record N2CProviders(ChainState chain, LocalStateProvider state,
   `AwaitAcquire` waits on `changedAfter` without holding a thread. `HasTx` matches the 32-byte id
   only, whatever era the client asked in.
 
-Every provider call runs on `providerExecutor`, never on the Netty event loop. The reply is
-written from the channel's event loop, the way `ChainSyncServerAgent` reposts its sends. A slow
-UTxO lookup on one connection then does not delay other connections on the same loop, including
-Ogmios's health connection.
+Every state-query, tx-submission and tx-monitor provider call runs on `providerExecutor`, never
+on the Netty event loop. The reply is written from the channel's event loop, the way
+`ChainSyncServerAgent` reposts its sends. A slow UTxO lookup on one connection then does not
+delay other connections on the same loop, including Ogmios's health connection.
+
+Chain sync is the exception. `LocalChainSyncServerAgent` reads `ChainState` (`hasPoint`,
+`findNextBlock`, `getBlock`, the tip) on the connection's event loop, as the N2N
+`ChainSyncServerAgent` does, and on the thread that calls
+`LocalNodeServer.notifyNewDataAvailable()`. A `ChainState` served over N2C must therefore be
+fast and non-blocking (an in-memory or local-store read). Moving these reads to the executor is
+left as a follow-up.
+
+The native-image `reflect-config.json` gains `KQueueServerDomainSocketChannel` and
+`EpollServerDomainSocketChannel`, which Netty creates reflectively.
 
 ### D4: The server query codec is the inverse of the client codec
 
 - `ServerQueryDecoder.decode(DataItem query, AcceptVersion v)` returns a `ServerQuery`, a sealed
   interface with one record per query in scope (era-scoped queries carry their `Era`). It throws
   `UnknownQueryException` for anything else.
-- `QueryResultEncoder.encode(ServerQuery q, LedgerSnapshot s, AcceptVersion v)` encodes the
-  result. An era-scoped query for an era other than `s.currentEra()` gets the `QueryIfCurrent`
-  era-mismatch answer.
+- `QueryResultEncoder.encodeBytes(ServerQuery q, LedgerSnapshot s, AcceptVersion v)` returns the
+  result's CBOR bytes as they go into `MsgResult`. An era-scoped query for an era other than
+  `s.currentEra()` gets the `QueryIfCurrent` era-mismatch answer.
 - `ConwayPParamsEncoder` encodes `ProtocolParamUpdate` in the ledger's Conway CBOR, including
   cost-model key order.
 - The four missing client queries are added first (`CurrentEraQuery`, `InterpreterQuery`,
@@ -188,8 +226,8 @@ Ogmios's health connection.
   `N2CVersionData` with the client's `query` flag echoed.
 - A magic mismatch on a common version is answered with `Refuse(ReasonRefused(version, …))`, not
   a version mismatch. No common version is still `ReasonVersionMismatch`.
-- A proposal with `query = true` is answered with the version table (`MsgQueryReply`) and ends the
-  handshake.
+- A proposal with `query = true` is answered with the version table in a new `MsgQueryReply`
+  message (tag 3), and the server closes the connection, as cardano-node does.
 - `AcceptVersionSerializer` writes N2C version data as `[magic, query]` (a bare magic for
   `OldN2CVersionData`) and reads it back as `N2CVersionData`.
 - `N2CVersionTableConstant.v17ToV23(long networkMagic)` gives the server's table: V17 to V23,
@@ -249,9 +287,12 @@ same bytes. `GetUTxOByAddress` has no golden and is tested by round trip with
   - Handshake: Ogmios's proposal gets `AcceptVersion(V23, [magic, false])` equal to the recorded
     reply; magic mismatch refuses with a reason; no common version refuses with a mismatch;
     `query = true` gets the version table; the N2N server handshake is unchanged.
-  - Transport: handshake over a real socket; agents receive the negotiated version; an idle
-    connection stays open past 600 s; a stale socket file is replaced; a regular file at the path
-    is not deleted; `shutdown()` unlinks the socket; two servers in one JVM are independent.
+  - Transport: handshake over a real socket; agents receive the negotiated version; an N2C
+    session installs no idle handler (the N2N one still does); a stale socket file is replaced; a
+    regular file or a directory at the path is not deleted; a failed bind throws
+    `IllegalStateException` and leaves no event-loop threads; a segment for a protocol no agent
+    serves closes the connection; `shutdown()` unlinks the socket; two servers in one JVM are
+    independent.
   - State query: every recorded query decodes to the expected `ServerQuery`; every recorded
     result is re-encoded byte for byte; PParams decode and encode is the identity; UTxO keys
     follow cardano-node's order; input sets decode with and without tag 258; an unknown query
@@ -267,9 +308,14 @@ same bytes. `GetUTxOByAddress` has no golden and is tested by round trip with
     `RollBackward` to the fork point; a pruned next block closes the connection with a logged
     point.
 - The existing yaci test suite passes.
-- End to end (Linux, opt-in so a plain test run needs no Docker): Ogmios v7.0.0 in a container
-  on `LocalNodeServer`, with stub providers serving the transcript's values, stays connected for
-  the whole test, and `queryNetwork/tip`, `queryLedgerState/eraSummaries`,
-  `queryLedgerState/protocolParameters` and `queryLedgerState/utxo` return the same JSON Ogmios
-  returned on cardano-node at capture. `submitTransaction` of the recorded spent transaction
-  returns the same error with `BadInputsUTxO`.
+- End to end (`OgmiosOnLocalNodeServerTest`; Linux, opt-in so a plain test run needs no Docker):
+  Ogmios v7.0.0 in a container on `LocalNodeServer`, with stub providers serving the
+  transcript's values (`GoldenProviders`), stays connected for the whole test, and every call the
+  capture driver made except `evaluateTransaction` (whose transaction is not in the transcript)
+  returns the same JSON Ogmios returned on cardano-node at capture. That includes
+  `submitTransaction` of the recorded spent transaction, which gives Ogmios error 3997 "All inputs
+  are spent...": cardano-node 11's mempool pre-check rejects it before the ledger would report
+  `BadInputsUTxO`.
+- The evidence for byte parity is the golden transcript
+  (`core/src/test/resources/n2c/golden/node-11.0.1-preview/`, see its README) and the tests that
+  replay it, plus the end-to-end run above.

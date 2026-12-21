@@ -48,7 +48,8 @@ import java.util.concurrent.ConcurrentLinkedQueue;
  * {@code [[], 0]}, as cardano-node answers.
  * <p>
  * ChainState is read on the event loop, as the node-to-node server does, and on the thread that calls
- * {@link #onNewDataAvailable()}.
+ * {@link #onNewDataAvailable()}; it is not read through the server's provider executor. A {@code ChainState} served
+ * this way must therefore answer fast and never block: a slow read stalls every connection on the same event loop.
  */
 @Slf4j
 public class LocalChainSyncServerAgent extends Agent<LocalChainSyncAgentListener> {
