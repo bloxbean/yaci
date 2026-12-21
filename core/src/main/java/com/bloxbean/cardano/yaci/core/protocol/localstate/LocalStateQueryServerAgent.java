@@ -118,7 +118,7 @@ public class LocalStateQueryServerAgent extends N2CServerAgent<LocalStateQueryLi
         switch (result) {
             case AcquireResult.Acquired(LedgerSnapshot acquiredSnapshot) -> {
                 if (isDisconnected() || currentState != LocalStateQueryState.Acquiring) {
-                    closeQuietly(acquiredSnapshot);
+                    closeOnExecutor(acquiredSnapshot);
                     return;
                 }
                 snapshot = acquiredSnapshot;

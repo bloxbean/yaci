@@ -357,6 +357,42 @@ class LocalStateQueryServerAgentTest {
     }
 
     @Test
+    void snapshotAcquiredAfterDisconnectIsClosedOnTheExecutor() throws Exception {
+        CountDownLatch acquireStarted = new CountDownLatch(1);
+        CountDownLatch finishAcquire = new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<String> closeThread = new java.util.concurrent.atomic.AtomicReference<>();
+        StubSnapshot late = new StubSnapshot() {
+            @Override
+            public void close() {
+                closeThread.set(Thread.currentThread().getName());
+                super.close();
+            }
+        };
+        StubProvider provider = new StubProvider(target -> {
+            acquireStarted.countDown();
+            try {
+                finishAcquire.await(10, TimeUnit.SECONDS); // the client leaves while the provider is still acquiring
+            } catch (InterruptedException _) {
+                Thread.currentThread().interrupt();
+            }
+            return new LocalStateProvider.AcquireResult.Acquired(late);
+        });
+        Path socket = start(provider);
+        LocalNodeServer server = servers.get(servers.size() - 1);
+        Client client = new Client(socket);
+        client.acquire(null);
+        assertThat(acquireStarted.await(10, TimeUnit.SECONDS)).isTrue();
+
+        client.connection.shutdown();
+        await(() -> server.activeConnections() == 0, "the server to see the disconnect");
+        finishAcquire.countDown();
+
+        await(() -> late.closed, "the late snapshot to be closed");
+        // a host's close may block (a RocksDB snapshot, a pooled connection): it must not run on an event loop
+        assertThat(closeThread.get()).startsWith(PROVIDER_THREAD);
+    }
+
+    @Test
     void slowProviderDoesNotBlockOtherConnections() throws Exception {
         CountDownLatch slowCallStarted = new CountDownLatch(1);
         CountDownLatch releaseSlowCall = new CountDownLatch(1);
