@@ -9,8 +9,14 @@ import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgent;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgentListener;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.*;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2CVersionTableConstant;
+import com.bloxbean.cardano.yaci.core.network.server.handlers.MiniProtoServerInboundHandler;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.timeout.IdleStateHandler;
+import org.apache.log4j.AppenderSkeleton;
+import org.apache.log4j.Level;
+import org.apache.log4j.Logger;
+import org.apache.log4j.spi.LoggingEvent;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -28,10 +34,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.*;
 
 // the raw clients block on read; a server that never closes must fail a test, not hang the build
@@ -336,6 +344,73 @@ class LocalNodeServerTest {
         NullPointerException e = assertThrows(NullPointerException.class,
                 () -> new N2CProviders(null, null, null, null, null));
         assertTrue(e.getMessage().contains("providerExecutor"), e.getMessage());
+    }
+
+    @Test
+    void localConnectionLifecycleIsNotLoggedAtInfo() throws Exception {
+        List<LoggingEvent> events = new CopyOnWriteArrayList<>();
+        AppenderSkeleton appender = capturing(events);
+        List<Logger> loggers = List.of(Logger.getLogger(NodeServerSession.class),
+                Logger.getLogger(MiniProtoServerInboundHandler.class));
+        loggers.forEach(l -> l.addAppender(appender));
+        try {
+            Path socket = dir.resolve("n2c.sock");
+            LocalNodeServer server = server(socket);
+            server.start();
+            SocketChannel connection = rawConnect(socket);
+            sendHandshake(connection, N2CVersionTableConstant.v17ToV23(MAGIC));
+            readSegment(connection);
+            connection.close();
+            await(() -> server.activeConnections() == 0, "the session to be released");
+            await(() -> events.stream().anyMatch(e -> e.getRenderedMessage().startsWith("Client disconnected")),
+                    "the disconnect to be logged");
+
+            // Ogmios opens two connections per request: connect, close and disconnect are DEBUG on a local socket
+            assertThat(events).filteredOn(e -> e.getLevel().isGreaterOrEqual(Level.INFO))
+                    .extracting(LoggingEvent::getRenderedMessage)
+                    .noneMatch(m -> m.startsWith("Client connected") || m.startsWith("Closing session")
+                            || m.startsWith("Client disconnected"));
+        } finally {
+            loggers.forEach(l -> l.removeAppender(appender));
+        }
+    }
+
+    @Test
+    void n2nSessionCloseIsStillLoggedAtInfo() {
+        List<LoggingEvent> events = new CopyOnWriteArrayList<>();
+        AppenderSkeleton appender = capturing(events);
+        Logger logger = Logger.getLogger(NodeServerSession.class);
+        logger.addAppender(appender);
+        EmbeddedChannel channel = new EmbeddedChannel();
+        try {
+            NodeServerSession session = new NodeServerSession(channel, N2NVersionTableConstant.v11AndAbove(42),
+                    null, null, null);
+            session.close();
+
+            assertThat(events).filteredOn(e -> e.getRenderedMessage().startsWith("Closing session"))
+                    .extracting(LoggingEvent::getLevel).isNotEmpty().containsOnly(Level.INFO);
+        } finally {
+            logger.removeAppender(appender);
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    private static AppenderSkeleton capturing(List<LoggingEvent> events) {
+        return new AppenderSkeleton() {
+            @Override
+            protected void append(LoggingEvent event) {
+                events.add(event);
+            }
+
+            @Override
+            public void close() {
+            }
+
+            @Override
+            public boolean requiresLayout() {
+                return false;
+            }
+        };
     }
 
     @Test

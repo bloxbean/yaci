@@ -208,7 +208,12 @@ public class NodeServerSession {
     }
 
     public void close() {
-        log.info("Closing session for client: {}", clientChannel.remoteAddress());
+        // a local client such as Ogmios opens and closes connections all the time: that is not news at INFO
+        if (localSession) {
+            log.debug("Closing session for client: {}", clientChannel.remoteAddress());
+        } else {
+            log.info("Closing session for client: {}", clientChannel.remoteAddress());
+        }
         clientChannel.close();
     }
 

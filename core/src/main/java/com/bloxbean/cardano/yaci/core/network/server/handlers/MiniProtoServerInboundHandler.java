@@ -21,7 +21,12 @@ public class MiniProtoServerInboundHandler extends SimpleChannelInboundHandler<S
 
     @Override
     public void channelActive(ChannelHandlerContext ctx) {
-        log.info("Client connected: {}", ctx.channel().remoteAddress());
+        // local (N2C) clients reconnect constantly, so their connects and disconnects are DEBUG
+        if (session.isLocalSession()) {
+            log.debug("Client connected: {}", ctx.channel().remoteAddress());
+        } else {
+            log.info("Client connected: {}", ctx.channel().remoteAddress());
+        }
         session.getHandshakeAgent().setChannel(ctx.channel());
     }
 
@@ -119,7 +124,11 @@ public class MiniProtoServerInboundHandler extends SimpleChannelInboundHandler<S
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) {
-        log.info("Client disconnected: {}", ctx.channel().remoteAddress());
+        if (session.isLocalSession()) {
+            log.debug("Client disconnected: {}", ctx.channel().remoteAddress());
+        } else {
+            log.info("Client disconnected: {}", ctx.channel().remoteAddress());
+        }
 
         // Notify all agents about disconnection
         for (Agent agent : session.getAgents()) {
