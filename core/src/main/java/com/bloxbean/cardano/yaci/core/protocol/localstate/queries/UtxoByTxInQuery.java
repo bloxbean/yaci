@@ -10,13 +10,13 @@ import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2CVersionTableConstant;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.api.Era;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.api.EraQuery;
+import com.bloxbean.cardano.yaci.core.protocol.localstate.server.ServerQuery;
 import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
 import com.bloxbean.cardano.yaci.core.util.HexUtil;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
 
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
@@ -28,16 +28,11 @@ public class UtxoByTxInQuery implements EraQuery<UtxoByTxInQueryResult> {
     private Era era;
     private Set<TransactionInput> inputs;
 
-    /** CCL's TransactionInput has no ordering: tx hash bytes, unsigned lexicographic, then index. */
-    private static final Comparator<TransactionInput> ORDER = Comparator
-            .<TransactionInput, byte[]>comparing(i -> HexUtil.decodeHexString(i.getTransactionId()),
-                    java.util.Arrays::compareUnsigned)
-            .thenComparingInt(TransactionInput::getIndex);
-
     @Override
     public DataItem serialize(AcceptVersion protocolVersion) {
+        // CCL's TransactionInput has no ordering of its own; the server decodes sets in this same order
         List<TransactionInput> sorted = new ArrayList<>(inputs);
-        sorted.sort(ORDER);
+        sorted.sort(ServerQuery.TX_IN_ORDER);
 
         Array set = new Array();
         for (TransactionInput in : sorted) {

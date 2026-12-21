@@ -6,6 +6,7 @@ import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.N2CVersionData;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2CVersionTableConstant;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.api.Era;
+import com.bloxbean.cardano.yaci.core.protocol.localstate.server.ServerQuery;
 import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
 import com.bloxbean.cardano.yaci.core.util.HexUtil;
 import org.junit.jupiter.api.Test;
@@ -44,6 +45,35 @@ class UtxoByTxInQueryTest {
         DataItem di = new UtxoByTxInQuery(Era.Conway, unsorted()).serialize(V23);
 
         assertThat(HexUtil.encodeHexString(CborSerializationUtil.serialize(di))).isEqualTo(expected);
+    }
+
+    /**
+     * Haskell's derived Ord on TxIn: hash bytes compared unsigned (a byte 0x80 or above sorts after 0x7f, where a
+     * signed Java byte would put it first), then the index as a number (256 after 255, though its CBOR is longer).
+     */
+    @Test
+    void sortsHashUnsignedThenIndexNumerically() {
+        String low = "7f" + "00".repeat(31);
+        String high = "80" + "00".repeat(31);
+        Set<TransactionInput> inputs = new LinkedHashSet<>();
+        inputs.add(new TransactionInput(high, 0));
+        inputs.add(new TransactionInput(low, 256));
+        inputs.add(new TransactionInput(low, 255));
+        inputs.add(new TransactionInput(low, 1));
+
+        String expected = "d90102" + "84"
+                + "82" + "5820" + low + "01"
+                + "82" + "5820" + low + "18ff"
+                + "82" + "5820" + low + "190100"
+                + "82" + "5820" + high + "00";
+
+        DataItem di = new UtxoByTxInQuery(Era.Conway, inputs).serialize(V23);
+        assertThat(HexUtil.encodeHexString(CborSerializationUtil.serialize(di))).endsWith(expected);
+
+        // the server decodes the set into the same order, from the one comparator both sides share
+        assertThat(new ServerQuery.UtxoByTxIn(Era.Conway, inputs).inputs()).containsExactly(
+                new TransactionInput(low, 1), new TransactionInput(low, 255), new TransactionInput(low, 256),
+                new TransactionInput(high, 0));
     }
 
     @Test
