@@ -39,11 +39,16 @@ import java.util.concurrent.ConcurrentLinkedQueue;
  * oldest), the same tracking of the client's chain and rollback to the newest of its points still on ours (ADR 0015),
  * and replies written only on the event loop. It differs in what it sends and in one failure:
  * <ul>
- *     <li>a RollForward carries the stored block bytes ({@link ChainState#getBlock}), copied as they are;</li>
+ *     <li>a RollForward carries the stored block ({@link ChainState#getBlock}, {@code [era, block]} as block-fetch
+ *     stores it) copied byte-for-byte inside {@code tag24(bstr)}, as cardano-node sends it;</li>
  *     <li>a next block whose body is no longer stored (pruned) closes the connection with a WARN naming the point,
  *     where waiting would leave the client stuck behind a block it can never get.</li>
  * </ul>
- * ChainState is read on the event loop, as the node-to-node server does.
+ * Origin is always on the chain, so {@code FindIntersect [Origin]} is found even on an empty chain, with the tip
+ * {@code [[], 0]}, as cardano-node answers.
+ * <p>
+ * ChainState is read on the event loop, as the node-to-node server does, and on the thread that calls
+ * {@link #onNewDataAvailable()}.
  */
 @Slf4j
 public class LocalChainSyncServerAgent extends Agent<LocalChainSyncAgentListener> {
@@ -185,12 +190,10 @@ public class LocalChainSyncServerAgent extends Agent<LocalChainSyncAgentListener
         ChainTip chainTip = chainState.getTip();
         Point[] offered = findIntersect.getPoints() == null ? new Point[0] : findIntersect.getPoints();
         Point intersection = null;
-        if (chainTip != null) {
-            for (Point point : offered) {
-                if (point != null && chainState.hasPoint(point)) { // hasPoint counts Point.ORIGIN while there is a tip
-                    intersection = point;
-                    break;
-                }
+        for (Point point : offered) {
+            if (point != null && onChain(point)) {
+                intersection = point;
+                break;
             }
         }
         Tip tip = tipOf(chainTip);
@@ -221,18 +224,16 @@ public class LocalChainSyncServerAgent extends Agent<LocalChainSyncAgentListener
 
     /** @return true if the oldest unanswered request got its RollForward/RollBackward, false if it has to wait */
     private boolean answerOldestRequest() {
-        ChainTip chainTip = chainState.getTip();
-        if (chainTip == null)
-            return awaitReply(); // nothing stored yet
         if (clientChain.isEmpty()) {
             // No FindIntersect yet: the read pointer starts at origin, and the first reply rolls the client back to it
             clientChain.addLast(Point.ORIGIN);
             lastSentPoint = null;
         }
-        if (lastSentPoint == null || !chainState.hasPoint(lastSentPoint))
+        if (lastSentPoint == null || !onChain(lastSentPoint))
             return rollBack();
-        if (isAtTip(lastSentPoint, chainTip))
-            return awaitReply();
+        ChainTip chainTip = chainState.getTip();
+        if (chainTip == null || isAtTip(lastSentPoint, chainTip))
+            return awaitReply(); // nothing stored yet, or the client has the tip
         Point next = chainState.findNextBlock(lastSentPoint);
         // Announce only blocks up to the advertised tip, as the node-to-node server does
         if (next == null || next.getSlot() > chainTip.getSlot())
@@ -245,8 +246,6 @@ public class LocalChainSyncServerAgent extends Agent<LocalChainSyncAgentListener
             closeConnection("the next block, slot " + next.getSlot() + " hash " + next.getHash() + ", is not stored");
             return false;
         }
-        // TODO(golden T9b): the stored bytes go out as they are; whether N2C needs them wrapped (tag 24) is settled
-        //  against the cardano-node transcript
         enqueueReply(LocalRollForward.ofRawBlock(block, tipOf(chainTip)));
         lastSentPoint = next;
         clientChain.addLast(next);
@@ -257,7 +256,7 @@ public class LocalChainSyncServerAgent extends Agent<LocalChainSyncAgentListener
 
     /** RollBackward to the newest point of the client's chain still on ours (ADR 0015 D2), or close (D3). */
     private boolean rollBack() {
-        while (!clientChain.isEmpty() && !chainState.hasPoint(clientChain.peekLast()))
+        while (!clientChain.isEmpty() && !onChain(clientChain.peekLast()))
             clientChain.removeLast();
         Point target = clientChain.peekLast();
         if (target == null) {
@@ -304,6 +303,11 @@ public class LocalChainSyncServerAgent extends Agent<LocalChainSyncAgentListener
     private Object remote() {
         Channel channel = getChannel();
         return channel != null ? channel.remoteAddress() : "unknown";
+    }
+
+    /** Origin is on every chain, an empty one included; other points while {@link ChainState#hasPoint} says so. */
+    private boolean onChain(Point point) {
+        return point.getHash() == null || chainState.hasPoint(point);
     }
 
     private static boolean isAtTip(Point point, ChainTip tip) {

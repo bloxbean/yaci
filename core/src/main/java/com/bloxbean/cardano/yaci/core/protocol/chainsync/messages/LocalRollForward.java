@@ -8,6 +8,8 @@ import com.bloxbean.cardano.yaci.core.protocol.chainsync.serializers.LocalRollFo
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 
+import java.util.Objects;
+
 @Getter
 @NoArgsConstructor
 public class LocalRollForward implements Message {
@@ -15,7 +17,7 @@ public class LocalRollForward implements Message {
     private ByronMainBlock byronBlock;
     private Block block;
     private Tip tip;
-    /** The block item exactly as it goes on the wire; set only on the server side, see {@link #ofRawBlock}. */
+    /** The block as stored, the MsgBlock payload {@code [era, block]}; set only on the server side, see {@link #ofRawBlock}. */
     private byte[] rawBlock;
 
     /** A RollForward as a client decodes it. */
@@ -27,12 +29,13 @@ public class LocalRollForward implements Message {
     }
 
     /**
-     * A RollForward a server sends: {@code serialize()} writes {@code [2, wrappedBlock, tip]} with
-     * {@code wrappedBlock} copied byte-for-byte, so it must already be one complete CBOR data item.
+     * A RollForward a server sends. {@code wrappedBlock} is the era-wrapped block {@code [era, block]} as block-fetch
+     * stores it (a node-to-node MsgBlock's payload, without its tag 24); {@code serialize()} writes
+     * {@code [2, tag24(bstr(wrappedBlock)), tip]} with those bytes copied byte-for-byte inside the tag.
      */
     public static LocalRollForward ofRawBlock(byte[] wrappedBlock, Tip tip) {
         LocalRollForward rollForward = new LocalRollForward(null, null, null, tip);
-        rollForward.rawBlock = java.util.Objects.requireNonNull(wrappedBlock, "wrappedBlock");
+        rollForward.rawBlock = Objects.requireNonNull(wrappedBlock, "wrappedBlock");
         return rollForward;
     }
 

@@ -52,9 +52,9 @@ public enum LocalRollForwardSerializer implements Serializer<LocalRollForward> {
     }
 
     /**
-     * Writes {@code [2, block, tip]} with the block copied byte-for-byte from {@link LocalRollForward#getRawBlock()}:
-     * a block is served as stored, never decoded and re-encoded, so it stays byte-identical to what the producer
-     * signed and hashed.
+     * Writes {@code [2, tag24(bstr(block)), tip]}, the form cardano-node sends, with the block copied byte-for-byte
+     * from {@link LocalRollForward#getRawBlock()} inside the tag: a block is served as stored, never decoded and
+     * re-encoded, so it stays byte-identical to what the producer signed and hashed.
      */
     @Override
     public byte[] serialize(LocalRollForward object) {
@@ -64,12 +64,35 @@ public enum LocalRollForwardSerializer implements Serializer<LocalRollForward> {
         if (object.getTip() == null)
             throw new IllegalArgumentException("A LocalRollForward needs a tip");
         byte[] tip = CborSerializationUtil.serialize(TipSerializer.INSTANCE.serializeDI(object.getTip()));
-        ByteArrayOutputStream out = new ByteArrayOutputStream(2 + block.length + tip.length);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(16 + block.length + tip.length);
         out.write(0x83); // array(3)
         out.write(0x02); // MsgRollForward
+        out.write(0xd8);
+        out.write(0x18); // tag 24: CBOR-in-CBOR
+        writeByteStringHeader(out, block.length);
         out.writeBytes(block);
         out.writeBytes(tip);
         return out.toByteArray();
+    }
+
+    /** A definite-length byte string header (major type 2) in its shortest form, as cardano-node writes it. */
+    private static void writeByteStringHeader(ByteArrayOutputStream out, int length) {
+        if (length < 24) {
+            out.write(0x40 | length);
+        } else if (length < 0x100) {
+            out.write(0x58);
+            out.write(length);
+        } else if (length < 0x10000) {
+            out.write(0x59);
+            out.write(length >> 8);
+            out.write(length);
+        } else {
+            out.write(0x5a);
+            out.write(length >>> 24);
+            out.write(length >> 16);
+            out.write(length >> 8);
+            out.write(length);
+        }
     }
 
     /** No data-item form: it would re-encode the block. Use {@link #serialize(LocalRollForward)}. */
