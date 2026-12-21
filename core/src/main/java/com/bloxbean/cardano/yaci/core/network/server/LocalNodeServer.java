@@ -90,7 +90,13 @@ public class LocalNodeServer {
         this.agentsPerConnection = Objects.requireNonNull(agentsPerConnection, "agentsPerConnection");
     }
 
-    /** Binds the socket and returns; connections are served on the server's own threads. */
+    /**
+     * Binds the socket and returns; connections are served on the server's own threads.
+     *
+     * @throws IllegalStateException if the server is already started, if the path holds something other than a
+     *                               stale socket, or if the bind fails (the cause is the bind's error); a failed
+     *                               start leaves no threads behind
+     */
     public synchronized void start() {
         if (serverChannel != null) {
             throw new IllegalStateException("LocalNodeServer is already started on " + socketPath);
@@ -123,7 +129,9 @@ public class LocalNodeServer {
             serverChannel = bound.channel();
             socketBound = true;
             log.info("LocalNodeServer listening on {}", socketPath);
-        } catch (RuntimeException e) {
+        } catch (Exception e) {
+            // Netty rethrows a failed bind's IOException (NativeIoException) unchecked, so catch Exception, not
+            // RuntimeException; the groups' threads are not daemons and would outlive the failed start
             releaseGroups();
             throw new IllegalStateException("Cannot bind the N2C socket " + socketPath + ": " + e, e);
         }
@@ -184,10 +192,6 @@ public class LocalNodeServer {
         }
     }
 
-    /**
-     * A previous run that was killed leaves its socket file behind, and bind fails on it. Delete it only if it is
-     * a socket nobody answers on; never a regular file, and never the socket of a live server.
-     */
     private static boolean isOther(Path path) {
         try {
             return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).isOther();
@@ -196,6 +200,10 @@ public class LocalNodeServer {
         }
     }
 
+    /**
+     * A previous run that was killed leaves its socket file behind, and bind fails on it. Delete it only if it is
+     * a socket nobody answers on; never a regular file or directory, and never the socket of a live server.
+     */
     private void removeStaleSocket() {
         if (!Files.exists(socketPath, LinkOption.NOFOLLOW_LINKS)) {
             return;

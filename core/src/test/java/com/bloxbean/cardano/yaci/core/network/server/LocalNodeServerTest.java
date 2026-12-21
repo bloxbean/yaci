@@ -27,6 +27,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -209,6 +210,37 @@ class LocalNodeServerTest {
 
         assertTrue(e.getMessage().contains(file.toString()), e.getMessage());
         assertEquals("do not delete", Files.readString(file));
+    }
+
+    @Test
+    void refusesToDeleteDirectory() throws Exception {
+        Path directory = Files.createDirectory(dir.resolve("n2c.sock"));
+        Path inside = Files.writeString(directory.resolve("keep.txt"), "keep");
+
+        IllegalStateException e = assertThrows(IllegalStateException.class, () -> server(directory).start());
+
+        assertTrue(e.getMessage().contains(directory.toString()), e.getMessage());
+        assertTrue(Files.isDirectory(directory));
+        assertEquals("keep", Files.readString(inside));
+    }
+
+    @Test
+    void failedBindReleasesEventLoopThreads() throws Exception {
+        Set<Thread> before = Set.copyOf(Thread.getAllStackTraces().keySet());
+        Path socket = dir.resolve("missing").resolve("n2c.sock");
+
+        IllegalStateException e = assertThrows(IllegalStateException.class, () -> server(socket).start());
+
+        assertTrue(e.getMessage().contains(socket.toString()), e.getMessage());
+        assertNotNull(e.getCause(), "the bind failure is the cause");
+        await(() -> Thread.getAllStackTraces().keySet().stream()
+                        .filter(t -> !before.contains(t))
+                        .noneMatch(t -> t.isAlive() && isEventLoopThread(t)),
+                "the event-loop threads of the failed start to stop");
+    }
+
+    private static boolean isEventLoopThread(Thread t) {
+        return t.getName().startsWith("kQueueEventLoopGroup") || t.getName().startsWith("epollEventLoopGroup");
     }
 
     @Test
