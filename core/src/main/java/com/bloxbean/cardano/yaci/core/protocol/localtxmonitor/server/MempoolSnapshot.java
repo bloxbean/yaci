@@ -1,5 +1,8 @@
 package com.bloxbean.cardano.yaci.core.protocol.localtxmonitor.server;
 
+import com.bloxbean.cardano.yaci.core.util.HexUtil;
+
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
@@ -41,6 +44,27 @@ public record MempoolSnapshot(long slot, long version, List<MempoolTx> txs, long
             if (txId.length != 32) {
                 throw new IllegalArgumentException("a transaction id is 32 bytes, not " + txId.length);
             }
+        }
+
+        /** Equal when the era and both byte arrays are equal, not when they are the same arrays. */
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof MempoolTx(int otherEra, byte[] otherId, byte[] otherCbor)
+                    && eraIndex == otherEra
+                    && Arrays.equals(txId, otherId)
+                    && Arrays.equals(txCbor, otherCbor);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(eraIndex, Arrays.hashCode(txId), Arrays.hashCode(txCbor));
+        }
+
+        /** The id and the CBOR as hex. */
+        @Override
+        public String toString() {
+            return "MempoolTx[eraIndex=" + eraIndex + ", txId=" + HexUtil.encodeHexString(txId)
+                    + ", txCbor=" + HexUtil.encodeHexString(txCbor) + "]";
         }
     }
 }

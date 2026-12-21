@@ -1,5 +1,9 @@
 package com.bloxbean.cardano.yaci.core.protocol.localtx.server;
 
+import com.bloxbean.cardano.yaci.core.util.HexUtil;
+
+import java.util.Arrays;
+
 /**
  * What a local tx submission server (mini-protocol 6) submits transactions to. Called off the connection's event
  * loop, so a provider may block on the node's mempool or ledger.
@@ -29,6 +33,26 @@ public interface LocalTxSubmissionProvider {
                 if (eraIndex < 0) {
                     throw new IllegalArgumentException("eraIndex must not be negative: " + eraIndex);
                 }
+            }
+
+            /** Equal when the era and the error bytes are equal, not when they are the same array. */
+            @Override
+            public boolean equals(Object o) {
+                return o instanceof Rejected(int otherEra, byte[] otherCbor)
+                        && eraIndex == otherEra
+                        && Arrays.equals(eraErrorCbor, otherCbor);
+            }
+
+            @Override
+            public int hashCode() {
+                return 31 * Integer.hashCode(eraIndex) + Arrays.hashCode(eraErrorCbor);
+            }
+
+            /** The error CBOR as hex. */
+            @Override
+            public String toString() {
+                return "Rejected[eraIndex=" + eraIndex + ", eraErrorCbor="
+                        + (eraErrorCbor != null ? HexUtil.encodeHexString(eraErrorCbor) : "null") + "]";
             }
         }
     }

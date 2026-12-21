@@ -18,6 +18,7 @@ import com.bloxbean.cardano.yaci.core.protocol.localstate.server.UnknownQueryExc
 import com.bloxbean.cardano.yaci.core.util.HexUtil;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
@@ -155,8 +156,26 @@ public class LocalStateQueryServerAgent extends N2CServerAgent<LocalStateQueryLi
         }, this::queryReturned);
     }
 
-    /** A query's encoded result, or why this server does not answer it. */
-    private record Answer(byte[] result, UnknownQueryException unknown) {
+    /** A query's encoded result, or why this server does not answer it. Equality and text follow the result's bytes. */
+    record Answer(byte[] result, UnknownQueryException unknown) {
+
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof Answer(byte[] otherResult, UnknownQueryException otherUnknown)
+                    && Arrays.equals(result, otherResult)
+                    && Objects.equals(unknown, otherUnknown);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * Arrays.hashCode(result) + Objects.hashCode(unknown);
+        }
+
+        @Override
+        public String toString() {
+            return "Answer[result=" + (result != null ? HexUtil.encodeHexString(result) : "null")
+                    + ", unknown=" + unknown + "]";
+        }
     }
 
     /** As cardano-node does for a query it cannot decode: close the connection; the query is logged as received. */
