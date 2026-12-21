@@ -71,6 +71,13 @@ public class MiniProtoServerInboundHandler extends SimpleChannelInboundHandler<S
                     }
                 }
                 if (!messageHandled) {
+                    if (session.isLocalSession()) {
+                        // nothing will ever answer, so the client would wait forever; cardano-node closes too
+                        log.warn("No agent serves protocol {} on this connection, closing it: {}",
+                                segment.getProtocol(), ctx.channel().remoteAddress());
+                        ctx.close();
+                        return;
+                    }
                     log.warn("No agent found to handle protocol {}", segment.getProtocol());
                 }
             }

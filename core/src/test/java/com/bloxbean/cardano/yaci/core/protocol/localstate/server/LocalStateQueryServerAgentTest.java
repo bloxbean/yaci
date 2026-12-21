@@ -526,13 +526,11 @@ class LocalStateQueryServerAgentTest {
         sendSegment(connection, 7, "8105" + "8107"); // MsgRelease, MsgDone
         await(() -> provider.handedOut.get(0).closed, "the released snapshot to be closed");
 
-        // Done: the protocol is over; the server routes nothing more to it (as for every finished N2C agent), and
-        // the connection stays open for the other protocols
+        // Done: the protocol is over and nothing will answer it again, so a further message closes the connection
+        // (as for every finished N2C agent) instead of leaving the client waiting
         sendSegment(connection, 7, "8108");
-        Thread.sleep(300);
+        assertThat(connection.read(ByteBuffer.allocate(1))).as("the server must close the connection").isEqualTo(-1);
         assertThat(provider.targets).hasSize(1);
-        connection.configureBlocking(false);
-        assertThat(connection.read(ByteBuffer.allocate(1))).as("open, nothing sent").isZero();
     }
 
 

@@ -55,8 +55,15 @@ class LocalNodeServerTest {
 
     /** An agent that records the version it is told about. Never exchanges messages. */
     static class ProbeAgent extends Agent<AgentListener> {
+        private final boolean done;
+
         ProbeAgent() {
+            this(false);
+        }
+
+        ProbeAgent(boolean done) {
             super(false);
+            this.done = done;
         }
 
         @Override
@@ -66,7 +73,7 @@ class LocalNodeServerTest {
 
         @Override
         public boolean isDone() {
-            return false;
+            return done;
         }
 
         @Override
@@ -105,9 +112,12 @@ class LocalNodeServerTest {
     }
 
     private static void sendHandshake(SocketChannel channel, VersionTable table) throws IOException {
-        byte[] payload = new ProposedVersions(table).serialize();
+        sendSegment(channel, 0, new ProposedVersions(table).serialize());
+    }
+
+    private static void sendSegment(SocketChannel channel, int protocol, byte[] payload) throws IOException {
         ByteBuffer buf = ByteBuffer.allocate(8 + payload.length);
-        buf.putInt(0).putShort((short) 0).putShort((short) payload.length).put(payload).flip();
+        buf.putInt(0).putShort((short) protocol).putShort((short) payload.length).put(payload).flip();
         while (buf.hasRemaining()) channel.write(buf);
     }
 
@@ -293,6 +303,39 @@ class LocalNodeServerTest {
         byte[] reply = readSegment(toB);
         assertTrue(reply.length > 0);
         assertTrue(Files.exists(socketB));
+    }
+
+    @Test
+    void segmentForProtocolWithoutAgentClosesConnection() throws Exception {
+        Path socket = dir.resolve("n2c.sock");
+        server(socket, new ProbeAgent()).start(); // serves protocol 7 only
+        SocketChannel connection = rawConnect(socket);
+        sendHandshake(connection, N2CVersionTableConstant.v17ToV23(MAGIC));
+        readSegment(connection);
+
+        sendSegment(connection, 9, new byte[]{(byte) 0x81, 0x01}); // tx monitor: no agent on this server
+
+        assertEquals(-1, connection.read(ByteBuffer.allocate(1)), "the server must close, not leave the client hanging");
+    }
+
+    @Test
+    void segmentForFinishedAgentClosesConnection() throws Exception {
+        Path socket = dir.resolve("n2c.sock");
+        server(socket, new ProbeAgent(true)).start();
+        SocketChannel connection = rawConnect(socket);
+        sendHandshake(connection, N2CVersionTableConstant.v17ToV23(MAGIC));
+        readSegment(connection);
+
+        sendSegment(connection, 7, new byte[]{(byte) 0x81, 0x00});
+
+        assertEquals(-1, connection.read(ByteBuffer.allocate(1)), "the server must close, not leave the client hanging");
+    }
+
+    @Test
+    void providersRequireAnExecutor() {
+        NullPointerException e = assertThrows(NullPointerException.class,
+                () -> new N2CProviders(null, null, null, null, null));
+        assertTrue(e.getMessage().contains("providerExecutor"), e.getMessage());
     }
 
     @Test

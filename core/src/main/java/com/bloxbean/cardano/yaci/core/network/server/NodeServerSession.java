@@ -188,6 +188,11 @@ public class NodeServerSession {
         return !(appOnly || localSession) || (handshakeComplete && clientChannel.isActive());
     }
 
+    /** Whether this is a node-to-client (local socket) session, built by the agent-list constructor. */
+    public boolean isLocalSession() {
+        return localSession;
+    }
+
     /** The channel went inactive: release whatever tracks this session. */
     public void channelClosed(Channel channel) {
         close();
