@@ -179,30 +179,20 @@ public class LocalTxMonitorServerAgent extends N2CServerAgent<LocalTxMonitorList
         } else if (message instanceof MsgHasTx hasTx) {
             reply(new MsgReplyHasTx(contains(hasTx.getTxnId())));
         } else {
-            // word32 on the wire: the ints carry the bit pattern and the serializer reads them as unsigned
-            reply(new MsgReplyGetSizes(word32(acquired.capacityBytes()), word32(acquired.sizeBytes()),
+            // word32 on the wire (MempoolSnapshot checks the range): the ints carry the bit pattern, read as unsigned
+            reply(new MsgReplyGetSizes((int) acquired.capacityBytes(), (int) acquired.sizeBytes(),
                     acquired.txs().size()));
         }
     }
 
     private boolean contains(String txIdHex) {
-        byte[] id = HexUtil.decodeHexString(txIdHex);
-        if (id.length != 32) {
-            return false;
-        }
+        byte[] id = HexUtil.decodeHexString(txIdHex); // 32 bytes: the decoder refuses any other length
         for (MempoolTx tx : acquired.txs()) {
             if (Arrays.equals(tx.txId(), id)) {
                 return true;
             }
         }
         return false;
-    }
-
-    private static int word32(long value) {
-        if (value < 0 || value > 0xFFFF_FFFFL) {
-            throw new IllegalStateException("not a word32: " + value);
-        }
-        return (int) value;
     }
 
     @Override

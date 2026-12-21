@@ -213,7 +213,8 @@ public class LocalTxMonitorSerializers {
         /**
          * Server side: {@code [7, txId]}, where the id is either the bare 32-byte string (as Yaci's client sends it) or
          * the hard-fork-combinator form {@code [eraIndex, txId]}; the era index is dropped, because a transaction id
-         * is the same in every era.
+         * is the same in every era (the recording of cardano-node 11.0.1 against Ogmios shows the era-tagged form).
+         * An id that is not 32 bytes does not decode.
          */
         @Override
         public MsgHasTx deserializeDI(DataItem di) {
@@ -227,7 +228,10 @@ public class LocalTxMonitorSerializers {
                     throw new IllegalStateException("Invalid era-tagged tx id length: " + eraItems.size());
                 id = eraItems.get(1);
             }
-            return new MsgHasTx(HexUtil.encodeHexString(((ByteString) id).getBytes()));
+            byte[] txId = ((ByteString) id).getBytes();
+            if (txId.length != 32) // the node's codec rejects it too, which ends the connection
+                throw new IllegalStateException("Invalid tx id length. Expected : 32 Found: " + txId.length);
+            return new MsgHasTx(HexUtil.encodeHexString(txId));
         }
 
         @Override

@@ -5,12 +5,17 @@ import com.bloxbean.cardano.yaci.core.network.server.N2CProviders;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.ProposedVersions;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2CVersionTableConstant;
 import com.bloxbean.cardano.yaci.core.protocol.localtxmonitor.messages.MsgReplyGetSizes;
-import com.bloxbean.cardano.yaci.core.protocol.localtxmonitor.messages.MsgReplyHasTx;
 import com.bloxbean.cardano.yaci.core.protocol.localtxmonitor.messages.MsgReplyNextTx;
 import com.bloxbean.cardano.yaci.core.protocol.localtxmonitor.serializers.LocalTxMonitorSerializers;
 import com.bloxbean.cardano.yaci.core.protocol.localtxmonitor.server.LocalTxMonitorProvider;
 import com.bloxbean.cardano.yaci.core.protocol.localtxmonitor.server.MempoolSnapshot;
 import com.bloxbean.cardano.yaci.core.protocol.localtxmonitor.server.MempoolSnapshot.MempoolTx;
+import co.nstant.in.cbor.model.Array;
+import co.nstant.in.cbor.model.ByteString;
+import co.nstant.in.cbor.model.DataItem;
+import co.nstant.in.cbor.model.UnsignedInteger;
+import com.bloxbean.cardano.yaci.core.n2c.golden.N2cTranscript;
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
 import com.bloxbean.cardano.yaci.core.util.HexUtil;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -33,6 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Raw sockets against a {@link LocalNodeServer} with a stub mempool provider. */
 @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
@@ -226,35 +232,132 @@ class LocalTxMonitorServerAgentTest {
         assertThat(readSegment(waiting)).isEqualTo(replyNextTx(6, newTx));
     }
 
+    private static final String TRANSCRIPT = "/n2c/golden/node-11.0.1-preview/transcript.jsonl";
+
+    /**
+     * Replays every recorded proto-9 conversation (Ogmios against cardano-node 11.0.1) through the server with a
+     * provider serving what the node held: slots from the recorded Acquired replies, sizes from the recorded
+     * ReplyGetSizes, both decoded here, an empty mempool. Every reply must equal the recorded bytes. The preview
+     * mempool was empty at capture, so no ReplyNextTx carries a transaction: the tag-24 wrap is not covered here
+     * (see transcriptRequestShapes and the report).
+     */
     @Test
-    void wireShapesMatchSpec() throws Exception {
-        // TODO(golden T8b): compare against the transcript's proto 9 exchange
-        StubProvider provider = new StubProvider(new MempoolSnapshot(1234, 1, List.of(), 16_777_216L, 0));
+    void transcriptRepliesMatch() throws Exception {
+        N2cTranscript transcript = N2cTranscript.load(TRANSCRIPT);
+        int replayed = 0;
+        int hasTx = 0;
+        int sizes = 0;
+        for (int conn : transcript.connections()) {
+            List<N2cTranscript.Exchange> exchanges = transcript.exchanges(conn, PROTO);
+            if (exchanges.isEmpty()) continue;
+
+            // what the node held on this connection, read from the recorded replies
+            List<Long> slots = new ArrayList<>();
+            long capacity = 0;
+            long size = 0;
+            for (N2cTranscript.Exchange e : exchanges) {
+                for (byte[] reply : e.responses()) {
+                    Array msg = (Array) CborSerializationUtil.deserializeOne(reply);
+                    int tag = ((UnsignedInteger) msg.getDataItems().get(0)).getValue().intValue();
+                    if (tag == 2) {
+                        slots.add(((UnsignedInteger) msg.getDataItems().get(1)).getValue().longValue());
+                    } else if (tag == 10) {
+                        List<DataItem> v = ((Array) msg.getDataItems().get(1)).getDataItems();
+                        capacity = ((UnsignedInteger) v.get(0)).getValue().longValue();
+                        size = ((UnsignedInteger) v.get(1)).getValue().longValue();
+                        assertThat(((UnsignedInteger) v.get(2)).getValue().intValue()).as("recorded tx count").isZero();
+                        sizes++;
+                    }
+                }
+            }
+            assertThat(slots).as("connection " + conn + " acquired at least once").isNotEmpty();
+
+            long capacityBytes = capacity;
+            long sizeBytes = size;
+            int[] served = {0};
+            LocalTxMonitorProvider provider = new LocalTxMonitorProvider() {
+                @Override
+                public MempoolSnapshot current() {
+                    served[0] = 1;
+                    return new MempoolSnapshot(slots.get(0), 1, List.of(), capacityBytes, sizeBytes);
+                }
+
+                @Override
+                public CompletableFuture<MempoolSnapshot> changedAfter(long version) {
+                    // the recording shows an AwaitAcquire answered with only the slot changed
+                    if (served[0] < slots.size()) {
+                        return CompletableFuture.completedFuture(new MempoolSnapshot(slots.get(served[0]++),
+                                version + 1, List.of(), capacityBytes, sizeBytes));
+                    }
+                    return new CompletableFuture<>(); // the node held the last one until the connection closed
+                }
+            };
+            SocketChannel connection = rawHandshake(start(provider));
+
+            for (N2cTranscript.Exchange e : exchanges) {
+                sendSegment(connection, PROTO, e.request());
+                List<byte[]> replies = e.responses();
+                if (replies.isEmpty()) {
+                    assertNothingPending(connection);
+                } else {
+                    assertThat(replies).hasSize(1);
+                    assertThat(HexUtil.encodeHexString(readSegment(connection)))
+                            .as("conn " + conn + " reply to " + HexUtil.encodeHexString(e.request()))
+                            .isEqualTo(HexUtil.encodeHexString(replies.get(0)));
+                }
+                if (e.request()[1] == 0x07) hasTx++;
+                replayed++;
+            }
+        }
+        assertThat(replayed).as("recorded proto 9 requests replayed").isEqualTo(39);
+        assertThat(hasTx).as("HasTx replayed (eras 6, 5, 4, 3)").isEqualTo(4);
+        assertThat(sizes).as("GetSizes replayed").isEqualTo(1);
+    }
+
+    /** What Ogmios sends, settled from the recording: HasTx is [7, [era, bstr(32)]]; it never sends GetMeasures. */
+    @Test
+    void transcriptRequestShapes() {
+        N2cTranscript transcript = N2cTranscript.load(TRANSCRIPT);
+        List<Integer> eras = new ArrayList<>();
+        for (int conn : transcript.connections()) {
+            for (N2cTranscript.Message m : transcript.messages(conn, PROTO, true)) {
+                Array msg = (Array) CborSerializationUtil.deserializeOne(m.bytes());
+                int tag = ((UnsignedInteger) msg.getDataItems().get(0)).getValue().intValue();
+                assertThat(tag).as("no GetMeasures [11] in the recording").isIn(1, 3, 5, 7, 9);
+                if (tag == 7) {
+                    DataItem id = msg.getDataItems().get(1);
+                    assertThat(id).as("HasTx id is era-tagged").isInstanceOf(Array.class);
+                    List<DataItem> pair = ((Array) id).getDataItems();
+                    assertThat(((ByteString) pair.get(1)).getBytes()).hasSize(32);
+                    assertThat(pair.get(1).getTag()).as("the id is not tag-24 wrapped").isNull();
+                    eras.add(((UnsignedInteger) pair.get(0)).getValue().intValue());
+                }
+            }
+        }
+        assertThat(eras).containsExactly(6, 5, 4, 3);
+    }
+
+    @Test
+    void hasTxWithWrongLengthIdClosesConnection() throws Exception {
+        StubProvider provider = new StubProvider(snapshot(10, 1));
         SocketChannel connection = rawHandshake(start(provider));
-
         sendSegment(connection, PROTO, ACQUIRE);
-        byte[] acquired = readSegment(connection);
-        assertThat(acquired).as("Acquired [2, slot]").isEqualTo(cbor("8202" + "1904d2"));
+        readSegment(connection);
 
-        sendSegment(connection, PROTO, NEXT_TX);
-        byte[] emptyNext = readSegment(connection);
-        assertThat(emptyNext).as("ReplyNextTx, empty [6]").isEqualTo(cbor("8106"));
+        sendSegment(connection, PROTO, cbor("820782065810" + "ab".repeat(16))); // 16-byte id
 
-        sendSegment(connection, PROTO, hasTxInEra(6, id(1)));
-        byte[] hasTx = readSegment(connection);
-        assertThat(hasTx).as("ReplyHasTx false [8, false]").isEqualTo(cbor("8208f4"));
+        assertThat(connection.read(ByteBuffer.allocate(1))).as("the server must close the connection").isEqualTo(-1);
+    }
 
-        sendSegment(connection, PROTO, GET_SIZES);
-        byte[] sizes = readSegment(connection);
-        assertThat(sizes).as("ReplyGetSizes [10, [cap, 0, 0]]").isEqualTo(cbor("820a83" + "1a01000000" + "00" + "00"));
-
-        // Yaci's client serializers read the same shapes back
-        MsgReplyNextTx next = LocalTxMonitorSerializers.MsgReplyNextTxSerializer.INSTANCE.deserialize(emptyNext);
-        assertThat(next.getTransaction()).isNull();
-        assertThat(LocalTxMonitorSerializers.MsgReplyHasTxSerializer.INSTANCE.deserialize(hasTx)).isInstanceOf(MsgReplyHasTx.class);
-        MsgReplyGetSizes decoded = LocalTxMonitorSerializers.MsgReplyGetSizesSerializer.INSTANCE.deserialize(sizes);
-        assertThat(decoded.getCapacityInBytes()).isEqualTo(16_777_216);
-        assertThat(decoded.getNumberOfTxs()).isZero();
+    @Test
+    void snapshotRejectsBadValues() {
+        byte[] ok = id(1);
+        assertThatThrownBy(() -> new MempoolTx(6, new byte[31], ok)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new MempoolTx(6, null, ok)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> new MempoolTx(6, ok, null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> new MempoolSnapshot(1, 1, List.of(), -1, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new MempoolSnapshot(1, 1, List.of(), 0, 0x1_0000_0000L)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(new MempoolSnapshot(1, 1, List.of(), 0xFFFF_FFFFL, 0)).isNotNull();
     }
 
     @Test
@@ -296,7 +399,7 @@ class LocalTxMonitorServerAgentTest {
     }
 
     @Test
-    void connectionDroppedWhileParkedIsNotWrittenTo() throws Exception {
+    void connectionDroppedWhileParkedLeavesServerHealthy() throws Exception {
         StubProvider provider = new StubProvider(snapshot(10, 1));
         Path socket = start(provider);
         SocketChannel parked = rawHandshake(socket);
