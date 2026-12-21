@@ -1,7 +1,5 @@
 package com.bloxbean.cardano.yaci.core.protocol.chainsync.n2c;
 
-import co.nstant.in.cbor.model.Array;
-import co.nstant.in.cbor.model.UnsignedInteger;
 import com.bloxbean.cardano.client.common.cbor.CborSpan;
 import com.bloxbean.cardano.client.exception.CborRuntimeException;
 import com.bloxbean.cardano.yaci.core.n2c.golden.GoldenProviders;
@@ -9,13 +7,11 @@ import com.bloxbean.cardano.yaci.core.n2c.golden.GoldenProviders.RecordedChain;
 import com.bloxbean.cardano.yaci.core.n2c.golden.N2cTranscript;
 import com.bloxbean.cardano.yaci.core.network.server.LocalNodeServer;
 import com.bloxbean.cardano.yaci.core.network.server.N2CProviders;
-import com.bloxbean.cardano.yaci.core.protocol.blockfetch.serializers.MsgBlockSerializer;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.FindIntersect;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.IntersectFound;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Rollbackward;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Tip;
-import com.bloxbean.cardano.yaci.core.protocol.chainsync.serializers.FindIntersectSerializer;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.serializers.IntersectFoundSerializer;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.serializers.RollbackwardSerializer;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.serializers.TipSerializer;
@@ -41,7 +37,6 @@ import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -354,11 +349,6 @@ class LocalChainSyncServerAgentTest {
         return block;
     }
 
-    /**
-     * What block-fetch stores for a block: the RollForward's block item is the same {@code tag24(bstr)} a node-to-node
-     * MsgBlock carries, so it is put in a MsgBlock {@code [4, item]} and read back the way {@code BlockfetchAgent}
-     * gets the bytes it hands on to be stored.
-     */
     /** One whole message, joined from as many segments as it takes. */
     private static byte[] readMessage(SocketChannel channel) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream();

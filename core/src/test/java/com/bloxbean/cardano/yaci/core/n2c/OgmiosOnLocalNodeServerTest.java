@@ -55,7 +55,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  *   {@code ByronGenesisFile} and {@code ShelleyGenesisFile} from it, then {@code protocolConsts.k} from the Byron
  *   genesis and {@code networkMagic} and {@code systemStart} from the Shelley genesis).</li>
  *   <li>External: with {@code -Dn2c.ogmios.url=ws://host:port} and {@code -Dn2c.ogmios.socket=<path>} no container is
- *   started; the server binds the socket Ogmios was started with and the test talks to that Ogmios. Optional
+ *   started; the server binds the socket Ogmios was started with and the test talks to that Ogmios. Setting only
+ *   one of the two fails the test at once. Optional
  *   {@code -Dn2c.ogmios.log=<file>} is Ogmios's log, for the no-reconnect check.</li>
  * </ul>
  */
@@ -94,12 +95,26 @@ class OgmiosOnLocalNodeServerTest {
         executor.shutdownNow();
     }
 
+    /**
+     * Whether to use an Ogmios that is already running: both {@code n2c.ogmios.url} and {@code n2c.ogmios.socket} are
+     * set. Only one of them set is a mistake, reported at once rather than quietly running a container instead.
+     */
+    static boolean externalOgmios(String url, String socket) {
+        if (notBlank(url) != notBlank(socket)) {
+            throw new IllegalArgumentException("An external Ogmios needs both -Dn2c.ogmios.url and -Dn2c.ogmios.socket; "
+                    + "only " + (notBlank(url) ? "n2c.ogmios.url" : "n2c.ogmios.socket") + " is set. Set "
+                    + (notBlank(url) ? "n2c.ogmios.socket" : "n2c.ogmios.url")
+                    + " too, or neither to run Ogmios in a container.");
+        }
+        return notBlank(url);
+    }
+
     @Test
     void ogmiosAnswersAsOnCardanoNode() throws Exception {
         GoldenProviders golden = GoldenProviders.create();
         String externalUrl = System.getProperty("n2c.ogmios.url");
         String externalSocket = System.getProperty("n2c.ogmios.socket");
-        boolean external = notBlank(externalUrl) && notBlank(externalSocket);
+        boolean external = externalOgmios(externalUrl, externalSocket);
 
         String httpBase;
         String wsBase;
