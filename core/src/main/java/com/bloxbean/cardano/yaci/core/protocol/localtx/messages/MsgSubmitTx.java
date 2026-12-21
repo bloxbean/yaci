@@ -8,13 +8,13 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 
 @Getter
-@NoArgsConstructor
+@NoArgsConstructor(force = true)
 public class MsgSubmitTx implements Message {
     /** The era as a {@link TxBodyType}; null when a server received an era index that has no {@link TxBodyType}. */
-    private TxBodyType txBodyType;
-    private byte[] txnBytes;
+    private final TxBodyType txBodyType;
+    private final byte[] txnBytes;
     /** The hard-fork-combinator era index on the wire (6 is Conway). */
-    private int eraIndex;
+    private final int eraIndex;
 
     public MsgSubmitTx(TxBodyType txBodyType, byte[] txnBytes) {
         this(txBodyType, txnBytes, null);

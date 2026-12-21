@@ -36,61 +36,92 @@ public class MiniProtoServerInboundHandler extends SimpleChannelInboundHandler<S
             log.debug("Received segment from client: Protocol {} - Length {}", segment.getProtocol(), segment.getPayload().length);
 
             if (segment.getProtocol() == session.getHandshakeAgent().getProtocolId()) {
-                Message message = session.getHandshakeAgent().deserializeResponse(segment.getPayload());
-                session.getHandshakeAgent().receiveResponse(message);
-
-                if (!session.getHandshakeAgent().isDone() && session.getHandshakeAgent().hasAgency())
-                    session.getHandshakeAgent().sendNextMessage();
-            } else {
-                if (!session.isReadyForProtocolMessages()) {
-                    ctx.close();
-                    return;
-                }
-                log.debug("Routing message for protocol {} to agents", segment.getProtocol());
-                boolean messageHandled = false;
-                for (Agent agent : session.getAgents()) {
-                    if (log.isDebugEnabled())
-                        log.debug("Checking agent - protocolId: {}, isDone: {}, matches: {}",
-                             agent.getProtocolId(), agent.isDone(), agent.getProtocolId() == segment.getProtocol());
-                    if (!agent.isDone() && agent.getProtocolId() == segment.getProtocol()) {
-                        if (log.isDebugEnabled())
-                            log.debug("Message matched agent with protocol {}", agent.getProtocolId());
-                        Message message = agent.deserializeResponse(segment.getPayload());
-                        if (log.isDebugEnabled())
-                            log.info("Deserialized message: {}", message != null ? message.getClass().getSimpleName() : "null");
-                        agent.receiveResponse(message);
-
-                        // **IMPORTANT**: No while loop here. Send only one message.
-                        // The channelWritabilityChanged handler will trigger subsequent messages for streaming.
-                        if (agent.hasAgency()) {
-                            if (log.isDebugEnabled()) {
-                                log.debug("Agent has agency, sending one message for protocol id: {}", agent.getProtocolId());
-                            }
-                            agent.sendNextMessage();
-                        } else {
-                            if (log.isTraceEnabled())
-                                log.trace("Agent does not have agency for protocol {}", agent.getProtocolId());
-                        }
-                        messageHandled = true;
-                        break;
-                    }
-                }
-                if (!messageHandled) {
-                    if (session.isLocalSession()) {
-                        // nothing will ever answer, so the client would wait forever; cardano-node closes too
-                        log.warn("No agent serves protocol {} on this connection, closing it: {}",
-                                segment.getProtocol(), ctx.channel().remoteAddress());
-                        ctx.close();
-                        return;
-                    }
-                    log.warn("No agent found to handle protocol {}", segment.getProtocol());
-                }
+                handleHandshake(segment);
+            } else if (!routeToAgent(ctx, segment)) {
+                return; // the connection is being closed
             }
 
             ctx.flush();
         } finally {
             ReferenceCountUtil.release(segment);
         }
+    }
+
+    private void handleHandshake(Segment segment) {
+        Message message = session.getHandshakeAgent().deserializeResponse(segment.getPayload());
+        session.getHandshakeAgent().receiveResponse(message);
+
+        if (!session.getHandshakeAgent().isDone() && session.getHandshakeAgent().hasAgency())
+            session.getHandshakeAgent().sendNextMessage();
+    }
+
+    /**
+     * Hands a mini-protocol segment to the agent serving its protocol.
+     *
+     * @return false when the connection was closed instead, so nothing is to be flushed
+     */
+    private boolean routeToAgent(ChannelHandlerContext ctx, Segment segment) {
+        if (!session.isReadyForProtocolMessages()) {
+            ctx.close();
+            return false;
+        }
+        log.debug("Routing message for protocol {} to agents", segment.getProtocol());
+        Agent agent = findAgent(segment.getProtocol());
+        if (agent != null) {
+            deliver(agent, segment);
+            return true;
+        }
+        return handleUnservedProtocol(ctx, segment);
+    }
+
+    /** The first agent not yet done that serves {@code protocol}, or null. */
+    private Agent findAgent(int protocol) {
+        for (Agent agent : session.getAgents()) {
+            if (log.isDebugEnabled())
+                log.debug("Checking agent - protocolId: {}, isDone: {}, matches: {}",
+                     agent.getProtocolId(), agent.isDone(), agent.getProtocolId() == protocol);
+            if (!agent.isDone() && agent.getProtocolId() == protocol) {
+                return agent;
+            }
+        }
+        return null;
+    }
+
+    private void deliver(Agent agent, Segment segment) {
+        if (log.isDebugEnabled())
+            log.debug("Message matched agent with protocol {}", agent.getProtocolId());
+        Message message = agent.deserializeResponse(segment.getPayload());
+        if (log.isDebugEnabled())
+            log.info("Deserialized message: {}", message != null ? message.getClass().getSimpleName() : "null");
+        agent.receiveResponse(message);
+
+        // **IMPORTANT**: No while loop here. Send only one message.
+        // The channelWritabilityChanged handler will trigger subsequent messages for streaming.
+        if (agent.hasAgency()) {
+            if (log.isDebugEnabled()) {
+                log.debug("Agent has agency, sending one message for protocol id: {}", agent.getProtocolId());
+            }
+            agent.sendNextMessage();
+        } else if (log.isTraceEnabled()) {
+            log.trace("Agent does not have agency for protocol {}", agent.getProtocolId());
+        }
+    }
+
+    /**
+     * No agent serves the segment's protocol on this connection.
+     *
+     * @return false when the connection was closed (a local session), true when the segment is only logged
+     */
+    private boolean handleUnservedProtocol(ChannelHandlerContext ctx, Segment segment) {
+        if (session.isLocalSession()) {
+            // nothing will ever answer, so the client would wait forever; cardano-node closes too
+            log.warn("No agent serves protocol {} on this connection, closing it: {}",
+                    segment.getProtocol(), ctx.channel().remoteAddress());
+            ctx.close();
+            return false;
+        }
+        log.warn("No agent found to handle protocol {}", segment.getProtocol());
+        return true;
     }
 
 

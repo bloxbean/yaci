@@ -62,12 +62,8 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
         // with its reason below, so the client learns the network is the problem.
         List<Long> commonVersions = new ArrayList<>();
         for (var entry : proposed.entrySet()) {
-            VersionData ours = supported.get(entry.getKey());
-            if (ours == null || ours.getClass() != entry.getValue().getClass())
-                continue;
-            if (ours instanceof N2NVersionData && ours.getNetworkMagic() != entry.getValue().getNetworkMagic())
-                continue;
-            commonVersions.add(entry.getKey());
+            if (isCommonVersion(supported.get(entry.getKey()), entry.getValue()))
+                commonVersions.add(entry.getKey());
         }
 
         if (commonVersions.isEmpty()) {
@@ -85,27 +81,35 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
                     + requested.getNetworkMagic() + ", this node serves network magic " + ours.getNetworkMagic()));
         }
 
-        if (requested instanceof N2NVersionData requestedN2N) {
-            N2NVersionData supportedN2N = (N2NVersionData) ours;
-            var acceptedVersionData = new N2NVersionData(
-                    requestedN2N.getNetworkMagic(),
-                    requestedN2N.getInitiatorOnlyDiffusionMode(),
-                    negotiatedPeerSharing(requestedN2N, supportedN2N),
-                    Boolean.TRUE.equals(requestedN2N.getQuery())
-                            && Boolean.TRUE.equals(supportedN2N.getQuery()));
+        return switch (requested) {
+            case N2NVersionData requestedN2N -> {
+                N2NVersionData supportedN2N = (N2NVersionData) ours;
+                var acceptedVersionData = new N2NVersionData(
+                        requestedN2N.getNetworkMagic(),
+                        requestedN2N.getInitiatorOnlyDiffusionMode(),
+                        negotiatedPeerSharing(requestedN2N, supportedN2N),
+                        Boolean.TRUE.equals(requestedN2N.getQuery())
+                                && Boolean.TRUE.equals(supportedN2N.getQuery()));
 
-            // Accept the highest version
-            return new AcceptVersion(highestVersion, acceptedVersionData);
-        } else if (requested instanceof N2CVersionData requestedN2C) {
-            if (requestedN2C.isQuery())
-                return new MsgQueryReply(versionTable);
-
-            return new AcceptVersion(highestVersion,
-                    new N2CVersionData(requestedN2C.getNetworkMagic(), false));
-        } else {
+                // Accept the highest version
+                yield new AcceptVersion(highestVersion, acceptedVersionData);
+            }
+            case N2CVersionData requestedN2C -> requestedN2C.isQuery()
+                    ? new MsgQueryReply(versionTable)
+                    : new AcceptVersion(highestVersion, new N2CVersionData(requestedN2C.getNetworkMagic(), false));
             // pre-V15 N2C: the version data is the network magic alone
-            return new AcceptVersion(highestVersion, new OldN2CVersionData(requested.getNetworkMagic()));
-        }
+            default -> new AcceptVersion(highestVersion, new OldN2CVersionData(requested.getNetworkMagic()));
+        };
+    }
+
+    /**
+     * Whether a proposed version is one both sides know with version data of the same kind; for N2N also on the
+     * same network.
+     */
+    private static boolean isCommonVersion(VersionData ours, VersionData theirs) {
+        if (ours == null || ours.getClass() != theirs.getClass())
+            return false;
+        return !(ours instanceof N2NVersionData) || ours.getNetworkMagic() == theirs.getNetworkMagic();
     }
 
     private int negotiatedPeerSharing(N2NVersionData requestedVersionData, N2NVersionData supportedVersionData) {

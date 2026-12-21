@@ -115,17 +115,17 @@ public class LocalStateQueryServerAgent extends N2CServerAgent<LocalStateQueryLi
     }
 
     private void acquired(AcquireResult result) {
-        if (result instanceof AcquireResult.Acquired acquired) {
-            if (isDisconnected() || currentState != LocalStateQueryState.Acquiring) {
-                closeQuietly(acquired.snapshot());
-                return;
+        switch (result) {
+            case AcquireResult.Acquired(LedgerSnapshot acquiredSnapshot) -> {
+                if (isDisconnected() || currentState != LocalStateQueryState.Acquiring) {
+                    closeQuietly(acquiredSnapshot);
+                    return;
+                }
+                snapshot = acquiredSnapshot;
+                reply(new MsgAcquired());
             }
-            snapshot = acquired.snapshot();
-            reply(new MsgAcquired());
-        } else if (result instanceof AcquireResult.Failure failure) {
-            reply(new MsgFailure(failure.reason()));
-        } else {
-            fail("the provider returned no acquire result", null);
+            case AcquireResult.Failure(MsgFailure.Reason reason) -> reply(new MsgFailure(reason));
+            case null -> fail("the provider returned no acquire result", null);
         }
     }
 
@@ -218,7 +218,7 @@ public class LocalStateQueryServerAgent extends N2CServerAgent<LocalStateQueryLi
     private void closeOnExecutor(LedgerSnapshot held) {
         try {
             executor().execute(() -> closeQuietly(held));
-        } catch (RejectedExecutionException e) {
+        } catch (RejectedExecutionException _) {
             closeQuietly(held);
         }
     }

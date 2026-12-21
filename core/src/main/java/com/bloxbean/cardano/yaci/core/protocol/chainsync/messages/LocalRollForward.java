@@ -11,21 +11,27 @@ import lombok.NoArgsConstructor;
 import java.util.Objects;
 
 @Getter
-@NoArgsConstructor
+@NoArgsConstructor(force = true)
 public class LocalRollForward implements Message {
-    private ByronEbBlock byronEbBlock;
-    private ByronMainBlock byronBlock;
-    private Block block;
-    private Tip tip;
+    private final ByronEbBlock byronEbBlock;
+    private final ByronMainBlock byronBlock;
+    private final Block block;
+    private final Tip tip;
     /** The block as stored, the MsgBlock payload {@code [era, block]}; set only on the server side, see {@link #ofRawBlock}. */
-    private byte[] rawBlock;
+    private final byte[] rawBlock;
 
     /** A RollForward as a client decodes it. */
     public LocalRollForward(ByronEbBlock byronEbBlock, ByronMainBlock byronBlock, Block block, Tip tip) {
+        this(byronEbBlock, byronBlock, block, tip, null);
+    }
+
+    private LocalRollForward(ByronEbBlock byronEbBlock, ByronMainBlock byronBlock, Block block, Tip tip,
+                             byte[] rawBlock) {
         this.byronEbBlock = byronEbBlock;
         this.byronBlock = byronBlock;
         this.block = block;
         this.tip = tip;
+        this.rawBlock = rawBlock;
     }
 
     /**
@@ -34,9 +40,7 @@ public class LocalRollForward implements Message {
      * {@code [2, tag24(bstr(wrappedBlock)), tip]} with those bytes copied byte-for-byte inside the tag.
      */
     public static LocalRollForward ofRawBlock(byte[] wrappedBlock, Tip tip) {
-        LocalRollForward rollForward = new LocalRollForward(null, null, null, tip);
-        rollForward.rawBlock = Objects.requireNonNull(wrappedBlock, "wrappedBlock");
-        return rollForward;
+        return new LocalRollForward(null, null, null, tip, Objects.requireNonNull(wrappedBlock, "wrappedBlock"));
     }
 
     @Override

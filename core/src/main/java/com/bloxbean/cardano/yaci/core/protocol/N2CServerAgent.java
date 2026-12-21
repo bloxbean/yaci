@@ -50,7 +50,7 @@ public abstract class N2CServerAgent<L extends AgentListener> extends Agent<L> {
                 T result;
                 try {
                     result = work.get();
-                } catch (RuntimeException | Error e) {
+                } catch (RuntimeException | Error e) { // NOSONAR java:S1181 an Error from a provider must still run `returned` (it releases a deferred snapshot close) and close the connection; catching Exception alone would leave both undone and the client hanging
                     onEventLoop(channel, () -> {
                         if (returned != null) returned.run();
                         fail("a " + protocolName + " provider call failed", e);
@@ -88,7 +88,7 @@ public abstract class N2CServerAgent<L extends AgentListener> extends Agent<L> {
         }
         try {
             channel.eventLoop().execute(locked);
-        } catch (RejectedExecutionException e) {
+        } catch (RejectedExecutionException _) {
             locked.run();
         }
     }

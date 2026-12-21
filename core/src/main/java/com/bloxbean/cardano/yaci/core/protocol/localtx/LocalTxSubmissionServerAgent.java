@@ -84,13 +84,11 @@ public class LocalTxSubmissionServerAgent extends N2CServerAgent<LocalTxSubmissi
 
     /** Called on the event loop. */
     private void answer(SubmitResult result) {
-        if (result instanceof SubmitResult.Accepted) {
-            reply(new MsgAcceptTx());
-        } else if (result instanceof SubmitResult.Rejected rejected && rejected.eraErrorCbor() != null) {
-            reply(LocalTxSubmissionSerializers.MsgRejectTxSerializer.INSTANCE
-                    .rejection(rejected.eraIndex(), rejected.eraErrorCbor()));
-        } else {
-            fail("the provider returned no submit result", null);
+        switch (result) {
+            case SubmitResult.Accepted() -> reply(new MsgAcceptTx());
+            case SubmitResult.Rejected(int eraIndex, byte[] eraErrorCbor) when eraErrorCbor != null ->
+                    reply(LocalTxSubmissionSerializers.MsgRejectTxSerializer.INSTANCE.rejection(eraIndex, eraErrorCbor));
+            case null, default -> fail("the provider returned no submit result", null);
         }
     }
 

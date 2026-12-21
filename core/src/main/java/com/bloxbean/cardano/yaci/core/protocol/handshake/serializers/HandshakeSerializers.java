@@ -184,26 +184,28 @@ public class HandshakeSerializers {
                 boolean query = n2cItems.get(1) == SimpleValue.TRUE;
                 return new AcceptVersion(versionNumber, new N2CVersionData(networkMagic, query));
             } else if (versionDataDI.getMajorType() == MajorType.ARRAY) { //N2N
-                Array versionDataArr = (Array) dataItems.get(2);
-                long networkMagic = ((UnsignedInteger) versionDataArr.getDataItems().get(0)).getValue().longValueExact();
-                DataItem initiatorAndResponderDiffusionModeDI = versionDataArr.getDataItems().get(1);
-                boolean iardm = initiatorAndResponderDiffusionModeDI == SimpleValue.TRUE ? true : false;
-
-                // Check if this is protocol v11+ with peer sharing and query support
-                if (versionNumber >= N2NVersionTableConstant.PROTOCOL_V11 && versionDataArr.getDataItems().size() == 4) {
-                    int peerSharing = ((UnsignedInteger) versionDataArr.getDataItems().get(2)).getValue().intValue();
-                    Boolean query = versionDataArr.getDataItems().get(3) == SimpleValue.TRUE ? Boolean.TRUE : Boolean.FALSE;
-                    
-                    return new AcceptVersion(versionNumber, new N2NVersionData(networkMagic, iardm, peerSharing, query));
-                } else {
-                    return new AcceptVersion(versionNumber, new N2NVersionData(networkMagic, iardm));
-                }
+                return new AcceptVersion(versionNumber, decodeN2NAcceptedVersionData(versionNumber, (Array) dataItems.get(2)));
             } else if (versionDataDI.getMajorType() == MajorType.UNSIGNED_INTEGER) { //N2C
                 UnsignedInteger networkMagic = (UnsignedInteger) dataItems.get(2); //versiondata == networkmagic
 
                 return new AcceptVersion(versionNumber, new OldN2CVersionData(networkMagic.getValue().longValue()));
             } else
                 throw new CborRuntimeException("Parsing error. Invalid dataitem type : " + versionDataDI);
+        }
+
+        private static N2NVersionData decodeN2NAcceptedVersionData(long versionNumber, Array versionDataArr) {
+            long networkMagic = ((UnsignedInteger) versionDataArr.getDataItems().get(0)).getValue().longValueExact();
+            DataItem initiatorAndResponderDiffusionModeDI = versionDataArr.getDataItems().get(1);
+            boolean iardm = initiatorAndResponderDiffusionModeDI == SimpleValue.TRUE;
+
+            // Check if this is protocol v11+ with peer sharing and query support
+            if (versionNumber >= N2NVersionTableConstant.PROTOCOL_V11 && versionDataArr.getDataItems().size() == 4) {
+                int peerSharing = ((UnsignedInteger) versionDataArr.getDataItems().get(2)).getValue().intValue();
+                Boolean query = versionDataArr.getDataItems().get(3) == SimpleValue.TRUE ? Boolean.TRUE : Boolean.FALSE;
+
+                return new N2NVersionData(networkMagic, iardm, peerSharing, query);
+            }
+            return new N2NVersionData(networkMagic, iardm);
         }
 
         @Override

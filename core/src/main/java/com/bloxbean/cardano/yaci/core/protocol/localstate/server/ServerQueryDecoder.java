@@ -34,7 +34,8 @@ public final class ServerQueryDecoder {
     private ServerQueryDecoder() {
     }
 
-    public static ServerQuery decode(DataItem query, AcceptVersion v) throws UnknownQueryException {
+    public static ServerQuery decode(DataItem query, AcceptVersion v) // NOSONAR java:S1172 the negotiated N2C version is part of the documented codec contract (ADR 0020), kept for version-dependent query decodings; callers already pass it
+            throws UnknownQueryException {
         ServerQuery decoded;
         try {
             decoded = decodeTop(query);
@@ -173,7 +174,7 @@ public final class ServerQueryDecoder {
     private static String hex(DataItem query) {
         try {
             return HexUtil.encodeHexString(CborSerializationUtil.serialize(query, false));
-        } catch (RuntimeException e) {
+        } catch (RuntimeException _) {
             return String.valueOf(query);
         }
     }

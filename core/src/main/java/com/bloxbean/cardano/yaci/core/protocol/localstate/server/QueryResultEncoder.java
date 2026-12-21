@@ -45,7 +45,8 @@ public final class QueryResultEncoder {
      * @throws UnknownQueryException for a query this server does not answer against this snapshot: GetCurrentPParams
      *                               in an era other than Conway
      */
-    public static byte[] encodeBytes(ServerQuery q, LedgerSnapshot s, AcceptVersion v) throws UnknownQueryException {
+    public static byte[] encodeBytes(ServerQuery q, LedgerSnapshot s, AcceptVersion v) // NOSONAR java:S1172 the negotiated N2C version is part of the documented codec contract (ADR 0020), kept for version-dependent result encodings; callers already pass it
+            throws UnknownQueryException {
         if (q instanceof ServerQuery.EraScoped eraScoped) {
             Era ledgerEra = s.currentEra();
             if (eraScoped.era() != ledgerEra) {
@@ -64,8 +65,8 @@ public final class QueryResultEncoder {
     }
 
     private static byte[] eraResult(ServerQuery.EraScoped q, LedgerSnapshot s) throws UnknownQueryException {
-        if (q instanceof ServerQuery.CurrentPParams x && x.era() != Era.Conway) {
-            throw new UnknownQueryException("GetCurrentPParams is served for Conway only, not " + x.era(), null);
+        if (q instanceof ServerQuery.CurrentPParams(Era era) && era != Era.Conway) {
+            throw new UnknownQueryException("GetCurrentPParams is served for Conway only, not " + era, null);
         }
         return switch (q) {
             // GetLedgerTip: the ledger's Point, [slot, hash] ([] at origin); golden conn 9

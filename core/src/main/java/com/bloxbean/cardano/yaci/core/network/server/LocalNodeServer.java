@@ -216,7 +216,7 @@ public class LocalNodeServer {
             probe.connect(UnixDomainSocketAddress.of(socketPath));
             throw new IllegalStateException("Refusing to replace " + socketPath
                     + ": another server is listening on it");
-        } catch (ConnectException refused) {
+        } catch (ConnectException _) {
             log.info("Removing stale socket {}", socketPath);
             try {
                 Files.delete(socketPath);
