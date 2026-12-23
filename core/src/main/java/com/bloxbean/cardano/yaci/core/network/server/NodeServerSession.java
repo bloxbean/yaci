@@ -8,7 +8,6 @@ import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgent;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgentListener;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.Reason;
-import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.MsgQueryReply;
 import com.bloxbean.cardano.yaci.core.protocol.Message;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.n2n.ChainSyncServerAgent;
@@ -82,12 +81,12 @@ public class NodeServerSession {
         this.agentFactories = Collections.emptyList();
         this.connectionListener = null;
         this.onClose = Objects.requireNonNull(onClose, "onClose");
-        attachConnectionListener();
         List<Agent<?>> local = new ArrayList<>(Objects.requireNonNull(agents, "agents"));
         for (Agent<?> agent : local) {
             agent.setChannel(clientChannel);
         }
         this.agents = local.toArray(new Agent[0]);
+        attachConnectionListener();
 
         setupPipeline(idleTimeout);
     }
@@ -130,35 +129,29 @@ public class NodeServerSession {
         this.txSubmissionConfig = txSubmissionConfig != null ? txSubmissionConfig : TxSubmissionConfig.createDefault();
         this.agentFactories = agentFactories != null ? agentFactories : Collections.emptyList();
         this.connectionListener = connectionListener;
-        attachConnectionListener();
         this.agents = createAgents();
+        attachConnectionListener();
 
         setupPipeline(true);
     }
 
     private void attachConnectionListener() {
-        if (connectionListener == null && !appOnly && !localSession) {
-            return;
-        }
         handshakeAgent.addListener(new HandshakeAgentListener() {
             @Override
             public void handshakeOk() {
+                // Match NodeClient. A responder needs the agreed version even without a session listener.
+                var accepted = handshakeAgent.getProtocolVersion();
+                for (Agent<?> agent : agents) agent.setProtocolVersion(clientChannel, accepted);
                 handshakeComplete = true;
-                if (localSession) {
-                    // the server-side agents learn the version here; the NodeClient does this on the client side
-                    AcceptVersion version = handshakeAgent.getProtocolVersion();
-                    for (Agent<?> agent : agents) {
-                        agent.setProtocolVersion(clientChannel, version);
-                    }
-                }
                 if (connectionListener != null) {
-                    connectionListener.onHandshakeComplete(clientChannel, handshakeAgent.getProtocolVersion());
+                    connectionListener.onHandshakeComplete(clientChannel, accepted);
                 }
             }
 
             @Override
             public void handshakeError(Reason reason) {
                 handshakeComplete = false;
+                for (Agent<?> agent : agents) agent.setProtocolVersion(clientChannel, null);
                 try {
                     if (connectionListener != null) {
                         connectionListener.onHandshakeFailed(clientChannel, new IllegalStateException(String.valueOf(reason)));

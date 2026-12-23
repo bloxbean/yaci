@@ -54,7 +54,7 @@ import lombok.extern.slf4j.Slf4j;
  *   <li>The transactions are requested in consecutive batches of at most {@link #MAX_TXS_REQUEST_BYTES} transaction
  *       bytes, one request at a time, each reply checked against its own entries.</li>
  *   <li>The side connection carries the handshake, {@code LeiosFetchAgent} and {@code KeepAliveAgent}. Its handshake is accepted only
- *       for a version this side offered, V15 or later, not app-layer, with the main connection's network magic.</li>
+ *       for V16, with the main connection's network magic.</li>
  *   <li>It is kept alive (a keep-alive every {@link #KEEP_ALIVE_MILLIS}, at most one in flight) and reused for the
  *       whole start (ADR 0017 D2). It closes when a keep-alive goes unanswered for two intervals, when it has been
  *       idle for {@link #MAX_IDLE_MILLIS}, and when an attempt on it fails.</li>
@@ -456,7 +456,7 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
                     AcceptVersion accepted = handshakeAgent.getProtocolVersion();
                     String problem = acceptProblem(accepted);
                     if (problem != null) {
-                        fail(new IllegalStateException(problem));
+                        fail(new LeiosFetchEndorserBlocks.UnsupportedVersion(problem));
                     } else {
                         handshakeDone = true;
                         ready.complete(accepted);
@@ -500,14 +500,10 @@ class EndorserBlockResolver implements CompleteBlockAssembler.EndorserBlockSourc
             long version = accepted.getVersionNumber();
             if (!offered.getVersionDataMap().containsKey(version))
                 return "The peer accepted version " + version + ", which was not offered";
-            if (version < N2NVersionTableConstant.PROTOCOL_V15)
-                return "The peer accepted version " + version + ", before V15";
-            if (N2NVersionTableConstant.isAppLayerVersion(version))
-                return "The peer accepted app-layer version " + version;
             if (accepted.getVersionData().getNetworkMagic() != magic)
                 return "The peer accepted network magic " + accepted.getVersionData().getNetworkMagic()
                         + ", not the main connection's " + magic;
-            return null;
+            return LeiosFetchEndorserBlocks.versionProblem(accepted);
         }
 
         /** @param startupCancelled the admitting attempt's cancellation: set before the connect, nothing connects */

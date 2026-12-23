@@ -371,6 +371,29 @@ class ChainSyncServerAgentConcurrencyTest {
         assertThat(channel.writtenReplies()).containsExactly("IF", "RB 115", "AW");
     }
 
+    @Test
+    void emptyServerDoesNotInventAnIntersectionOrABlockHash() {
+        deliverInbound(new FindIntersect(new Point[]{new Point(10L, "11".repeat(32))}));
+        assertThat(channel.written).hasSize(1);
+        // IntersectNotFound with the tip at origin [6, [[], 0]].
+        assertThat(((Segment) channel.written.get(0)).getPayload())
+                .containsExactly(HexUtil.decodeHexString("8206828000"));
+    }
+
+    @Test
+    void emptyServerIntersectsAtOriginAndWakesOnTheFirstBlock() {
+        deliverInbound(new FindIntersect(new Point[]{Point.ORIGIN}));
+        deliverInbound(new RequestNext());
+        deliverInbound(new RequestNext());
+        agent.onNewDataAvailable();
+        assertThat(channel.writtenReplies()).containsExactly("IF", "RB origin", "AW");
+
+        chainState.addBlock(1);
+        agent.onNewDataAvailable();
+        assertThat(channel.writtenReplies()).containsExactly("IF", "RB origin", "AW", "RF 1/0");
+        assertThat(channel.closed).isFalse();
+    }
+
     /** A client that offered ORIGIN can always be rolled back to it, so the connection stays open. */
     @Test
     void forkSwitch_pastEveryOfferedBlock_rollsBackToOfferedOrigin() {

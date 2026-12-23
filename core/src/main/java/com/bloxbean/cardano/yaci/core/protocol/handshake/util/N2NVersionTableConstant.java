@@ -102,8 +102,7 @@ public class N2NVersionTableConstant {
     }
 
     /**
-     * Adds V16, with V15's version data, to a table that has V15: for a connection that runs LeiosFetch (a Leios node
-     * serves it from V16) and no transaction submission, whose V16 rules Yaci does not follow yet.
+     * Adds V16, with V15's version data, to a table that has V15: for W49 LeiosFetch and TxSubmission2.
      *
      * @param table a table with V15
      * @return the same table

@@ -69,18 +69,11 @@ class EndorserBlockResolverTest {
     }
 
     @Test
-    void fetchesTheEndorserBlockAndAllItsTransactions() throws Exception {
-        peer.acceptVersion = 15; //the prototype's integer windows
-        assertThat(announcement.getHash()).isEqualTo(EB);
-        assertThat(point.getSlot()).isEqualTo(655205);
-
-        List<String> fetched = complete(announcement, deadline(5_000));
-
-        assertThat(fetched).containsExactlyElementsOf(FakeN2NPeer.txIds());
-        //one request for the EB, one for all its transactions
-        assertThat(peer.received(19)).extracting(FakeN2NPeer.Received::tag).containsExactly(1, 3);
-        assertThat(HexUtil.encodeHexString(peer.received(19).get(1).payload())).endsWith(
-                "bf001bffffffffffffffff011bffffffffffffffff021bffffffffffffffff031bfffffffffff00000ff");
+    void v15SideConnectionNeverSendsLeiosFetch() {
+        peer.acceptVersion = 15;
+        assertThatThrownBy(() -> complete(announcement, deadline(5_000)))
+                .hasMessageContaining("V16").hasMessageContaining("V15");
+        assertThat(peer.received(19)).isEmpty();
     }
 
     @Test
@@ -88,6 +81,7 @@ class EndorserBlockResolverTest {
         peer.acceptVersion = 16;
         peer.ebTransactions = transactions;
         assertThat(complete(announcement, deadline(5_000))).containsExactlyElementsOf(FakeN2NPeer.txIds());
+        assertThat(peer.received(19)).extracting(FakeN2NPeer.Received::tag).containsExactly(1, 3);
         byte[] request = peer.received(19).get(1).payload();
         //byte for byte the request the w49 relay answered with the fixture (leios/w49/README.md)
         assertThat(HexUtil.encodeHexString(request)).isEqualTo("8303821a0009ff655820" + EB

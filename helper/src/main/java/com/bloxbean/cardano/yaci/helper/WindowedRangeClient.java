@@ -15,7 +15,6 @@ import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.Reason;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant;
 import com.bloxbean.cardano.yaci.core.exception.BlockParseRuntimeException;
-import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.PipelinedLeiosFetchAgent;
 import com.bloxbean.cardano.yaci.helper.listener.TransactionListBuilder;
 import lombok.extern.slf4j.Slf4j;
 
@@ -144,7 +143,7 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
         }, new MainLeiosFetch());
         queue.afterTerminal(this::terminalDelivered);
         this.stallNanos = TimeUnit.MILLISECONDS.toNanos(timings.stallMillis());
-        queue.markerFailure(this::markerFailed);
+        queue.listenerFailure(this::listenerFailed);
     }
 
     // ---- RangeClient ----
@@ -227,7 +226,7 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
         if (lifecycle.isRetired() || lifecycle.isEnding()) //ending: no connection will come for a new range
             throw new IllegalStateException("fetch() should be called after start()");
         WindowedRange next = new WindowedRange(from, to, settings,
-                new RangePublisher(delivery, this::stopped, this::markerFailed), this);
+                new RangePublisher(delivery, this::stopped, this::listenerFailed), this);
         while (true) {
             Slot now = slot.get();
             boolean own = now.phase() == Phase.FINISHING && queue.inTerminalCallbackOf(now.range());
@@ -551,7 +550,12 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
      * A marker callback threw (D1): it goes to the connection's channel error handling, as today's
      * {@code Agent.receiveResponse} lets it, never to a block's {@code onParsingError}.
      */
-    private void markerFailed(Throwable e) {
+    private void listenerFailed(Throwable e) {
+        if (!(e instanceof Exception)) {
+            retireAtOnce();
+            log.error("Stopping range after a fatal listener failure", e);
+            return;
+        }
         RangeLink link = lifecycle.current();
         if (link != null && link.isRegistered())
             link.fireExceptionCaught(e);
@@ -709,13 +713,15 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
             RangeLink link = lifecycle.current();
             if (link == null || !link.accepted || lifecycle.isRetired())
                 return WaitingBlocks.Main.NO_CONNECTION;
-            return link.leiosFetch.isReady() ? WaitingBlocks.Main.READY : WaitingBlocks.Main.NO_LEIOS_FETCH;
+            if (LeiosFetchEndorserBlocks.versionProblem(link.handshake.getProtocolVersion()) != null)
+                return WaitingBlocks.Main.NO_LEIOS_FETCH;
+            return link.leiosFetch.isReady() ? WaitingBlocks.Main.READY : WaitingBlocks.Main.NO_CONNECTION;
         }
 
         @Override
         public String noLeiosFetch() {
             RangeLink link = lifecycle.current();
-            return link != null ? String.valueOf(PipelinedLeiosFetchAgent.versionProblem(
+            return link != null ? String.valueOf(LeiosFetchEndorserBlocks.versionProblem(
                     link.handshake.getProtocolVersion())) : "no connection";
         }
 

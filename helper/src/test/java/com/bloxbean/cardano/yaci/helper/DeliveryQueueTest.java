@@ -275,6 +275,7 @@ class DeliveryQueueTest {
     void aStrictHaltBehindABlockedCallbackStillDeliversItsReportAndWhatPrecededIt() throws Exception {
         List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31395.hex")),
                 RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31396.hex")));
+        peer.acceptV16 = true;
         peer.select(c); //no LeiosFetch reply: 31395's endorser block cannot be had
         CountDownLatch inRetrying = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -467,6 +468,7 @@ class DeliveryQueueTest {
     void aStopAfterAHaltWasReportedDeliversNothingMore() throws Exception {
         List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31395.hex")),
                 RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31396.hex")));
+        peer.acceptV16 = true;
         peer.select(c); //no LeiosFetch reply: 31395's endorser block cannot be had
         CountDownLatch inRetrying = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);

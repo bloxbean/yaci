@@ -51,8 +51,8 @@ import java.util.function.Consumer;
  *       nothing after its {@code SYNC_HALTED} report), and an admitted block's {@code onParsingError} (part of the
  *       same entry).</li>
  *   <li><b>Listener throwables.</b> A block's exception becomes its {@code onParsingError}, in its place, with the
- *       block's original bytes; a marker's goes to the start's error handling; an {@code Error} is logged. The
- *       drain goes on.</li>
+ *       block's original bytes. A marker's exception goes to the start's error handling. An {@code Error}
+ *       closes delivery and retires the start before any later entry can be delivered.</li>
  *   <li><b>Credit</b> (D5, staged). Each entry is charged what it retains: its wire bytes, plus
  *       {@link #HEAP_BYTES_PER_TRANSACTION} of heap for each transaction (so the budget bounds heap). The budget has
  *       two parts, fixed at start, and neither takes the other's room: the <i>prefetch part</i>
@@ -167,7 +167,7 @@ final class DeliveryQueue implements BlockChainDataListener {
     private volatile long lastCallbackEndNanos = System.nanoTime();
     private volatile Consumer<Object> afterTerminal = ended -> {
     };
-    private volatile Consumer<Throwable> markerFailure = e -> log.warn("A listener callback failed", e);
+    private volatile Consumer<Throwable> listenerFailure = e -> log.warn("A listener callback failed", e);
     private final AtomicLong drainRuns = new AtomicLong();
     /** Runs between a direct entry's admission and its delivery; tests put a barrier there. */
     volatile Runnable afterDirectAdmission = () -> {
@@ -244,7 +244,7 @@ final class DeliveryQueue implements BlockChainDataListener {
             try {
                 listener.onDisconnect();
             } catch (Exception e) {
-                markerFailure.accept(e);
+                listenerFailure.accept(e);
             }
         });
     }
@@ -256,9 +256,9 @@ final class DeliveryQueue implements BlockChainDataListener {
         this.afterTerminal = hook;
     }
 
-    /** Where a marker callback's exception goes (the start's channel error handling). */
-    void markerFailure(Consumer<Throwable> sink) {
-        this.markerFailure = sink;
+    /** Reports ordinary marker exceptions and fatal delivery failures to the owning start. */
+    void listenerFailure(Consumer<Throwable> sink) {
+        this.listenerFailure = sink;
     }
 
     /** True if the caller is inside the {@code batchDone} or {@code noBlockFound} that ends {@code range}. */
@@ -507,7 +507,7 @@ final class DeliveryQueue implements BlockChainDataListener {
             try {
                 listener.onEndorserBlockUnavailable(report);
             } catch (Exception e) {
-                markerFailure.accept(e);
+                listenerFailure.accept(e);
             }
         }, null);
     }
@@ -818,8 +818,9 @@ final class DeliveryQueue implements BlockChainDataListener {
         try {
             if (admitted)
                 entry.callback().run();
-        } catch (Throwable t) { //an Error from the listener: logged; the queue goes on
-            log.error("A listener callback threw", t);
+        } catch (Throwable t) {
+            // Normal exceptions were handled in place. A failed block must never release a queued batchDone.
+            failDelivery(t);
         } finally {
             callbackThread = outerThread;
             runningTerminal = outerTerminal;
@@ -827,6 +828,11 @@ final class DeliveryQueue implements BlockChainDataListener {
             if (entry.kind() == Kind.TERMINAL)
                 runQuietly(() -> afterTerminal.accept(entry.ends()));
         }
+    }
+
+    private void failDelivery(Throwable failure) {
+        close();
+        listenerFailure.accept(failure);
     }
 
     /** Under the lock: the refused requests' tasks whose own size fits their part now, in order; each woken once. */
@@ -867,7 +873,7 @@ final class DeliveryQueue implements BlockChainDataListener {
             try {
                 callback.run();
             } catch (Exception e) {
-                markerFailure.accept(e);
+                listenerFailure.accept(e);
             }
         };
     }
@@ -886,7 +892,7 @@ final class DeliveryQueue implements BlockChainDataListener {
                 try {
                     listener.onParsingError(new BlockParseRuntimeException(blockNumber, original, e));
                 } catch (Exception again) {
-                    markerFailure.accept(again);
+                    listenerFailure.accept(again);
                 }
             }
         };
@@ -909,7 +915,7 @@ final class DeliveryQueue implements BlockChainDataListener {
         try {
             listener.onParsingError(e);
         } catch (Exception again) {
-            markerFailure.accept(again);
+            listenerFailure.accept(again);
         }
     }
 
@@ -947,6 +953,9 @@ final class DeliveryQueue implements BlockChainDataListener {
             callback.run();
         } catch (Exception e) { //checked too: a listener may throw one undeclared
             throw new AdmittedBlockFailure(e);
+        } catch (Error failure) {
+            failDelivery(failure);
+            throw failure;
         }
     }
 

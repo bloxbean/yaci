@@ -108,6 +108,7 @@ final class FakeRangePeer implements AutoCloseable {
      * decode error for V16 and the connection closed; one without it is accepted at V15.
      */
     volatile boolean undecodableV16;
+    volatile boolean acceptV16;
     /** If set, a ChainSync request it accepts is answered with bytes no decoder reads. */
     volatile java.util.function.Predicate<Received> unreadableChainSync;
     /** LeiosFetch replies, sent as they are: {@code [2, eb]} and {@code [4, txs]}; null: no reply. */
@@ -243,7 +244,8 @@ final class FakeRangePeer implements AutoCloseable {
                             new com.bloxbean.cardano.yaci.core.protocol.handshake.messages.ReasonVersionMismatch(
                                     List.of(14L))).serialize());
                 else
-                    send(out, 0, new AcceptVersion(15, new N2NVersionData(MAGIC, false, 0, false)).serialize());
+                    send(out, 0, new AcceptVersion(acceptV16 && proposedVersions(message.payload()).contains(16L) ? 16 : 15,
+                            new N2NVersionData(MAGIC, false, 0, false)).serialize());
                 if (closeAfterHandshake.contains(message.connection()))
                     return false;
             }
@@ -277,6 +279,12 @@ final class FakeRangePeer implements AutoCloseable {
                     return true;
                 }
                 return blockFetch(message, out);
+            }
+            case 4 -> {
+                // W49 TxSubmission2, independent of our codec. Request a window larger than ten.
+                if (message.tag() == 6) send(out, 4, HexUtil.decodeHexString("8400f5001840"));
+                if (message.tag() == 1) send(out, 4, HexUtil.decodeHexString("82029f82075820" + "ab".repeat(32) + "ff"));
+                if (message.tag() == 3) send(out, 4, HexUtil.decodeHexString("8400f50101"));
             }
             case 8 -> {
                 Array items = (Array) CborDecoder.decode(message.payload()).get(0);

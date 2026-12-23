@@ -172,18 +172,7 @@ public class ChainSyncServerAgent extends Agent<ChainSyncAgentListener> {
                 log.info("Checking client point: slot={}, hash={}", clientPoint.getSlot(), clientPoint.getHash());
 
                 try {
-                    // Handle Point.ORIGIN specially - it's always accepted if we have any blocks
-                    if (clientPoint.getSlot() == 0 && clientPoint.getHash() == null) {
-                        // This is Point.ORIGIN - always accept if we have blocks
-                        ChainTip tip = chainState.getTip();
-                        if (tip != null) {
-                            intersectionPoint = clientPoint;
-                            log.info("Found intersection at Point.ORIGIN (genesis point)");
-                            break;
-                        } else {
-                            log.warn("Client requested Point.ORIGIN but server has no blocks");
-                        }
-                    } else if (pointExistsInChain(clientPoint)) {
+                    if (pointExistsInChain(clientPoint)) {
                         intersectionPoint = clientPoint;
                         log.info("Found intersection point: slot={}, hash={}", clientPoint.getSlot(), clientPoint.getHash());
                         break;
@@ -195,11 +184,6 @@ public class ChainSyncServerAgent extends Agent<ChainSyncAgentListener> {
             }
 
             ChainTip currentTip = chainState.getTip();
-            if (currentTip == null) {
-                log.error("Chain state returned null tip");
-                sendNoIntersectionResponse();
-                return;
-            }
 
             if (intersectionPoint != null) {
                 // Found intersection
@@ -247,13 +231,7 @@ public class ChainSyncServerAgent extends Agent<ChainSyncAgentListener> {
 
     private void sendNoIntersectionResponse() {
         try {
-            ChainTip currentTip = chainState.getTip();
-            if (currentTip == null) {
-                // Create a default tip if chain state is unavailable
-                currentTip = new ChainTip(0, new byte[32], 0);
-            }
-
-            Tip tip = createTipFromChainTip(currentTip);
+            Tip tip = createTipFromChainTip(chainState.getTip());
             IntersectNotFound intersectNotFound = new IntersectNotFound(tip);
 
             log.debug("No intersection found, sending tip: {}", tip);
@@ -338,7 +316,6 @@ public class ChainSyncServerAgent extends Agent<ChainSyncAgentListener> {
 
             ChainTip currentTip = chainState.getTip();
             if (currentTip == null) {
-                log.error("Chain state returned null tip during RequestNext");
                 sendAwaitReplyResponse();
                 return false;
             }
@@ -445,7 +422,8 @@ public class ChainSyncServerAgent extends Agent<ChainSyncAgentListener> {
     }
 
     private boolean pointExistsInChain(Point point) {
-        return chainState.hasPoint(point);
+        // Origin belongs to every chain, even before the first block has been stored.
+        return Point.ORIGIN.equals(point) || chainState.hasPoint(point);
     }
 
     private Point findNextBlockAfterPoint(Point currentPoint) {
@@ -466,7 +444,6 @@ public class ChainSyncServerAgent extends Agent<ChainSyncAgentListener> {
     private Tip createTipFromChainTip(ChainTip chainTip) {
         try {
             if (chainTip == null) {
-                log.warn("Creating tip from null ChainTip, using origin point");
                 return new Tip(Point.ORIGIN, 0);
             }
 
@@ -499,7 +476,7 @@ public class ChainSyncServerAgent extends Agent<ChainSyncAgentListener> {
 
         // Check if the last sent point is still in our chain
         // If not, we need to rollback to a common point
-        return !chainState.hasPoint(lastSentPoint);
+        return !pointExistsInChain(lastSentPoint);
     }
 
     /**
@@ -526,15 +503,7 @@ public class ChainSyncServerAgent extends Agent<ChainSyncAgentListener> {
 
                 log.info("Rolling back to point: slot={}, hash={}", rollbackPoint.getSlot(), rollbackPoint.getHash());
 
-                ChainTip currentTip = chainState.getTip();
-                if (currentTip == null) {
-                    log.error("Chain state returned null tip during rollback");
-                    sendAwaitReplyResponse();
-                    return false;
-                }
-
-                Tip tip = createTipFromChainTip(currentTip);
-
+                Tip tip = createTipFromChainTip(chainState.getTip());
                 Rollbackward rollbackMessage = new Rollbackward(rollbackPoint, tip);
                 enqueueReply(rollbackMessage);
 
@@ -584,7 +553,7 @@ public class ChainSyncServerAgent extends Agent<ChainSyncAgentListener> {
     }
 
     private Point findRollbackPoint() {
-        while (!clientChain.isEmpty() && !chainState.hasPoint(clientChain.peekLast()))
+        while (!clientChain.isEmpty() && !pointExistsInChain(clientChain.peekLast()))
             clientChain.removeLast();
         return clientChain.peekLast();
     }
