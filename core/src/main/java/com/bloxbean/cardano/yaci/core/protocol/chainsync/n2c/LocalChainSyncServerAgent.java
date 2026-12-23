@@ -29,6 +29,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Server side of local (node-to-client) chain sync, mini-protocol 5, for one connection: serves full blocks from a
@@ -47,9 +49,9 @@ import java.util.concurrent.ConcurrentLinkedQueue;
  * Origin is always on the chain, so {@code FindIntersect [Origin]} is found even on an empty chain, with the tip
  * {@code [[], 0]}, as cardano-node answers.
  * <p>
- * ChainState is read on the event loop, as the node-to-node server does, and on the thread that calls
- * {@link #onNewDataAvailable()}; it is not read through the server's provider executor. A {@code ChainState} served
- * this way must therefore answer fast and never block: a slow read stalls every connection on the same event loop.
+ * ChainState is read on the event loop only, not through the server's provider executor and not on the thread that
+ * calls {@link #onNewDataAvailable()}. A {@code ChainState} served this way must therefore answer fast and never
+ * block: a slow read stalls every connection on the same event loop.
  */
 @Slf4j
 public class LocalChainSyncServerAgent extends Agent<LocalChainSyncAgentListener> {
@@ -62,6 +64,7 @@ public class LocalChainSyncServerAgent extends Agent<LocalChainSyncAgentListener
     private volatile Point lastSentPoint; // the client's read pointer; null right after an intersection
     private volatile boolean clientAtTip; // AwaitReply sent for the oldest unanswered RequestNext
     private int unansweredRequests;
+    private final AtomicBoolean newDataPosted = new AtomicBoolean(); // an event-loop task will look at the chain
 
     public LocalChainSyncServerAgent(ChainState chainState) {
         super(false);
@@ -130,16 +133,36 @@ public class LocalChainSyncServerAgent extends Agent<LocalChainSyncAgentListener
         updateState();
     }
 
-    /** Called when the chain changes: answers, in order, the requests waiting at the tip. */
+    /**
+     * Called when the chain changes: has the event loop answer, in order, the requests waiting at the tip. The calling
+     * thread takes no lock and reads nothing here, so it may hold a lock that the {@link ChainState} reads need.
+     * Calls made before the event loop gets to it share one task.
+     */
     @Override
-    public synchronized void onNewDataAvailable() {
+    public void onNewDataAvailable() {
+        Channel channel = getChannel();
+        if (channel == null || !newDataPosted.compareAndSet(false, true))
+            return;
+        try {
+            channel.eventLoop().execute(() -> {
+                newDataPosted.set(false); // before reading the chain, so a change made from here on posts again
+                answerNewData();
+            });
+        } catch (RejectedExecutionException _) {
+            newDataPosted.set(false); // the event loop is gone, and the connection with it
+        }
+    }
+
+    private synchronized void answerNewData() {
         if (isDone() || unansweredRequests == 0)
             return;
         try {
             answerPendingRequests();
             sendNextMessage();
         } catch (RuntimeException e) {
-            log.error("Local chain sync: error handling new data", e);
+            // As a failure while handling a request does: the client would otherwise wait for a reply that never comes
+            log.error("Local chain sync: serving new data to client {} failed. Closing the connection.", remote(), e);
+            closeConnection("serving new data failed");
         }
     }
 
@@ -225,6 +248,11 @@ public class LocalChainSyncServerAgent extends Agent<LocalChainSyncAgentListener
 
     /** @return true if the oldest unanswered request got its RollForward/RollBackward, false if it has to wait */
     private boolean answerOldestRequest() {
+        return answerOldestRequest(null);
+    }
+
+    /** @param missing the next block a first look found but could not read, or null on that first look */
+    private boolean answerOldestRequest(Point missing) {
         if (clientChain.isEmpty()) {
             // No FindIntersect yet: the read pointer starts at origin, and the first reply rolls the client back to it
             clientChain.addLast(Point.ORIGIN);
@@ -242,6 +270,10 @@ public class LocalChainSyncServerAgent extends Agent<LocalChainSyncAgentListener
 
         byte[] block = next.getHash() == null ? null : chainState.getBlock(HexUtil.decodeHexString(next.getHash()));
         if (block == null || block.length == 0) {
+            // The host may have rolled the block back between the two reads. Look once more: only a block that is
+            // still next on the chain is one the store no longer has.
+            if (!next.equals(missing))
+                return answerOldestRequest(next);
             log.warn("Local chain sync: the next block for client {}, slot {} hash {}, is not stored (pruned?). "
                             + "Closing the connection.", remote(), next.getSlot(), next.getHash());
             closeConnection("the next block, slot " + next.getSlot() + " hash " + next.getHash() + ", is not stored");

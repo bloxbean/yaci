@@ -47,6 +47,10 @@ import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static com.bloxbean.cardano.yaci.core.n2c.golden.GoldenProviders.rollForwardTip;
 import static com.bloxbean.cardano.yaci.core.n2c.golden.GoldenProviders.storedForm;
@@ -330,6 +334,132 @@ class LocalChainSyncServerAgentTest {
         } finally {
             logger.removeAppender(appender);
         }
+    }
+
+    /** The next block is rolled back between the lookup and the read: the client gets the new fork's block instead. */
+    @Test
+    void nextBlockRolledBackDuringReadServesTheNewFork() throws Exception {
+        StubChain chain = new StubChain(1, 5) {
+            private boolean switched;
+
+            @Override
+            public byte[] getBlock(byte[] blockHash) {
+                if (!switched) {
+                    switched = true;
+                    switchForkAfter(2);
+                    addBlock(3);
+                }
+                return super.getBlock(blockHash);
+            }
+        };
+        SocketChannel connection = rawHandshake(socketOf(server(chain)));
+        intersectAndRollBack(connection, chain.pointAt(2));
+
+        sendSegment(connection, PROTO, REQUEST_NEXT);
+
+        assertThat(rollForwardBlock(readSegment(connection))).as("the new fork's block 3").isEqualTo(chain.blockAt(3));
+    }
+
+    /** As above, but the client's own position is now the tip: it waits, and gets the next block when it comes. */
+    @Test
+    void nextBlockRolledBackDuringReadLeavesTheClientAtTheTip() throws Exception {
+        StubChain chain = new StubChain(1, 5) {
+            private boolean switched;
+
+            @Override
+            public byte[] getBlock(byte[] blockHash) {
+                if (!switched) {
+                    switched = true;
+                    switchForkAfter(2);
+                }
+                return super.getBlock(blockHash);
+            }
+        };
+        LocalNodeServer server = server(chain);
+        SocketChannel connection = rawHandshake(socketOf(server));
+        intersectAndRollBack(connection, chain.pointAt(2));
+
+        sendSegment(connection, PROTO, REQUEST_NEXT);
+        assertThat(readSegment(connection)).isEqualTo(AWAIT_REPLY);
+
+        chain.addBlock(3);
+        server.notifyNewDataAvailable();
+        assertThat(rollForwardBlock(readSegment(connection))).isEqualTo(chain.blockAt(3));
+    }
+
+    /** A host may notify while holding a lock its chain reads need: the notifying thread must not wait for them. */
+    @Test
+    void notifyDoesNotWaitForAReadThatNeedsTheHostsLock() throws Exception {
+        ReentrantLock hostLock = new ReentrantLock();
+        CountDownLatch reading = new CountDownLatch(1);
+        AtomicBoolean armed = new AtomicBoolean();
+        StubChain chain = new StubChain(1, 5) {
+            @Override
+            public ChainTip getTip() {
+                if (armed.get())
+                    reading.countDown();
+                hostLock.lock();
+                try {
+                    return super.getTip();
+                } finally {
+                    hostLock.unlock();
+                }
+            }
+        };
+        LocalNodeServer server = server(chain);
+        SocketChannel connection = rawHandshake(socketOf(server));
+        intersectAndRollBack(connection, chain.pointAt(2));
+
+        CountDownLatch locked = new CountDownLatch(1);
+        CountDownLatch notified = new CountDownLatch(1);
+        // The lock is let go after 5 s at the latest, so a failure here does not also hang the server's shutdown
+        executor.execute(() -> {
+            hostLock.lock();
+            try {
+                locked.countDown();
+                reading.await();
+                executor.execute(() -> {
+                    server.notifyNewDataAvailable();
+                    notified.countDown();
+                });
+                notified.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException _) {
+                Thread.currentThread().interrupt();
+            } finally {
+                hostLock.unlock();
+            }
+        });
+        assertThat(locked.await(5, TimeUnit.SECONDS)).isTrue();
+        armed.set(true);
+        sendSegment(connection, PROTO, REQUEST_NEXT); // its read waits for the host's lock, holding the agent
+        assertThat(reading.await(5, TimeUnit.SECONDS)).isTrue();
+
+        assertThat(notified.await(3, TimeUnit.SECONDS)).as("notify returns while the host's lock is held").isTrue();
+        assertThat(rollForwardBlock(readSegment(connection))).isEqualTo(chain.blockAt(3));
+    }
+
+    /** A read that fails while a parked client is being served closes the connection, as it does on a request. */
+    @Test
+    void failedReadOnNewDataClosesConnection() throws Exception {
+        AtomicBoolean broken = new AtomicBoolean();
+        StubChain chain = new StubChain(1, 2) {
+            @Override
+            public ChainTip getTip() {
+                if (broken.get())
+                    throw new IllegalStateException("the store is closed");
+                return super.getTip();
+            }
+        };
+        LocalNodeServer server = server(chain);
+        SocketChannel connection = rawHandshake(socketOf(server));
+        intersectAndRollBack(connection, chain.pointAt(2));
+        sendSegment(connection, PROTO, REQUEST_NEXT);
+        assertThat(readSegment(connection)).isEqualTo(AWAIT_REPLY);
+
+        broken.set(true);
+        server.notifyNewDataAvailable();
+
+        assertThat(connection.read(ByteBuffer.allocate(1))).as("the server must close the connection").isEqualTo(-1);
     }
 
     // ---- helpers ----

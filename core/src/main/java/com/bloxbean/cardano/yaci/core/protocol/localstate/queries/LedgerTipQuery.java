@@ -29,7 +29,7 @@ public class LedgerTipQuery implements EraQuery<LedgerTipQueryResult> {
 
     @Override
     public LedgerTipQueryResult deserializeResult(AcceptVersion protocolVersion, DataItem[] di) {
-        // point is [slot, hash], or [] at origin; pinned by golden transcript (plan Task 3/6)
+        // point is [slot, hash], or [] at origin; pinned by golden transcript
         List<DataItem> point = ((Array) extractResultArray(di[0]).get(0)).getDataItems();
         if (point.isEmpty()) {
             return new LedgerTipQueryResult(Point.ORIGIN);

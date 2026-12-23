@@ -26,7 +26,7 @@ public class InterpreterQuery implements Query<InterpreterQueryResult> {
 
     @Override
     public InterpreterQueryResult deserializeResult(AcceptVersion protocolVersion, DataItem[] di) {
-        // [4, [ [start, end|null, params], ... ]]; shapes pinned by golden transcript (plan Task 3/6)
+        // [4, [ [start, end|null, params], ... ]]; shapes pinned by golden transcript
         List<DataItem> eraItems = ((Array) ((Array) di[0]).getDataItems().get(1)).getDataItems();
         List<EraSummary> eras = new ArrayList<>();
         for (DataItem item : eraItems) {

@@ -18,7 +18,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * QueryHardFork (GetInterpreter, GetCurrentEra) and GetLedgerTip. Request shapes are the spec appendix's, with the
  * appendix's length-first notation read as plain CBOR arrays. Result shapes are hand-built here and are re-pointed at
- * bytes recorded from cardano-node (plan Task 3/6).
+ * bytes recorded from cardano-node.
  */
 class HardForkQueriesTest {
     private static final AcceptVersion V23 =

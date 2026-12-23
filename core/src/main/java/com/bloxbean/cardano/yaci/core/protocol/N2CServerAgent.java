@@ -13,8 +13,8 @@ import java.util.function.Supplier;
  * <p>
  * Provider calls run on an {@link Executor}, never on the connection's event loop; the reply is then written from
  * the channel's event loop, where all protocol state lives (every such task runs holding the agent's monitor, as
- * {@link #receiveResponse} does). A protocol violation, or a provider failure, marks and closes the channel, and
- * nothing is written once the connection is gone.
+ * {@link #receiveResponse} does). A protocol violation, a provider failure, or a reply that cannot be built or
+ * encoded marks and closes the channel, and nothing is written once the connection is gone.
  */
 @Slf4j
 public abstract class N2CServerAgent<L extends AgentListener> extends Agent<L> {
@@ -70,7 +70,8 @@ public abstract class N2CServerAgent<L extends AgentListener> extends Agent<L> {
 
     /**
      * Runs {@code task} on the connection's event loop, holding the agent's monitor, for a caller that is not itself
-     * on the executor, such as a future's completion callback. Runs inline once the loop is gone.
+     * on the executor, such as a future's completion callback. Runs inline once the loop is gone. A failing task
+     * closes the connection.
      */
     protected final void postToEventLoop(Runnable task) {
         onEventLoop(getChannel(), task);
@@ -79,7 +80,11 @@ public abstract class N2CServerAgent<L extends AgentListener> extends Agent<L> {
     private void onEventLoop(Channel channel, Runnable task) {
         Runnable locked = () -> {
             synchronized (this) {
-                task.run();
+                try {
+                    task.run();
+                } catch (RuntimeException | Error e) { // NOSONAR java:S1181 Netty would only log it, leaving the client waiting for a reply that never comes
+                    fail("a " + protocolName + " reply could not be sent", e);
+                }
             }
         };
         if (channel == null || channel.eventLoop().isShuttingDown()) {

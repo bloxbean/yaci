@@ -9,7 +9,7 @@ import java.util.Objects;
 /**
  * An immutable view of a node's mempool at one moment, what a tx-monitor client acquires and then walks.
  *
- * @param slot          the slot the snapshot was taken at, reported in {@code Acquired}
+ * @param slot          the slot the snapshot was taken at, reported in {@code Acquired}; 0 at origin, never negative
  * @param version       counts every change a parked {@code AwaitAcquire} must wake for: a change of the mempool's
  *                      transactions and also a change of {@code slot} alone (see {@link LocalTxMonitorProvider})
  * @param txs           the transactions in mempool order
@@ -20,6 +20,9 @@ public record MempoolSnapshot(long slot, long version, List<MempoolTx> txs, long
 
     public MempoolSnapshot {
         txs = List.copyOf(Objects.requireNonNull(txs, "txs"));
+        if (slot < 0) {
+            throw new IllegalArgumentException("slot must not be negative: " + slot);
+        }
         word32(capacityBytes, "capacityBytes");
         word32(sizeBytes, "sizeBytes");
     }

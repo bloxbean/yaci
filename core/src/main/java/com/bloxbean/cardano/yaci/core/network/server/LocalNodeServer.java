@@ -160,7 +160,8 @@ public class LocalNodeServer {
 
     /**
      * Tells every connection that the chain has changed, so a local chain-sync client parked at the tip gets its
-     * next block or rollback. Call it after each block is stored and after each rollback.
+     * next block or rollback. Call it after each block is stored and after each rollback. It only posts work to the
+     * connections' event loops, so the caller may hold a lock that its {@code ChainState} reads need.
      */
     public void notifyNewDataAvailable() {
         for (NodeServerSession session : sessions.values()) {

@@ -41,7 +41,7 @@ public class UtxoByTxInQuery implements EraQuery<UtxoByTxInQueryResult> {
             txIn.add(new UnsignedInteger(in.getIndex()));
             set.add(txIn);
         }
-        // cardano-node's Set encoding; the golden recording (plan Task 6) re-checks the tag cut-off
+        // cardano-node's Set encoding; the golden recording re-checks the tag cut-off
         if (protocolVersion.getVersionNumber() >= N2CVersionTableConstant.PROTOCOL_V17) {
             set.setTag(258);
         }
@@ -54,7 +54,7 @@ public class UtxoByTxInQuery implements EraQuery<UtxoByTxInQueryResult> {
 
     @Override
     public UtxoByTxInQueryResult deserializeResult(AcceptVersion protocolVersion, DataItem[] di) {
-        // map {[txHash, ix]: output}; shape pinned by golden transcript (plan Task 3/6). Output bytes are
+        // map {[txHash, ix]: output}; shape pinned by golden transcript. Output bytes are
         // re-serialized non-canonically (key order and indefinite lengths kept); integer widths may still differ.
         Map map = (Map) extractResultArray(di[0]).get(0);
         java.util.Map<TransactionInput, byte[]> outputs = new LinkedHashMap<>();

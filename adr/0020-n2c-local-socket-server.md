@@ -191,11 +191,12 @@ on the Netty event loop. The reply is written from the channel's event loop, the
 delay other connections on the same loop, including Ogmios's health connection.
 
 Chain sync is the exception. `LocalChainSyncServerAgent` reads `ChainState` (`hasPoint`,
-`findNextBlock`, `getBlock`, the tip) on the connection's event loop, as the N2N
-`ChainSyncServerAgent` does, and on the thread that calls
-`LocalNodeServer.notifyNewDataAvailable()`. A `ChainState` served over N2C must therefore be
-fast and non-blocking (an in-memory or local-store read). Moving these reads to the executor is
-left as a follow-up.
+`findNextBlock`, `getBlock`, the tip) on the connection's event loop. Unlike the N2N
+`ChainSyncServerAgent`, it does not read on the thread that calls
+`LocalNodeServer.notifyNewDataAvailable()`: that call only posts to each connection's event
+loop, so the host may make it while holding a lock its chain reads need. A `ChainState` served
+over N2C must be fast and non-blocking (an in-memory or local-store read). Moving these reads to
+the executor is left as a follow-up.
 
 The native-image `reflect-config.json` gains `KQueueServerDomainSocketChannel` and
 `EpollServerDomainSocketChannel`, which Netty creates reflectively.

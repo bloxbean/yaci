@@ -17,7 +17,7 @@ public class CurrentEraQuery implements Query<CurrentEraQueryResult> {
 
     @Override
     public CurrentEraQueryResult deserializeResult(AcceptVersion protocolVersion, DataItem[] di) {
-        // [4, eraIndex]; result shape pinned by golden transcript (plan Task 3/6)
+        // [4, eraIndex]; result shape pinned by golden transcript
         DataItem era = ((Array) di[0]).getDataItems().get(1);
         return new CurrentEraQueryResult(Era.fromInt(((UnsignedInteger) era).getValue().intValue()));
     }

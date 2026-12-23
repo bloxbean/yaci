@@ -167,6 +167,21 @@ class LocalTxMonitorServerAgentTest {
         assertThat(readSegment(connection)).isEqualTo(cbor("8106"));
     }
 
+    /** A slot that has no wire form, e.g. -1 for origin, must not leave the client waiting for its Acquired. */
+    @Test
+    void negativeSlotClosesConnection() throws Exception {
+        SocketChannel connection = rawHandshake(start(new StubProvider(null) {
+            @Override
+            public MempoolSnapshot current() {
+                return new MempoolSnapshot(-1, 1, List.of(), 1000, 0);
+            }
+        }));
+
+        sendSegment(connection, PROTO, ACQUIRE);
+
+        assertThat(connection.read(ByteBuffer.allocate(1))).as("the server must close the connection").isEqualTo(-1);
+    }
+
     @Test
     void hasTxIgnoresEra() throws Exception {
         StubProvider provider = new StubProvider(snapshot(10, 1, new MempoolTx(6, id(0xab), oddTx(1))));
@@ -357,6 +372,7 @@ class LocalTxMonitorServerAgentTest {
         assertThatThrownBy(() -> new MempoolTx(6, new byte[31], ok)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new MempoolTx(6, null, ok)).isInstanceOf(NullPointerException.class);
         assertThatThrownBy(() -> new MempoolTx(6, ok, null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> new MempoolSnapshot(-1, 1, List.of(), 1000, 0)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new MempoolSnapshot(1, 1, List.of(), -1, 0)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new MempoolSnapshot(1, 1, List.of(), 0, 0x1_0000_0000L)).isInstanceOf(IllegalArgumentException.class);
         assertThat(new MempoolSnapshot(1, 1, List.of(), 0xFFFF_FFFFL, 0)).isNotNull();
