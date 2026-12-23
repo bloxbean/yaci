@@ -347,8 +347,10 @@ Scope: windowed starts (D1). `BlockSync`'s callbacks go through the queue with D
 
 - **Agent.** The main connection registers a `PipelinedLeiosFetchAgent`.
   - It sends nothing until a certifying block needs it, so peers that do not run LeiosFetch never see protocol 19.
-  - It is used only after the *current* connection's handshake has been accepted with V15 or later, not app-layer
-    (ADR 0016 D4a's rule), and not before that handshake completes.
+  - For cardano-node 11.3.0 the sync helpers require negotiated N2N V16 for protocol 19, including side
+    connections. This supersedes the prototype V15 rule in ADR 0016 D4a. The low-level codec still reads
+    prototype fixtures. A downgrade to V15 still supports ordinary blocks. A certificate in strict mode
+    reports `SYNC_HALTED` with the version mismatch before any LeiosFetch request or batch completion.
 - **Requests.**
   - A FIFO of requests in flight, each with its own future; replies match in order.
   - Caps: count (default **150**) and expected reply bytes (default **5 MB**), Haskell's limits, both configurable in
@@ -1112,7 +1114,7 @@ stubs:**
   - a lost gate wake-up: a start that registers as a waiter while the holder exits is still rescheduled;
   - gate fairness: two windowed starts on one listener alternate, one entry per turn, while both have entries;
   - terminal identity: a `fetch()` from a stale `batchDone` of an earlier range is not admitted;
-  - an `Error` thrown by a listener: logged, and later entries are still delivered;
+  - a listener `Error` stops delivery and discards the queued tail, including batch completion.
   - a strict halt queued behind a blocked callback: the prefix and its `SYNC_HALTED` report are delivered, nothing
     after;
   - D4c starts only after the queue has drained, then delivers synchronously;
@@ -1471,8 +1473,9 @@ stubs:**
     (D1).
   - **Stop and halt.** No callback is admitted after `stop()` returns, and the backlog is pruned at once. A halt
     closes delivery at its `SYNC_HALTED` report, delivering what was queued up to it (D1, D2, I-Stop).
-  - **Throwables.** A block's `Exception` becomes its `onParsingError`, a marker's failure goes to channel error
-    handling, an `Error` is logged, and the drain continues (D2).
+  - **Throwables.** An ordinary block callback exception becomes `onParsingError` with the original bytes.
+    A marker exception goes to channel error handling. An escaping `Error` ends the range or paced sync.
+    A consumer such as Yaci Store can restart from its own last committed point.
   - **Terminal identity.** `batchDone` and `noBlockFound` carry the range they end; `fetch()` from inside `batchDone`
     checks it (D2).
   - **Budget.** Phase 2's simple form: one credit counter per start, entries charged their retained wire bytes,
@@ -1614,3 +1617,28 @@ stubs:**
   fetch returns normally only when the start's loop is shut down, and a live loop's refusal is surfaced; the F67,
   dial and D4c tests force their orders. `:core:test` 1,414 and `:helper:test` 328 pass (rerun); local on to 20,000
   in 43 s (`7c018e3c`, 11k `3f1e0608`).
+
+### Supervised PeerClient ranges
+
+A caller managing its own ranges can opt in by returning a parent lookup from
+`BlockChainDataListener.leiosParentLookup()`. Offer V16 with
+`forLeiosFetch`, disable automatic reconnection, call `startHeaderSync` and
+request one range at a time with `fetch`. The same socket can also run TxSubmission2.
+A transaction body can be requested once per announcement. An invalid acknowledgement,
+window or body request ends the session and cannot trigger a later reply.
+The default lookup is absent and preserves existing PeerClient behaviour.
+
+The connection owns an ordered worker with at most 512 pending callbacks and
+64 MiB of ranking bytes across queued and active callbacks. It resolves one certificate at a time with
+the existing reference and transaction verifier, a 16 MiB endorsed payload
+limit and a shared 45 second deadline across up to three attempts.
+`onCertifiedBlock` receives the original ranking bytes, references and ordered
+transaction bytes alongside the completed view. These checks establish data
+availability only. The consumer still owns chain selection and consensus.
+
+Later blocks and batch completion wait for resolution. A certificate received on V15
+reports `SYNC_HALTED` with the negotiated version. On exhaustion, queue overflow,
+an escaping callback failure or rollback during a range, retire the socket and discard pending work.
+Concurrent and reentrant stops return immediately while another caller disposes the session.
+The supervisor resumes from its own durable point and fences callbacks already
+in progress. Never wait for channel closure with the rollback monitor held.

@@ -31,6 +31,7 @@ class WaitingBlocksTest {
     @BeforeEach
     void setUp() throws Exception {
         peer = new FakeRangePeer();
+        peer.acceptV16 = true;
         listener = new RangeRecorder();
         c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31395.hex")),
                 RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31396.hex")));

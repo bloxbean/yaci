@@ -65,6 +65,10 @@ final class SameConnectionEndorserBlocks implements CompleteBlockAssembler.Endor
             throw new IllegalStateException("The connection runs no LeiosFetch: "
                     + PipelinedLeiosFetchAgent.versionProblem(agent.getProtocolVersion()));
 
+        String problem = LeiosFetchEndorserBlocks.versionProblem(agent.getProtocolVersion());
+        if (problem != null)
+            throw new LeiosFetchEndorserBlocks.UnsupportedVersion(problem);
+
         EbAnnouncementCache.Announced parent = cache.get(header.getPrevHash());
         if (parent == null)
             parent = lookUpParent(main, header, knownParent, deadline);

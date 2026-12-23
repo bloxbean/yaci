@@ -37,6 +37,7 @@ class BlockSyncOneConnectionTest {
 
     /** Musashi w49 blocks 31395, 31396 and 31397: 31396 certifies the EB 31395 announced. */
     private List<RangeTestBlock> certifyingChain() throws Exception {
+        peer.acceptV16 = true;
         List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31395.hex")),
                 RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31396.hex")),
                 RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31397.hex")));
@@ -148,6 +149,38 @@ class BlockSyncOneConnectionTest {
         release.countDown();
         waitUntil(() -> listener.calls.contains("block " + c.get(5).hash()), 20_000);
         assertThat(listener.withoutDisconnects()).isEqualTo(following(c.subList(1, 6)));
+    }
+
+    @Test
+    void fatalListenerErrorStopsBeforeTheNextBlockOrBatchDone() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(5);
+        peer.select(c);
+        String failed = "block " + c.get(1).hash();
+        listener.onCall = call -> {
+            if (call.equals(failed))
+                throw new AssertionError("listener failed");
+        };
+        start(c.get(0));
+
+        waitUntil(() -> listener.calls.contains(failed) && !sync.isRunning(), 5000);
+        assertThat(listener.withoutDisconnects()).last().isEqualTo(failed);
+        assertThat(listener.parsingErrors).isEmpty();
+    }
+
+    @Test
+    void v15CertificateHaltsBeforeParentLookupOrLeiosFetch() throws Exception {
+        List<RangeTestBlock> c = certifyingChain();
+        peer.acceptV16 = false;
+        start(c.get(0));
+
+        waitUntil(() -> listener.calls.contains("unavailable SYNC_HALTED"), 5000);
+        assertThat(listener.unavailable).hasSize(1);
+        assertThat(listener.unavailable.get(0).getReason()).contains("V15", "V16");
+        assertThat(listener.blocks).isEmpty();
+        assertThat(listener.calls).doesNotContain("batchDone");
+        assertThat(peer.connections.get()).isOne();
+        assertThat(peer.received(19, 1)).isEmpty();
+        assertThat(sync.isRunning()).isFalse();
     }
 
     @Test
@@ -384,16 +417,16 @@ class BlockSyncOneConnectionTest {
     }
 
     @Test
-    void aPeerThatCannotDecodeV16IsSyncedAtV15() throws Exception {
-        List<RangeTestBlock> c = certifyingChain();
-        serveEndorserBlock();
-        peer.undecodableV16 = true; //as cardano-node 11.2.0
+    void aPeerThatCannotDecodeV16StillSyncsOrdinaryBlocksAtV15() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(3);
+        peer.select(c);
+        peer.undecodableV16 = true;
         start(c.get(0));
 
-        waitUntil(() -> listener.calls.contains("block " + c.get(2).hash()), 30_000);
-
-        assertThat(listener.blocks.get(0).getTransactionBodies()).hasSize(236);
+        waitUntil(() -> listener.calls.contains("block " + c.get(2).hash()), 10_000);
+        assertThat(listener.blocks).hasSize(2);
         assertThat(peer.connections.get()).isEqualTo(2);
+        assertThat(peer.received(19, 1)).isEmpty();
     }
 
     @Test

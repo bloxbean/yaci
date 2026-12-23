@@ -38,7 +38,7 @@ public class EndorserBlockUnavailableEvent {
         RETRYING,
         /** The budget ran out; the block is delivered as received, without the EB's transactions. */
         DELIVERED_WITHOUT_EB_TXS,
-        /** The budget ran out; the block is not delivered and the sync stops (see {@code isRunning()}). */
+        /** The version is incompatible or attempts were exhausted. The sync stops before this block. */
         SYNC_HALTED
     }
 }

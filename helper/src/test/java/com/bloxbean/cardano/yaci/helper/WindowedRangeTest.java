@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -557,6 +558,40 @@ class WindowedRangeTest {
     }
 
     @Test
+    void fatalListenerErrorStopsBeforeTheNextBlockOrBatchDone() throws Exception {
+        List<RangeTestBlock> c = chain(5);
+        peer.select(c);
+        String failed = "block " + c.get(1).hash();
+        listener.onCall = call -> {
+            if (call.equals(failed))
+                throw new AssertionError("listener failed");
+        };
+        start(3, 4);
+        fetch(c.get(0), c.get(4));
+
+        waitUntil(() -> listener.calls.contains(failed) && !sync.isRunning(), 5000);
+        assertThat(listener.withoutDisconnects()).last().isEqualTo(failed);
+        assertThat(listener.parsingErrors).isEmpty();
+    }
+
+    @Test
+    void v15CertificateHaltsBeforeParentLookupOrLeiosFetch() throws Exception {
+        List<RangeTestBlock> c = certifyingChain();
+        peer.acceptV16 = false;
+        start(3, 4);
+        fetch(c.get(1), c.get(1));
+
+        waitUntil(() -> listener.calls.contains("unavailable SYNC_HALTED"), 5000);
+        assertThat(listener.unavailable).hasSize(1);
+        assertThat(listener.unavailable.get(0).getReason()).contains("V15", "V16");
+        assertThat(listener.blocks).isEmpty();
+        assertThat(listener.calls).doesNotContain("batchDone");
+        assertThat(peer.connections.get()).isOne();
+        assertThat(peer.received(19, 1)).isEmpty();
+        assertThat(sync.isRunning()).isFalse();
+    }
+
+    @Test
     void aListenerExceptionIsReportedInPlaceAndTheRangeGoesOn() throws Exception {
         List<RangeTestBlock> c = chain(12);
         peer.select(c);
@@ -987,6 +1022,7 @@ class WindowedRangeTest {
 
     /** Musashi w49 blocks 31395 and 31396: 31396 certifies the EB 31395 announced. */
     private List<RangeTestBlock> certifyingChain() throws Exception {
+        peer.acceptV16 = true;
         List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31395.hex")),
                 RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31396.hex")));
         peer.select(c);
@@ -1286,7 +1322,7 @@ class WindowedRangeTest {
 
     /** BlockSync from block 6 to the tip; each callback with the kind of thread it ran on. */
     private List<String> tipSync(List<RangeTestBlock> c, boolean oneConnection) throws Exception {
-        List<String> calls = new java.util.concurrent.CopyOnWriteArrayList<>();
+        List<String> calls = new CopyOnWriteArrayList<>();
         RangeRecorder recorder = new RangeRecorder();
         recorder.onCall = call -> calls.add(call + " on " + (Thread.currentThread().getName().startsWith("nio")
                 ? "the connection's loop" : Thread.currentThread().getName().replaceAll("-\\d+$", "")));
@@ -1294,11 +1330,14 @@ class WindowedRangeTest {
                 LeiosConfig.builder().oneConnection(oneConnection).build());
         try {
             tip.startSync(c.get(5).point(), recorder);
-            waitUntil(() -> recorder.calls.stream().filter(call -> call.startsWith("block")).count() == 4, 20_000);
-            Thread.sleep(300);
+            waitUntil(() -> calls.stream().filter(call -> call.startsWith("batchDone on ")).count() == 4, 20_000);
+            assertThat(recorder.blocks).hasSize(4);
         } finally {
             tip.stop();
         }
+        // ChainSync and BlockFetch each notify at start and again on close. Paced delivery posts both
+        // close callbacks asynchronously, so wait on the actual list being compared before taking a snapshot.
+        waitUntil(() -> calls.stream().filter(call -> call.startsWith("disconnect on ")).count() == 4, 5000);
         return List.copyOf(calls);
     }
 
