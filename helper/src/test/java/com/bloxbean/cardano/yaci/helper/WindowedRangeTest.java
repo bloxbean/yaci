@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1321,7 +1322,7 @@ class WindowedRangeTest {
 
     /** BlockSync from block 6 to the tip; each callback with the kind of thread it ran on. */
     private List<String> tipSync(List<RangeTestBlock> c, boolean oneConnection) throws Exception {
-        List<String> calls = new java.util.concurrent.CopyOnWriteArrayList<>();
+        List<String> calls = new CopyOnWriteArrayList<>();
         RangeRecorder recorder = new RangeRecorder();
         recorder.onCall = call -> calls.add(call + " on " + (Thread.currentThread().getName().startsWith("nio")
                 ? "the connection's loop" : Thread.currentThread().getName().replaceAll("-\\d+$", "")));
@@ -1329,11 +1330,14 @@ class WindowedRangeTest {
                 LeiosConfig.builder().oneConnection(oneConnection).build());
         try {
             tip.startSync(c.get(5).point(), recorder);
-            waitUntil(() -> recorder.calls.stream().filter(call -> call.startsWith("block")).count() == 4, 20_000);
-            Thread.sleep(300);
+            waitUntil(() -> calls.stream().filter(call -> call.startsWith("batchDone on ")).count() == 4, 20_000);
+            assertThat(recorder.blocks).hasSize(4);
         } finally {
             tip.stop();
         }
+        // ChainSync and BlockFetch each notify at start and again on close. Paced delivery posts both
+        // close callbacks asynchronously, so wait on the actual list being compared before taking a snapshot.
+        waitUntil(() -> calls.stream().filter(call -> call.startsWith("disconnect on ")).count() == 4, 5000);
         return List.copyOf(calls);
     }
 
