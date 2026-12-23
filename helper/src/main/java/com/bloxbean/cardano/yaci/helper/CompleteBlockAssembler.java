@@ -450,6 +450,8 @@ final class CompleteBlockAssembler implements BlockChainDataListener {
                     continue;
                 }
                 reason = e.getMessage() != null ? e.getMessage() : e.toString();
+                if (!skipUnavailable && e instanceof LeiosFetchEndorserBlocks.UnsupportedVersion)
+                    break;
                 if (!reason.equals(lastLogged))
                     log.warn("Block {} (slot {}): attempt {} to get the endorser block failed: {}",
                             header.getBlockNumber(), header.getSlot(), attempt, reason, e);

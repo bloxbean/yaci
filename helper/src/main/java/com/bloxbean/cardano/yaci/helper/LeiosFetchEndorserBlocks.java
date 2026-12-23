@@ -5,6 +5,8 @@ import com.bloxbean.cardano.yaci.core.model.Block;
 import com.bloxbean.cardano.yaci.core.model.EbAnnouncement;
 import com.bloxbean.cardano.yaci.core.model.LeiosEndorserBlockRef;
 import com.bloxbean.cardano.yaci.core.model.serializers.BlockSerializer;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant;
 import com.bloxbean.cardano.yaci.core.protocol.leios.LeiosPoint;
 import com.bloxbean.cardano.yaci.core.protocol.leios.LeiosRawCbor;
 import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.PipelinedLeiosFetchAgent;
@@ -54,7 +56,7 @@ final class LeiosFetchEndorserBlocks {
 
     /** A complete block, its transactions, the EB transactions' bytes and count received, and their credit. */
     record Resolved(Block block, List<Transaction> transactions, long transactionBytes, int transactionCount,
-                    Credit credit, byte[] references, List<byte[]> rawTransactions) {
+                    Credit credit, LeiosRawCbor references, List<byte[]> rawTransactions) {
         Resolved(Block block, List<Transaction> transactions, long transactionBytes, int transactionCount, Credit credit) {
             this(block, transactions, transactionBytes, transactionCount, credit, null, null);
         }
@@ -67,6 +69,21 @@ final class LeiosFetchEndorserBlocks {
     }
 
     private LeiosFetchEndorserBlocks() {
+    }
+
+    /** The low-level agent knows the prototype V15 encoding. Sync against cardano-node requires V16. */
+    static String versionProblem(AcceptVersion accepted) {
+        String problem = PipelinedLeiosFetchAgent.versionProblem(accepted);
+        if (problem != null)
+            return problem;
+        return accepted.getVersionNumber() == N2NVersionTableConstant.PROTOCOL_V16 ? null
+                : "Certified block requires V16 LeiosFetch, negotiated V" + accepted.getVersionNumber();
+    }
+
+    static final class UnsupportedVersion extends IllegalStateException {
+        UnsupportedVersion(String reason) {
+            super(reason);
+        }
     }
 
     /** The credit an attempt's EB request holds: its announced size, capped. */
@@ -103,7 +120,7 @@ final class LeiosFetchEndorserBlocks {
         try {
             result = submit(mayWrite, ebCredit, () -> agent.fetchBlock(point, announcement.getSize(),
                     bytes -> ebCredit.settled(), mayWrite))
-                    .thenApplyAsync(raw -> new Checked(check(raw, announcement), retainBytes ? raw.getCbor() : null), CPU)
+                    .thenApplyAsync(raw -> new Checked(check(raw, announcement), retainBytes ? raw : null), CPU)
                     .thenComposeAsync(checked -> transactions(agent, certifying, ref, point, checked.entries(), txsCredits,
                             oneAtATime, mayWrite, loop, checked.references()), loop);
         } catch (Throwable e) { //thrown before any stage was attached
@@ -112,14 +129,14 @@ final class LeiosFetchEndorserBlocks {
         return result.whenComplete((resolved, failure) -> ebCredit.used()); //the references go with the attempt
     }
 
-    private record Checked(List<RawEbReferences.Entry> entries, byte[] references) {}
+    private record Checked(List<RawEbReferences.Entry> entries, LeiosRawCbor references) {}
 
     /** The EB's transactions, checked, then the block mapped: an empty EB requests nothing. */
     private static CompletableFuture<Resolved> transactions(PipelinedLeiosFetchAgent agent, Block certifying,
                                                             LeiosEndorserBlockRef ref, LeiosPoint point,
                                                             List<RawEbReferences.Entry> entries, Credits txsCredits,
                                                             boolean oneAtATime, BooleanSupplier mayWrite,
-                                                            Executor loop, byte[] references) {
+                                                            Executor loop, LeiosRawCbor references) {
         if (entries.isEmpty())
             return CompletableFuture.supplyAsync(() -> map(certifying, ref, List.of(), null, references), CPU);
         long referenced = 0;
@@ -225,7 +242,8 @@ final class LeiosFetchEndorserBlocks {
                 entries.subList(batch[0], batch[1]), batch[0]);
     }
 
-    private static Resolved map(Block certifying, LeiosEndorserBlockRef ref, List<byte[]> txs, Credit credit, byte[] references) {
+    private static Resolved map(Block certifying, LeiosEndorserBlockRef ref, List<byte[]> txs,
+                                Credit credit, LeiosRawCbor references) {
         Block complete = BlockSerializer.withEndorserBlockTxs(certifying, ref, txs);
         long bytes = 0;
         for (byte[] tx : txs)

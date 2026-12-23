@@ -112,7 +112,7 @@ class DeliveryQueueUnitTest {
     }
 
     @Test
-    void anErrorFromTheListenerIsLoggedAndLaterEntriesAreStillDelivered() throws Exception {
+    void anErrorFromTheListenerClosesDeliveryAndReportsTheOriginalFailure() throws Exception {
         Block block = BlockSerializer.INSTANCE.deserialize(
                 RangeTestBlock.babbage(7, 121, "99".repeat(32), 1000, 0).blockBytes());
         List<String> calls = new CopyOnWriteArrayList<>();
@@ -126,7 +126,6 @@ class DeliveryQueueUnitTest {
             @Override
             public void batchDone() {
                 calls.add("batchDone");
-                throw new StackOverflowError();
             }
 
             @Override
@@ -135,12 +134,14 @@ class DeliveryQueueUnitTest {
             }
         }, BUDGET, 50);
 
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        queue.listenerFailure(failure::set);
         queue.onBlock(Era.Babbage, block, List.of());
         queue.batchDone();
         queue.onRollback(slot(5));
-        waitUntil(() -> calls.size() == 3, 10_000);
-
-        assertThat(calls).containsExactly("block", "batchDone", "rollback");
+        waitUntil(() -> failure.get() != null, 5000);
+        assertThat(failure.get()).isInstanceOf(AssertionError.class).hasMessage("an Error from the listener");
+        assertThat(calls).containsExactly("block");
     }
 
     @Test

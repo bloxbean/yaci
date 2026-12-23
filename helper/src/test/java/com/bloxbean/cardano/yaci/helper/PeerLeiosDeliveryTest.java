@@ -19,6 +19,9 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 import static com.bloxbean.cardano.yaci.helper.EndorserBlockResolverTest.waitUntil;
@@ -33,6 +36,7 @@ class PeerLeiosDeliveryTest {
     private RangeTestBlock last;
     private BlockHeader parent;
     private final List<String> calls = new CopyOnWriteArrayList<>();
+    private volatile EndorserBlockUnavailableEvent unavailable;
     private volatile byte[] ranking;
     private volatile byte[] refs;
     private volatile List<byte[]> txs;
@@ -68,6 +72,7 @@ class PeerLeiosDeliveryTest {
             }
             @Override public void onRollback(Point point) { calls.add("rollback"); }
             @Override public void onEndorserBlockUnavailable(EndorserBlockUnavailableEvent event) {
+                unavailable = event;
                 calls.add(event.getOutcome().name());
             }
             @Override public void batchDone() { calls.add("done"); }
@@ -82,6 +87,95 @@ class PeerLeiosDeliveryTest {
         } finally {
             peer.close();
         }
+    }
+
+    @Test
+    void plainPeerStopCanBeRepeatedInsideDisconnect() throws Exception {
+        peer.acceptV16 = false;
+        var armed = new AtomicBoolean();
+        client.connect(new BlockChainDataListener() {
+            @Override public void onDisconnect() {
+                if (armed.compareAndSet(true, false)) {
+                    client.stop();
+                    calls.add("callback returned");
+                }
+            }
+        }, null);
+        armed.set(true);
+        Thread stopper = Thread.ofPlatform().daemon().start(client::stop);
+        stopper.join(5000);
+        assertThat(stopper.isAlive()).isFalse();
+        waitUntil(() -> calls.contains("callback returned"), 5000);
+        assertThat(client.isRunning()).isFalse();
+    }
+
+    @Test
+    void concurrentStopWhileRollbackOwnsTheChainSyncAgentDoesNotDeadlock() throws Exception {
+        CountDownLatch inRollback = new CountDownLatch(1);
+        CountDownLatch disposing = new CountDownLatch(1);
+        client.connect(new BlockChainDataListener() {
+            @Override public Function<String, BlockHeader> leiosParentLookup() { return hash -> parent; }
+            @Override public void onRollback(Point point) {
+                inRollback.countDown();
+                try {
+                    if (!disposing.await(5, TimeUnit.SECONDS)) return;
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                client.stop();
+                calls.add("rollback returned");
+            }
+        }, null);
+
+        var original = ClientRetirement.beforeShutdown;
+        Thread stopper = Thread.ofPlatform().daemon().unstarted(client::stop);
+        try {
+            ClientRetirement.beforeShutdown = owner -> {
+                if (Thread.currentThread() == stopper) disposing.countDown();
+            };
+            client.startHeaderSync(prior.point());
+            assertThat(inRollback.await(5, TimeUnit.SECONDS)).isTrue();
+            stopper.start();
+            stopper.join(5000);
+            assertThat(stopper.isAlive()).isFalse();
+            assertThat(calls).containsExactly("rollback returned");
+        } finally {
+            disposing.countDown();
+            ClientRetirement.beforeShutdown = original;
+        }
+    }
+
+    @Test
+    void listenerErrorDropsTheTailAndCompletionAndAllowsReentrantStop() throws Exception {
+        client.connect(new BlockChainDataListener() {
+            @Override public Function<String, BlockHeader> leiosParentLookup() { return hash -> parent; }
+            @Override public void onBlock(Era era, Block block, List<Transaction> mapped) {
+                calls.add("block " + mapped.size());
+                throw new AssertionError("listener failed");
+            }
+            @Override public void batchDone() { calls.add("done"); }
+            @Override public void onDisconnect() {
+                client.stop();
+                calls.add("disconnected");
+            }
+        }, null);
+        client.fetch(first.point(), last.point());
+        waitUntil(() -> calls.contains("disconnected"), 5000);
+        assertThat(calls).containsExactly("block 236", "disconnected");
+        assertThat(client.isRunning()).isFalse();
+    }
+
+    @Test
+    void v15OversizedTxWindowClosesTheSocketWithoutAnEmptyReply() throws Exception {
+        peer.acceptV16 = false;
+        connect();
+        client.enableTxSubmission(); // FakeRangePeer requests 64 IDs on Init
+        waitUntil(() -> calls.contains("disconnected"), 5000);
+        waitUntil(() -> !client.isRunning(), 5000);
+        client.submitTxBytes("ab".repeat(32), HexUtil.decodeHexString("84a0a0f6f5"), TxBodyType.CONWAY);
+        assertThat(peer.received(4, 6)).hasSize(1);
+        assertThat(peer.received(4, 1)).isEmpty();
     }
 
     @Test
@@ -153,7 +247,11 @@ class PeerLeiosDeliveryTest {
         waitUntil(() -> !client.isRunning(), 5000);
         assertThat(peer.ranges.get()).isOne();
         assertThat(peer.received(19, 1)).isEmpty();
-        assertThat(calls).filteredOn(c -> !c.equals("disconnected")).isEmpty();
+        waitUntil(() -> calls.contains("disconnected"), 5000);
+        assertThat(calls).containsExactly("SYNC_HALTED", "disconnected");
+        assertThat(unavailable.getReason()).contains("V16", "V15");
+        assertThat(unavailable.getCertifyingBlockHash()).isEqualTo(first.hash());
+        assertThat(unavailable.getAttempt()).isOne();
     }
 
     @Test

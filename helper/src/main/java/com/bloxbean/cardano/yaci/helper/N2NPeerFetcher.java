@@ -71,7 +71,6 @@ public class N2NPeerFetcher implements Fetcher<Block> {
     private PipelinedLeiosFetchAgent leiosFetch;
     private TxSubmissionAgent txSubmissionAgent;
     private TCPNodeClient n2nClient;
-    private final Object shutdownLock = new Object();
 
     // Tx submission queue size (0 = use agent default)
     private int txMaxQueueSize;
@@ -306,6 +305,13 @@ public class N2NPeerFetcher implements Fetcher<Block> {
         });
 
         txSubmissionAgent.addListener(new TxSubmissionListener() {
+            @Override
+            public void onDisconnect() {
+                // A terminal protocol error has already closed the channel. Release the supervised session too.
+                if (!nodeClientConfig.isAutoReconnect() && txSubmissionAgent.isDone())
+                    N2NPeerFetcher.this.shutdown();
+            }
+
             @Override
             public void handleRequestTxs(RequestTxs requestTxs) {
                 txSubmissionAgent.sendNextMessage();
@@ -567,10 +573,10 @@ public class N2NPeerFetcher implements Fetcher<Block> {
 
     @Override
     public void shutdown() {
-        // Session.dispose waits for the event loop, which may be delivering a synchronized rollback.
-        synchronized (shutdownLock) {
-            if (n2nClient != null) n2nClient.shutdown();
-        }
+        // Disposal waits for callbacks that can themselves call stop(). Never wait behind another disposer.
+        var client = n2nClient;
+        if (client != null)
+            ClientRetirement.shutdownNow(client, client::shutdown);
     }
 
     public void fetch(Point from, Point to) {

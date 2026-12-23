@@ -557,6 +557,40 @@ class WindowedRangeTest {
     }
 
     @Test
+    void fatalListenerErrorStopsBeforeTheNextBlockOrBatchDone() throws Exception {
+        List<RangeTestBlock> c = chain(5);
+        peer.select(c);
+        String failed = "block " + c.get(1).hash();
+        listener.onCall = call -> {
+            if (call.equals(failed))
+                throw new AssertionError("listener failed");
+        };
+        start(3, 4);
+        fetch(c.get(0), c.get(4));
+
+        waitUntil(() -> listener.calls.contains(failed) && !sync.isRunning(), 5000);
+        assertThat(listener.withoutDisconnects()).last().isEqualTo(failed);
+        assertThat(listener.parsingErrors).isEmpty();
+    }
+
+    @Test
+    void v15CertificateHaltsBeforeParentLookupOrLeiosFetch() throws Exception {
+        List<RangeTestBlock> c = certifyingChain();
+        peer.acceptV16 = false;
+        start(3, 4);
+        fetch(c.get(1), c.get(1));
+
+        waitUntil(() -> listener.calls.contains("unavailable SYNC_HALTED"), 5000);
+        assertThat(listener.unavailable).hasSize(1);
+        assertThat(listener.unavailable.get(0).getReason()).contains("V15", "V16");
+        assertThat(listener.blocks).isEmpty();
+        assertThat(listener.calls).doesNotContain("batchDone");
+        assertThat(peer.connections.get()).isOne();
+        assertThat(peer.received(19, 1)).isEmpty();
+        assertThat(sync.isRunning()).isFalse();
+    }
+
+    @Test
     void aListenerExceptionIsReportedInPlaceAndTheRangeGoesOn() throws Exception {
         List<RangeTestBlock> c = chain(12);
         peer.select(c);
@@ -987,6 +1021,7 @@ class WindowedRangeTest {
 
     /** Musashi w49 blocks 31395 and 31396: 31396 certifies the EB 31395 announced. */
     private List<RangeTestBlock> certifyingChain() throws Exception {
+        peer.acceptV16 = true;
         List<RangeTestBlock> c = List.of(RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31395.hex")),
                 RangeTestBlock.fromBlockBytes(FakeN2NPeer.fixture("block-31396.hex")));
         peer.select(c);

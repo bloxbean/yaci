@@ -46,8 +46,8 @@ import java.util.function.Consumer;
  *   <li><b>Stop.</b> Once {@link #stop()} returned, no queued callback is delivered but the close's
  *       {@code onDisconnect} (I-Stop); a block whose delivery already began finishes it.</li>
  *   <li><b>A failed {@code onRollback}</b> stalls the sync, as today: nothing more is delivered or asked for, so no
- *       block of the new fork lands on state that was not rolled back (C4). The same for an {@code Error} thrown by a
- *       listener for a block. A restart recovers.</li>
+ *       block of the new fork lands on state that was not rolled back (C4). An {@code Error} escaping a listener
+ *       stops the connection. A restart recovers.</li>
  *   <li><b>A private BlockFetch</b> ({@link #fetchPrivately}) fetches a certifying block's parent for its endorser
  *       block announcement. Its block and batch markers reach no listener (I-Suppress).</li>
  * </ul>
@@ -75,6 +75,7 @@ final class PacedDelivery {
     private final BlockfetchAgent blockFetch;
     private final PipelinedLeiosFetchAgent leiosFetch;
     private final BooleanSupplier halted;
+    private final Runnable shutdown;
     private final List<ChainSyncAgentListener> chainSyncListeners = new CopyOnWriteArrayList<>();
     private final List<BlockfetchAgentListener> blockFetchListeners = new CopyOnWriteArrayList<>();
     private final ExecutorService delivery;
@@ -89,7 +90,7 @@ final class PacedDelivery {
     /** A block's delivery has not concluded: ChainSync sends nothing until it has. */
     private boolean awaiting;
     private volatile boolean stopped;
-    /** A listener's {@code onRollback} failed, or it threw an Error for a block: the sync stalls, as today. */
+    /** A listener's {@code onRollback} failed: the sync stalls until restarted. */
     private volatile boolean broken;
     /** The private BlockFetch outstanding, or null. */
     private PrivateFetch privateFetch;
@@ -110,7 +111,8 @@ final class PacedDelivery {
     }
 
     PacedDelivery(ChainsyncAgent chainSync, BlockfetchAgent blockFetch, PipelinedLeiosFetchAgent leiosFetch,
-                  BooleanSupplier halted) {
+                  BooleanSupplier halted, Runnable shutdown) {
+        this.shutdown = shutdown;
         this.chainSync = chainSync;
         this.blockFetch = blockFetch;
         this.leiosFetch = leiosFetch;
@@ -222,7 +224,7 @@ final class PacedDelivery {
                 for (ChainSyncAgentListener listener : chainSyncListeners) {
                     try {
                         listener.rollbackward(tip, toPoint);
-                    } catch (Throwable e) {
+                    } catch (Exception e) {
                         log.error("onRollback failed: the sync stalls until it is restarted", e);
                         broken = true; //as today, where the exception stops ChainSync (C4)
                         return;
@@ -375,7 +377,6 @@ final class PacedDelivery {
             if (stopped || broken)
                 return; //I-Stop: not begun before the stop, so not delivered
             Point confirm = null;
-            boolean conclude = true;
             try {
                 for (BlockfetchAgentListener listener : blockFetchListeners)
                     call.accept(listener);
@@ -383,15 +384,8 @@ final class PacedDelivery {
             } catch (Exception e) { //as BlockfetchAgent does: the listener's exception is the block's parsing error
                 log.error("Error in parsing", e);
                 parsingError(new BlockParseRuntimeException(blockNumber, bytes, e));
-            } catch (Throwable e) {
-                log.error("A listener failed with an Error for block {}: the sync stalls until it is restarted",
-                        blockNumber, e);
-                broken = true; //as today: the block is neither confirmed nor followed by a request
-                conclude = false;
-            } finally {
-                if (conclude)
-                    concluded(confirm);
             }
+            concluded(confirm);
         });
     }
 
@@ -477,7 +471,17 @@ final class PacedDelivery {
             task.run(); //start-up: nothing can be queued before it
             return;
         }
-        delivery.execute(task);
+        delivery.execute(() -> {
+            try {
+                task.run();
+            } catch (Throwable failure) {
+                if (!stopped) {
+                    stop();
+                    Thread.startVirtualThread(shutdown);
+                }
+                log.error("Stopping BlockSync after a fatal delivery failure", failure);
+            }
+        });
     }
 
     // ---- the private BlockFetch, from the delivery thread ----

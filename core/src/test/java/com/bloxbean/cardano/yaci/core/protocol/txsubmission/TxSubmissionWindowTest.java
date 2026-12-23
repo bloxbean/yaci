@@ -5,6 +5,7 @@ import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.N2NVersionData;
 import com.bloxbean.cardano.yaci.core.protocol.txsubmission.messges.*;
 import com.bloxbean.cardano.yaci.core.protocol.txsubmission.serializers.TxSubmissionMessagesSerializers.RequestTxIdsSerializer;
+import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -51,5 +52,60 @@ class TxSubmissionWindowTest {
         var duplicate = peer(16);
         ids(duplicate,true,0,1);
         assertThrows(IllegalArgumentException.class, () -> duplicate.receiveResponse(new RequestTxs(List.of(id, id))));
+    }
+
+    @Test void invalidWindowFencesLateSubmissionsAndClosesOnlyTheCurrentChannel() {
+        var peer = new TxSubmissionAgent();
+        peer.sendRequest(new Init());
+        var stale = new EmbeddedChannel();
+        var current = new EmbeddedChannel();
+        peer.setChannel(current);
+        var invalid = new RequestTxIds(true, (short) 0, (short) 64);
+        peer.receiveResponse(stale, invalid);
+        assertTrue(current.isActive());
+        peer.receiveResponse(current, invalid);
+        assertTrue(peer.isDone());
+        assertFalse(current.isActive());
+        assertFalse(peer.enqueueTransaction("ab".repeat(32), new byte[]{1}, TxBodyType.CONWAY));
+        current.runPendingTasks();
+        assertNull(current.readOutbound());
+        stale.finishAndReleaseAll();
+        current.finishAndReleaseAll();
+    }
+
+    @Test void aBodyCanOnlyBeRequestedOncePerAnnouncement() {
+        checkRepeatedBodyRequest(15);
+        checkRepeatedBodyRequest(16);
+    }
+
+    private void checkRepeatedBodyRequest(int version) {
+        var peer = peer(version);
+        var channel = new EmbeddedChannel();
+        peer.setChannel(channel);
+        var id = new TxId(TxBodyType.DIJKSTRA.getEra(), new byte[32]);
+        var request = new RequestTxs(List.of(id));
+        ids(peer, true, 0, 1);
+        peer.receiveResponse(request);
+        var reply = (ReplyTxs) peer.buildNextMessage();
+        assertEquals(1, reply.getTxns().size());
+        peer.sendRequest(reply);
+        assertThrows(IllegalArgumentException.class, () -> peer.receiveResponse(request));
+        assertFalse(channel.isActive());
+        assertTrue(peer.isDone());
+        channel.finishAndReleaseAll();
+    }
+
+    @Test void acknowledgementReleasesTheBodyRequestHistory() {
+        var peer = peer(16);
+        var id = new TxId(TxBodyType.DIJKSTRA.getEra(), new byte[32]);
+        ids(peer, true, 0, 10);
+        peer.receiveResponse(new RequestTxs(List.of(id)));
+        peer.sendRequest(peer.buildNextMessage());
+        assertFalse(peer.enqueueTransaction("00".repeat(32), new byte[]{1}, TxBodyType.DIJKSTRA));
+        ids(peer, true, 10, 5);
+        assertTrue(peer.enqueueTransaction("00".repeat(32), new byte[]{1}, TxBodyType.DIJKSTRA));
+        assertEquals(List.of(0), ids(peer, true, 5, 1));
+        peer.receiveResponse(new RequestTxs(List.of(id)));
+        assertEquals(1, ((ReplyTxs) peer.buildNextMessage()).getTxns().size());
     }
 }

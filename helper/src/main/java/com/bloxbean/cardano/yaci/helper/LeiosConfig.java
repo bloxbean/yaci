@@ -15,6 +15,9 @@ import lombok.ToString;
  * the same peer, within the {@code onBlock} call; that side connection stays open, idle, after a successful fetch, is
  * reused or replaced at the next certifying block, and closed when the sync stops, restarts or halts.
  * <p>
+ * LeiosFetch requires a V16 node-to-node connection. V15 continues to serve ordinary blocks. If a V15
+ * peer sends a certified block, strict delivery halts and the application can select another peer.
+ * <p>
  * One attempt gives up on the endorser block or its transactions when nothing of the reply has arrived for 15 s: a
  * stuck connection is replaced rather than waited out, while a slow reply that keeps arriving may use the rest of the
  * 45 s. A link that cannot carry one endorser block's transactions within that budget, about 0.35 MB/s for a 15 MB

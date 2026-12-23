@@ -11,9 +11,10 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.util.HashSet;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 import static com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant.PROTOCOL_V16;
-import java.util.concurrent.ConcurrentLinkedQueue;
 
 @Slf4j
 public class TxSubmissionAgent extends Agent<TxSubmissionListener> {
@@ -29,6 +30,9 @@ public class TxSubmissionAgent extends Agent<TxSubmissionListener> {
      * It's the temporary list of TX ids requested from Server
      */
     private final ConcurrentLinkedQueue<TxId> requestedTxIds;
+
+    // A body can be requested once per announcement, even across separate RequestTxs messages.
+    private final Set<TxId> bodiesRequested = new HashSet<>();
 
     // Ouroboros TxOutboundV_2 permits smaller local windows than the remote request.
     private static final int WINDOW = 10;
@@ -129,10 +133,31 @@ public class TxSubmissionAgent extends Agent<TxSubmissionListener> {
         }
     }
 
+    @Override
+    public synchronized void receiveResponse(Channel source, Message message) {
+        if (source != getChannel() || isDone()) return;
+        try {
+            super.receiveResponse(message);
+        } catch (IllegalArgumentException violation) {
+            if (!isDone()) throw violation; // unrelated listener exception
+            log.warn("Closing TxSubmission2 connection: {}", violation.getMessage());
+        }
+    }
+
+    private IllegalArgumentException protocolError(String reason) {
+        // Agent already moved to the reply state. Fence queued writes before the asynchronous close.
+        currentState = TxSubmissionState.Done;
+        Channel channel = getChannel();
+        if (channel != null)
+            channel.close();
+        return new IllegalArgumentException(reason);
+    }
+
     private void handleRequestTxs(RequestTxs requestTxs) {
-        if (!pendingTxIds.containsAll(requestTxs.getTxIds())
-                || new HashSet<>(requestTxs.getTxIds()).size() != requestTxs.getTxIds().size())
-            throw new IllegalArgumentException("Requested duplicate or unannounced transaction");
+        for (TxId id : requestTxs.getTxIds()) {
+            if (!pendingTxIds.contains(id) || !bodiesRequested.add(id))
+                throw protocolError("Requested duplicate or unannounced transaction");
+        }
         requestedTxIds.clear();
         requestedTxIds.addAll(requestTxs.getTxIds());
         getAgentListeners().forEach(listener -> listener.handleRequestTxs(requestTxs));
@@ -152,13 +177,15 @@ public class TxSubmissionAgent extends Agent<TxSubmissionListener> {
         int outstanding = pendingTxIds.size() - ack;
         if (outstanding < 0 || message.isBlocking() != (outstanding == 0)
                 || count == 0 && (message.isBlocking() || ack == 0))
-            throw new IllegalArgumentException("Invalid transaction acknowledgement or blocking mode");
+            throw protocolError("Invalid transaction acknowledgement or blocking mode");
         int room = WINDOW - outstanding;
         var version = getProtocolVersion();
         if (count > room && (version == null || version.getVersionNumber() < PROTOCOL_V16))
-            throw new IllegalArgumentException("Request exceeds transaction window");
+            throw protocolError("Request exceeds transaction window");
         for (int i = 0; i < ack; i++) {
-            findTxIdAndHash(pendingTxIds.remove()).ifPresent(txs::remove);
+            TxId id = pendingTxIds.remove();
+            bodiesRequested.remove(id);
+            findTxIdAndHash(id).ifPresent(txs::remove);
         }
         requested = Math.min(count, room);
     }
@@ -166,11 +193,12 @@ public class TxSubmissionAgent extends Agent<TxSubmissionListener> {
     /**
      * Enqueue a transaction for submission to the upstream node.
      *
-     * @return true if the transaction was enqueued, false if rejected (queue full or duplicate)
+     * @return true if the transaction was enqueued, false if rejected (closed, queue full or duplicate)
      */
     public boolean enqueueTransaction(String txHash, byte[] txBytes, TxBodyType txBodyType) {
         boolean shouldWake;
         synchronized (this) {
+            if (isDone()) return false;
             if (txs.size() >= maxQueueSize) {
                 log.warn("Tx queue full ({}/{}), rejecting: {}", txs.size(), maxQueueSize, txHash);
                 return false;
@@ -209,6 +237,7 @@ public class TxSubmissionAgent extends Agent<TxSubmissionListener> {
         requested = 0;
         txs.clear();
         pendingTxIds.clear();
+        bodiesRequested.clear();
         requestedTxIds.clear();
         this.currentState = TxSubmissionState.Init;
     }

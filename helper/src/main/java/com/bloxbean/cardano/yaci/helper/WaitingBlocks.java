@@ -356,12 +356,19 @@ final class WaitingBlocks {
 
     /** The front's fetch: on the main connection, else over the side connection; QUEUED while there is none. */
     private void startAtFront(WaitingBlock waiting) {
+        // Check before the missing-parent fallback, which would otherwise dial another socket to this peer.
+        Main state = main.state();
+        if (!assembler.skipsUnavailable() && state == Main.NO_LEIOS_FETCH) {
+            waiting.lastReason = main.noLeiosFetch();
+            expire(waiting);
+            return;
+        }
         EbAnnouncementCache.Announced parent = announcedParent(waiting);
         if (sideOnly || parent == null) {
             sideAttempt(waiting);
             return;
         }
-        switch (main.state()) {
+        switch (state) {
             case NO_CONNECTION -> {
                 to(waiting, WaitingBlock.Fetch.QUEUED, null); //tries when one is accepted
                 return;

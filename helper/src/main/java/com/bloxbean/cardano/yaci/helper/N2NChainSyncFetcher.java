@@ -137,7 +137,8 @@ public class N2NChainSyncFetcher implements Fetcher<Block> {
         blockFetchAgent.resetPoints(wellKnownPoint, wellKnownPoint);
         PipelinedLeiosFetchAgent leiosFetchAgent = halted != null ? new PipelinedLeiosFetchAgent() : null;
         if (leiosFetchAgent != null)
-            paced = new PacedDelivery(chainSyncAgent, blockFetchAgent, leiosFetchAgent, halted);
+            paced = new PacedDelivery(chainSyncAgent, blockFetchAgent, leiosFetchAgent, halted,
+                    () -> ClientRetirement.shutdownNow(this, this::shutdown));
 
         handshakeAgent.addListener(new HandshakeAgentListener() {
             @Override

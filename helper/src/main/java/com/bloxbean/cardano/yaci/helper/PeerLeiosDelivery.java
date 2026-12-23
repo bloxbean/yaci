@@ -112,9 +112,14 @@ final class PeerLeiosDelivery implements BlockfetchAgentListener, AutoCloseable 
                 throw new IllegalArgumentException("Mismatched Leios certificate flag");
             }
             if (certifies) {
-                var accepted = agent.getProtocolVersion();
-                if (accepted == null || accepted.getVersionNumber() != N2NVersionTableConstant.PROTOCOL_V16)
-                    throw new IllegalStateException("Certified block requires V16 LeiosFetch");
+                String reason = LeiosFetchEndorserBlocks.versionProblem(agent.getProtocolVersion());
+                if (reason != null) {
+                    listener.onEndorserBlockUnavailable(EndorserBlockUnavailableEvent.builder()
+                            .certifyingBlockNumber(header.getBlockNumber()).certifyingBlockHash(header.getBlockHash())
+                            .certifyingSlot(header.getSlot()).attempt(1).reason(reason)
+                            .outcome(EndorserBlockUnavailableEvent.Outcome.SYNC_HALTED).build());
+                    throw new IllegalStateException(reason);
+                }
                 complete(original, header, bytes);
             } else {
                 listener.onBlock(original.getEra(), original, TransactionListBuilder.build(original));
@@ -173,7 +178,7 @@ final class PeerLeiosDelivery implements BlockfetchAgentListener, AutoCloseable 
                 continue;
             }
             if (!closed.get()) listener.onCertifiedBlock(result.block(), result.transactions(), bytes,
-                    result.references(), result.rawTransactions());
+                    result.references().getCbor(), result.rawTransactions());
             return;
         }
     }
@@ -185,7 +190,7 @@ final class PeerLeiosDelivery implements BlockfetchAgentListener, AutoCloseable 
             worker.execute(() -> {
                 try {
                     if (!closed.get()) work.run();
-                } catch (RuntimeException failure) {
+                } catch (Throwable failure) {
                     fail(failure);
                 } finally {
                     queued.addAndGet(-size);
@@ -196,10 +201,10 @@ final class PeerLeiosDelivery implements BlockfetchAgentListener, AutoCloseable 
         }
     }
 
-    private void fail(RuntimeException failure) {
+    private void fail(Throwable failure) {
         if (retire()) {
-            log.warn("Closing failed peer range", failure);
             Thread.startVirtualThread(shutdown);
+            log.warn("Closing failed peer range", failure);
         }
     }
 
