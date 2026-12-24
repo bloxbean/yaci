@@ -355,6 +355,9 @@ final class WindowedRangeClient implements RangeClient, StartConnection.Owner, W
         link.handshake.addListener(new HandshakeAgentListener() {
             @Override
             public void handshakeOk() {
+                // A reply already on the loop can arrive between retirement and the posted close.
+                if (lifecycle.isRetired() || lifecycle.current() != link)
+                    return;
                 acceptedVersion = link.handshake.getProtocolVersion();
                 link.keepAlive.sendKeepAlive(1234); //as BlockFetcher does
                 lifecycle.handshakeEnded(link, true);

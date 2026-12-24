@@ -5,11 +5,15 @@ import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgent;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
+import io.netty.util.concurrent.Future;
 import lombok.extern.slf4j.Slf4j;
 
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
@@ -20,12 +24,16 @@ import java.util.function.Supplier;
 class Session implements Disposable {
     private final SocketAddressProvider socketAddressProvider;
     private final Bootstrap clientBootstrap;
-    private Channel activeChannel;
+    private volatile Channel activeChannel;
+    private volatile Thread detachingThread;
     private final AtomicBoolean shouldReconnect;
     private final AtomicBoolean disposed = new AtomicBoolean();
+    private final CompletableFuture<Void> agentsDetached = new CompletableFuture<>();
     private final HandshakeAgent handshakeAgent;
     private final Agent[] agents;
     private final NodeClientConfig config;
+    private final boolean replacement;
+    private volatile long attachedAtNanos;
 
     private SessionListener sessionListener;
 
@@ -44,9 +52,21 @@ class Session implements Disposable {
         this.clientBootstrap = clientBootstrap;
         this.config = config != null ? config : NodeClientConfig.defaultConfig();
         this.shouldReconnect = new AtomicBoolean(this.config.isAutoReconnect());
+        this.replacement = false;
 
         this.handshakeAgent = handshakeAgent;
         this.agents = agents;
+    }
+
+    // A caller waiting for the first handshake must also see shutdown of a replacement.
+    Session(Session previous, Bootstrap clientBootstrap) {
+        this.socketAddressProvider = previous.socketAddressProvider;
+        this.clientBootstrap = clientBootstrap;
+        this.config = previous.config;
+        this.shouldReconnect = previous.shouldReconnect;
+        this.replacement = true;
+        this.handshakeAgent = previous.handshakeAgent;
+        this.agents = previous.agents;
     }
 
     /**
@@ -106,6 +126,8 @@ class Session implements Disposable {
         long attempts = 0;
 
         while (connectFuture == null) {
+            if (disposed.get())
+                throw new IllegalStateException("Session disposed during connection");
             Exception lastFailure = null;
             List<SocketAddress> socketAddresses = null;
 
@@ -155,17 +177,9 @@ class Session implements Disposable {
             }
         }
 
-        handshakeAgent.reset();
-        for (Agent agent: agents) {
-            agent.disconnected();
-            agent.reset();
-        }
-
-        activeChannel = connectFuture.channel();
-
-        handshakeAgent.setChannel(activeChannel);
-        for (Agent agent: agents) {
-            agent.setChannel(activeChannel);
+        if (!attach(connectFuture.channel())) {
+            connectFuture.channel().close();
+            throw new IllegalStateException("Session disposed during connection");
         }
 
         connectFuture.addListeners((ChannelFuture cf) -> {
@@ -175,7 +189,7 @@ class Session implements Disposable {
                 if (sessionListener != null)
                     sessionListener.connected();
                 //Listen to the channel closing
-                var closeFuture = activeChannel.closeFuture();
+                var closeFuture = cf.channel().closeFuture();
                 closeFuture.addListeners((ChannelFuture closeFut) -> {
                     if (log.isDebugEnabled())
                         log.warn("Channel closed !!!");
@@ -195,31 +209,89 @@ class Session implements Disposable {
         return this;
     }
 
+    private synchronized boolean attach(Channel channel) {
+        if (disposed.get())
+            return false;
+        handshakeAgent.reset();
+        for (Agent agent: agents) {
+            agent.disconnected();
+            agent.reset();
+        }
+
+        activeChannel = channel;
+        attachedAtNanos = System.nanoTime();
+
+        handshakeAgent.setChannel(activeChannel);
+        for (Agent agent: agents) {
+            agent.setChannel(activeChannel);
+        }
+        return true;
+    }
+
     /**
      * Call this to end the session
      */
     @Override
     public void dispose() {
-        disposed.set(true);
+        Channel closing;
+        synchronized (this) {
+            if (disposed.getAndSet(true))
+                return;
+            closing = activeChannel;
+        }
         if (showConnectionLog())
             log.info("Disposing the session !!!");
         try {
-            if (activeChannel != null) {
-                // Clear agent channel references to prevent messages from closed channel
-                handshakeAgent.setChannel(null);
-                for (Agent agent: agents) {
-                    agent.setChannel(null);
+            if (closing == null || closing.eventLoop().inEventLoop()) {
+                detachAgents(closing);
+            } else {
+                // Serialize shutdown with incoming responses, just like a peer close. Wait for query
+                // waiters and disconnect callbacks before allowing the client to reuse its agents.
+                Future<?> detached;
+                try {
+                    detached = closing.eventLoop().submit(() -> detachAgents(closing));
+                } catch (RejectedExecutionException e) {
+                    // A concurrent shutdown may have already terminated the loop.
+                    detachAgents(closing);
+                    return;
                 }
-
-                // Wait for channel to actually close
-                activeChannel.close().sync();
-                if (showConnectionLog())
-                    log.info("Channel closed successfully");
+                detached.syncUninterruptibly();
             }
-        } catch (InterruptedException e) {
-            log.error("Interrupted while shutting down session", e);
-            Thread.currentThread().interrupt();
+        } finally {
+            if (closing != null) {
+                ChannelFuture closed = closing.close();
+                if (!closing.eventLoop().inEventLoop())
+                    closed.syncUninterruptibly();
+            }
         }
+    }
+
+    private void detachAgents(Channel closing) {
+        detachingThread = Thread.currentThread();
+        try {
+            if (closing != null) {
+                handshakeAgent.setChannel(null);
+                for (Agent agent: agents)
+                    agent.setChannel(null);
+            }
+            for (Agent agent: agents)
+                agent.disconnected();
+        } finally {
+            detachingThread = null;
+            agentsDetached.complete(null);
+        }
+    }
+
+    CompletableFuture<Void> whenAgentsDetached(Runnable action) {
+        return agentsDetached.thenRun(action);
+    }
+
+    void checkRestartAllowed() {
+        Channel channel = activeChannel;
+        // attach() also delivers onDisconnect, under this session's monitor before the channel is set.
+        if (Thread.holdsLock(this) || Thread.currentThread() == detachingThread
+                || (channel != null && channel.eventLoop().inEventLoop()))
+            throw new IllegalStateException("Restart the client from outside its event loop and disconnect callbacks");
     }
 
     public void disableReconnection() {
@@ -228,6 +300,25 @@ class Session implements Disposable {
 
     public boolean shouldReconnect() {
         return shouldReconnect.get();
+    }
+
+    /** Whether both sessions belong to the same {@code start()}: one is a reconnect that followed the other. */
+    boolean sharesReconnectsWith(Session other) {
+        return shouldReconnect == other.shouldReconnect;
+    }
+
+    /**
+     * Whether this session was itself a reconnect and closed within the retry delay. The first reconnect after a
+     * start or after a lasting session is immediate.
+     */
+    boolean isShortLivedReplacement() {
+        return replacement
+                && System.nanoTime() - attachedAtNanos < TimeUnit.MILLISECONDS.toNanos(config.getInitialRetryDelayMs());
+    }
+
+    /** Whether this reconnect attempt lost its connection and a later attempt takes over. */
+    private boolean isSuperseded() {
+        return replacement && disposed.get() && shouldReconnect.get();
     }
 
     private boolean shouldRetry(long retriesUsed) {
@@ -306,12 +397,16 @@ class Session implements Disposable {
     public void handshake() {
         //Handshake First
         while (!handshakeAgent.isDone()) {
+            // Only the caller of start() waits for whichever connection completes the shared handshake. A reconnect
+            // attempt ends with its own connection, else every failed one would leave a thread polling here.
+            if (isSuperseded())
+                return;
             // Only a deliberate end (shutdown or retire disable reconnection first) ends the wait: a session the peer
             // closed is disposed on the way to a reconnect, whose handshake completes the shared agent.
             if (disposed.get() && !shouldReconnect.get())
                 throw new IllegalStateException("Session disposed before the handshake completed");
             requireAppOnlyConnection();
-            if (handshakeAgent.hasAgency())
+            if (!disposed.get() && handshakeAgent.hasAgency())
                 handshakeAgent.sendNextMessage();
             try {
                 Thread.sleep(100);
@@ -320,6 +415,8 @@ class Session implements Disposable {
             }
         }
 
+        if (isSuperseded())
+            return;
         requireAppOnlyConnection();
         if (handshakeAgent.isAppOnly() && !handshakeAgent.isHandshakeSuccessful()) {
             throw new IllegalStateException("App-only handshake was refused or invalid");
@@ -329,6 +426,10 @@ class Session implements Disposable {
     }
 
     private void requireAppOnlyConnection() {
+        // A reconnect attempt whose channel closed is about to be disposed and superseded. Failing it here would
+        // race that and could end the reconnects.
+        if (replacement && shouldReconnect.get())
+            return;
         if (handshakeAgent.isAppOnly() && !handshakeAgent.isChannelActive()) {
             throw new IllegalStateException("App-only connection closed before successful handshake");
         }

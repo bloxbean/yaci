@@ -1,5 +1,7 @@
 package com.bloxbean.cardano.yaci.helper;
 
+import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.N2NVersionData;
 import com.bloxbean.cardano.yaci.helper.listener.BlockFetchAgentListenerAdapter;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -373,6 +375,30 @@ class WindowedRangeLifecycleTest {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    @Test
+    void replacementAcceptedAfterStopCannotSendKeepAliveOrPublishVersion() throws Exception {
+        List<RangeTestBlock> c = WindowedRangeTest.chain(20);
+        peer.select(c);
+        wrongBlockAt9(c, FakeRangePeer.Ending.BATCH_DONE);
+        peer.silentHandshake.add(2);
+        startClient(StartConnection.Timings.DEFAULT.promotionMillis());
+        AcceptVersion first = client.getAcceptedVersion();
+
+        client.fetch(c.get(0).point(), c.get(19).point());
+        waitUntil(() -> peer.received.stream().anyMatch(r -> r.connection() == 2 && r.protocol() == 0), 10_000);
+        RangeLink replacement = client.lifecycle().current();
+        // The reply was already on the loop when stop posted its asynchronous close.
+        replacement.channel().eventLoop().submit(() -> {
+            client.shutdown();
+            replacement.handshake.receiveResponse(replacement.channel(),
+                    new AcceptVersion(15, new N2NVersionData(FakeRangePeer.MAGIC, false, 0, false)));
+        }).sync();
+        waitUntil(() -> client.lifecycle().isTerminated(), 10_000);
+
+        assertThat(client.getAcceptedVersion()).isSameAs(first);
+        assertThat(peer.received.stream().filter(r -> r.connection() == 2 && r.protocol() != 0)).isEmpty();
     }
 
     @Test
