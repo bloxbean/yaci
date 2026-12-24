@@ -19,5 +19,11 @@ public enum MsgAcquiredSerializer implements Serializer<MsgAcquired> {
             return new MsgAcquired();
     }
 
-    //TODO -- serialize() is not required now as it's used in server
+    /** Server side: {@code [1]}. */
+    @Override
+    public DataItem serializeDI(MsgAcquired msgAcquired) {
+        Array array = new Array();
+        array.add(new UnsignedInteger(1));
+        return array;
+    }
 }

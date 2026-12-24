@@ -5,10 +5,13 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelPromise;
 import lombok.extern.slf4j.Slf4j;
 
+import java.io.IOException;
+import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 @Slf4j
 public abstract class Agent<T extends AgentListener> {
@@ -60,6 +63,14 @@ public abstract class Agent<T extends AgentListener> {
         getAgentListeners().forEach(agentListener -> agentListener.onStateUpdate(oldState, currentState));
     }
 
+    /**
+     * Called by the client inbound handler with the channel {@code message} arrived on. An agent that keeps
+     * per-connection state matches the message against that channel's state; by default the channel is ignored.
+     */
+    public void receiveResponse(Channel source, Message message) {
+        receiveResponse(message);
+    }
+
     public void sendNextMessage() {
         if (this.hasAgency()) {
             Message message = this.buildNextMessage();
@@ -75,7 +86,14 @@ public abstract class Agent<T extends AgentListener> {
     }
 
     protected void writeMessage(Message message, Runnable onSuccess) {
-        Channel ch = this.channel; // volatile read, captured once
+        writeMessage(this.channel, message, onSuccess); // volatile read, captured once
+    }
+
+    /**
+     * Writes {@code message} on {@code ch}, which may differ from the agent's current channel: an agent that keeps
+     * per-connection state writes only on the connection that state belongs to.
+     */
+    protected void writeMessage(Channel ch, Message message, Runnable onSuccess) {
         if (ch == null || !ch.isActive()) {
             log.warn("Cannot write message: channel is null or inactive");
             return;
@@ -169,16 +187,34 @@ public abstract class Agent<T extends AgentListener> {
                     }
                     log.debug("Segment {}/{} sent successfully", segmentIndex + 1, totalSegments);
                 } else {
-                    log.error("Failed to send segment {}/{} for protocol {}, closing the connection",
-                            segmentIndex + 1, totalSegments, getProtocolId(), future.cause());
+                    if (peerGone(ch, future.cause())) {
+                        log.debug("Failed to send segment {}/{} for protocol {}: the peer has gone ({})",
+                                segmentIndex + 1, totalSegments, getProtocolId(), String.valueOf(future.cause()));
+                    } else {
+                        log.error("Failed to send segment {}/{} for protocol {}, closing the connection",
+                                segmentIndex + 1, totalSegments, getProtocolId(), future.cause());
+                    }
                     // the peer and this agent no longer agree on the protocol state; closing it lets the session's
                     // disconnect handling fail whatever waits on this message
+                    LocalClose.mark(ch, "a write of protocol " + getProtocolId() + " failed");
                     ch.close();
                 }
             });
             promises.add(promise);
         }
         return promises;
+    }
+
+    /** Whether a write failed only because the peer closed the connection, which is routine rather than an error. */
+    private static boolean peerGone(Channel ch, Throwable cause) {
+        if (!ch.isActive() || cause instanceof ClosedChannelException) {
+            return true;
+        }
+        if (cause instanceof IOException) {
+            String message = String.valueOf(cause.getMessage()).toLowerCase(Locale.ROOT);
+            return message.contains("broken pipe") || message.contains("connection reset");
+        }
+        return false;
     }
 
     private int calculateElapsedTime() {
@@ -274,6 +310,15 @@ public abstract class Agent<T extends AgentListener> {
      */
     public void setProtocolVersion(AcceptVersion version) {
         this.acceptVersion = version;
+    }
+
+    /**
+     * The handshake on {@code source} completed with {@code version} (null if it failed). An agent that keeps
+     * per-connection state applies it to that channel's state only; by default the channel is ignored.
+     * Invoked by the NodeClient.
+     */
+    public void setProtocolVersion(Channel source, AcceptVersion version) {
+        setProtocolVersion(version);
     }
 
     /**

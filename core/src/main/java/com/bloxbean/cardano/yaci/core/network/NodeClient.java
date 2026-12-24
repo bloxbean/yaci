@@ -62,15 +62,17 @@ public abstract class NodeClient {
         handshakeAgent.addListener(new HandshakeAgentListener() {
             @Override
             public void handshakeOk() {
+                Channel source = handshakeAgent.getResponseChannel(); //the connection this handshake belongs to
                 for (Agent agent: agents) {
-                    agent.setProtocolVersion(handshakeAgent.getProtocolVersion());
+                    agent.setProtocolVersion(source, handshakeAgent.getProtocolVersion());
                 }
             }
 
             @Override
             public void handshakeError(Reason reason) {
+                Channel source = handshakeAgent.getResponseChannel();
                 for (Agent agent: agents) {
-                    agent.setProtocolVersion(handshakeAgent.getProtocolVersion());
+                    agent.setProtocolVersion(source, handshakeAgent.getProtocolVersion());
                 }
             }
         });

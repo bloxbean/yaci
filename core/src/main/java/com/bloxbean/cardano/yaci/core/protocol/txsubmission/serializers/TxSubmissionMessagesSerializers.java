@@ -9,6 +9,7 @@ import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 
 @Slf4j
@@ -36,6 +37,12 @@ public class TxSubmissionMessagesSerializers {
         }
     }
 
+    private static short word16(DataItem item) {
+        var value = ((UnsignedInteger) item).getValue();
+        if (value.bitLength() > 16) throw new CborRuntimeException("Expected Word16");
+        return value.shortValue();
+    }
+
     public enum RequestTxIdsSerializer implements Serializer<RequestTxIds> {
         INSTANCE;
 
@@ -44,8 +51,8 @@ public class TxSubmissionMessagesSerializers {
             Array array = new Array();
             array.add(new UnsignedInteger(0));
             array.add(requestTxIds.isBlocking() ? SimpleValue.TRUE : SimpleValue.FALSE);
-            array.add(new UnsignedInteger(requestTxIds.getAckTxIds()));
-            array.add(new UnsignedInteger(requestTxIds.getReqTxIds()));
+            array.add(new UnsignedInteger(Short.toUnsignedInt(requestTxIds.getAckTxIds())));
+            array.add(new UnsignedInteger(Short.toUnsignedInt(requestTxIds.getReqTxIds())));
 
             if (log.isTraceEnabled()) {
                 log.trace(">> Inside RequestTxIdsSerializer serialize() method. " +
@@ -66,8 +73,8 @@ public class TxSubmissionMessagesSerializers {
                 throw new CborRuntimeException("Parsing error. Invalid label: " + di);
 
             boolean isBlocking = dataItemList.get(1) == SimpleValue.TRUE;
-            short count1 = ((UnsignedInteger) dataItemList.get(2)).getValue().shortValue();
-            short count2 = ((UnsignedInteger) dataItemList.get(3)).getValue().shortValue();
+            short count1 = word16(dataItemList.get(2));
+            short count2 = word16(dataItemList.get(3));
 
             return new RequestTxIds(isBlocking, count1, count2);
         }
@@ -117,7 +124,7 @@ public class TxSubmissionMessagesSerializers {
 
             Array pairsArray = (Array) dataItemList.get(1);
             List<DataItem> pairs = pairsArray.getDataItems();
-            var txIdAndSizeMap = new java.util.HashMap<TxId, Integer>();
+            var txIdAndSizeMap = new LinkedHashMap<TxId, Integer>();
 
             for (DataItem pairDI : pairs) {
                 if (pairDI instanceof Special) {

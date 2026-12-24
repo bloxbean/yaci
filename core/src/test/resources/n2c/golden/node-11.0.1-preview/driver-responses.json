@@ -1,0 +1,1859 @@
+{
+ "queryNetwork/tip": {
+  "jsonrpc": "2.0",
+  "method": "queryNetwork/tip",
+  "result": {
+   "slot": 131186031,
+   "id": "0944669d1e6c407ddf33e391355e5f9ce492bc6d78255645345c4d2245f1c1de"
+  },
+  "id": "queryNetwork/tip"
+ },
+ "queryLedgerState/eraSummaries": {
+  "jsonrpc": "2.0",
+  "method": "queryLedgerState/eraSummaries",
+  "result": [
+   {
+    "start": {
+     "time": {
+      "seconds": 0
+     },
+     "slot": 0,
+     "epoch": 0
+    },
+    "end": {
+     "time": {
+      "seconds": 0
+     },
+     "slot": 0,
+     "epoch": 0
+    },
+    "parameters": {
+     "epochLength": 4320,
+     "slotLength": {
+      "milliseconds": 20000
+     },
+     "safeZone": 864
+    }
+   },
+   {
+    "start": {
+     "time": {
+      "seconds": 0
+     },
+     "slot": 0,
+     "epoch": 0
+    },
+    "end": {
+     "time": {
+      "seconds": 0
+     },
+     "slot": 0,
+     "epoch": 0
+    },
+    "parameters": {
+     "epochLength": 86400,
+     "slotLength": {
+      "milliseconds": 1000
+     },
+     "safeZone": 25920
+    }
+   },
+   {
+    "start": {
+     "time": {
+      "seconds": 0
+     },
+     "slot": 0,
+     "epoch": 0
+    },
+    "end": {
+     "time": {
+      "seconds": 0
+     },
+     "slot": 0,
+     "epoch": 0
+    },
+    "parameters": {
+     "epochLength": 86400,
+     "slotLength": {
+      "milliseconds": 1000
+     },
+     "safeZone": 25920
+    }
+   },
+   {
+    "start": {
+     "time": {
+      "seconds": 0
+     },
+     "slot": 0,
+     "epoch": 0
+    },
+    "end": {
+     "time": {
+      "seconds": 0
+     },
+     "slot": 0,
+     "epoch": 0
+    },
+    "parameters": {
+     "epochLength": 86400,
+     "slotLength": {
+      "milliseconds": 1000
+     },
+     "safeZone": 25920
+    }
+   },
+   {
+    "start": {
+     "time": {
+      "seconds": 0
+     },
+     "slot": 0,
+     "epoch": 0
+    },
+    "end": {
+     "time": {
+      "seconds": 259200
+     },
+     "slot": 259200,
+     "epoch": 3
+    },
+    "parameters": {
+     "epochLength": 86400,
+     "slotLength": {
+      "milliseconds": 1000
+     },
+     "safeZone": 25920
+    }
+   },
+   {
+    "start": {
+     "time": {
+      "seconds": 259200
+     },
+     "slot": 259200,
+     "epoch": 3
+    },
+    "end": {
+     "time": {
+      "seconds": 55814400
+     },
+     "slot": 55814400,
+     "epoch": 646
+    },
+    "parameters": {
+     "epochLength": 86400,
+     "slotLength": {
+      "milliseconds": 1000
+     },
+     "safeZone": 25920
+    }
+   },
+   {
+    "start": {
+     "time": {
+      "seconds": 55814400
+     },
+     "slot": 55814400,
+     "epoch": 646
+    },
+    "end": {
+     "time": {
+      "seconds": 131241600
+     },
+     "slot": 131241600,
+     "epoch": 1519
+    },
+    "parameters": {
+     "epochLength": 86400,
+     "slotLength": {
+      "milliseconds": 1000
+     },
+     "safeZone": 25920
+    }
+   }
+  ],
+  "id": "queryLedgerState/eraSummaries"
+ },
+ "queryLedgerState/protocolParameters": {
+  "jsonrpc": "2.0",
+  "method": "queryLedgerState/protocolParameters",
+  "result": {
+   "minFeeCoefficient": 44,
+   "minFeeConstant": {
+    "ada": {
+     "lovelace": 155381
+    }
+   },
+   "minFeeReferenceScripts": {
+    "base": 15.0,
+    "range": 25600,
+    "multiplier": 1.2
+   },
+   "maxBlockBodySize": {
+    "bytes": 90112
+   },
+   "maxBlockHeaderSize": {
+    "bytes": 1100
+   },
+   "maxTransactionSize": {
+    "bytes": 16384
+   },
+   "maxReferenceScriptsSizePerTransaction": {
+    "bytes": 204800
+   },
+   "stakeCredentialDeposit": {
+    "ada": {
+     "lovelace": 2000000
+    }
+   },
+   "stakePoolDeposit": {
+    "ada": {
+     "lovelace": 500000000
+    }
+   },
+   "stakePoolRetirementEpochBound": 18,
+   "desiredNumberOfStakePools": 500,
+   "stakePoolPledgeInfluence": "3/10",
+   "monetaryExpansion": "3/1000",
+   "treasuryExpansion": "1/5",
+   "minStakePoolCost": {
+    "ada": {
+     "lovelace": 170000000
+    }
+   },
+   "minUtxoDepositConstant": {
+    "ada": {
+     "lovelace": 0
+    }
+   },
+   "minUtxoDepositCoefficient": 4310,
+   "plutusCostModels": {
+    "plutus:v1": [
+     100788,
+     420,
+     1,
+     1,
+     1000,
+     173,
+     0,
+     1,
+     1000,
+     59957,
+     4,
+     1,
+     11183,
+     32,
+     201305,
+     8356,
+     4,
+     16000,
+     100,
+     16000,
+     100,
+     16000,
+     100,
+     16000,
+     100,
+     16000,
+     100,
+     16000,
+     100,
+     100,
+     100,
+     16000,
+     100,
+     94375,
+     32,
+     132994,
+     32,
+     61462,
+     4,
+     72010,
+     178,
+     0,
+     1,
+     22151,
+     32,
+     91189,
+     769,
+     4,
+     2,
+     85848,
+     228465,
+     122,
+     0,
+     1,
+     1,
+     1000,
+     42921,
+     4,
+     2,
+     30623,
+     28755,
+     75,
+     1,
+     898148,
+     27279,
+     1,
+     51775,
+     558,
+     1,
+     39184,
+     1000,
+     60594,
+     1,
+     141895,
+     32,
+     83150,
+     32,
+     15299,
+     32,
+     76049,
+     1,
+     13169,
+     4,
+     22100,
+     10,
+     28999,
+     74,
+     1,
+     28999,
+     74,
+     1,
+     43285,
+     552,
+     1,
+     44749,
+     541,
+     1,
+     33852,
+     32,
+     68246,
+     32,
+     72362,
+     32,
+     7243,
+     32,
+     7391,
+     32,
+     11546,
+     32,
+     85848,
+     228465,
+     122,
+     0,
+     1,
+     1,
+     90434,
+     519,
+     0,
+     1,
+     74433,
+     32,
+     85848,
+     228465,
+     122,
+     0,
+     1,
+     1,
+     85848,
+     228465,
+     122,
+     0,
+     1,
+     1,
+     270652,
+     22588,
+     4,
+     1457325,
+     64566,
+     4,
+     20467,
+     1,
+     4,
+     0,
+     141992,
+     32,
+     100788,
+     420,
+     1,
+     1,
+     81663,
+     32,
+     59498,
+     32,
+     20142,
+     32,
+     24588,
+     32,
+     20744,
+     32,
+     25933,
+     32,
+     24623,
+     32,
+     53384111,
+     14333,
+     10,
+     955506,
+     213312,
+     0,
+     2,
+     43053543,
+     10,
+     43574283,
+     26308,
+     10,
+     16000,
+     100,
+     16000,
+     100,
+     962335,
+     18,
+     2780678,
+     6,
+     442008,
+     1,
+     52538055,
+     3756,
+     18,
+     267929,
+     18,
+     76433006,
+     8868,
+     18,
+     52948122,
+     18,
+     1995836,
+     36,
+     3227919,
+     12,
+     901022,
+     1,
+     166917843,
+     4307,
+     36,
+     284546,
+     36,
+     158221314,
+     26549,
+     36,
+     74698472,
+     36,
+     333849714,
+     1,
+     254006273,
+     72,
+     2174038,
+     72,
+     2261318,
+     64571,
+     4,
+     207616,
+     8310,
+     4,
+     1293828,
+     28716,
+     63,
+     0,
+     1,
+     1006041,
+     43623,
+     251,
+     0,
+     1,
+     100181,
+     726,
+     719,
+     0,
+     1,
+     100181,
+     726,
+     719,
+     0,
+     1,
+     100181,
+     726,
+     719,
+     0,
+     1,
+     107878,
+     680,
+     0,
+     1,
+     95336,
+     1,
+     281145,
+     18848,
+     0,
+     1,
+     180194,
+     159,
+     1,
+     1,
+     158519,
+     8942,
+     0,
+     1,
+     159378,
+     8813,
+     0,
+     1,
+     107490,
+     3298,
+     1,
+     106057,
+     655,
+     1,
+     1964219,
+     24520,
+     3,
+     607153,
+     231697,
+     53144,
+     0,
+     1,
+     116711,
+     1957,
+     4,
+     231883,
+     10,
+     1000,
+     24838,
+     7,
+     1,
+     232010,
+     32,
+     321837444,
+     25087669,
+     18,
+     617887431,
+     67302824,
+     36,
+     356924,
+     18413,
+     45,
+     21,
+     219951,
+     9444,
+     1,
+     1000,
+     172116,
+     183150,
+     6,
+     24,
+     21,
+     213283,
+     618401,
+     1998,
+     28258,
+     1,
+     1000,
+     38159,
+     2,
+     22,
+     1000,
+     95933,
+     1,
+     1,
+     11,
+     1000,
+     277577,
+     12,
+     21
+    ],
+    "plutus:v2": [
+     100788,
+     420,
+     1,
+     1,
+     1000,
+     173,
+     0,
+     1,
+     1000,
+     59957,
+     4,
+     1,
+     11183,
+     32,
+     201305,
+     8356,
+     4,
+     16000,
+     100,
+     16000,
+     100,
+     16000,
+     100,
+     16000,
+     100,
+     16000,
+     100,
+     16000,
+     100,
+     100,
+     100,
+     16000,
+     100,
+     94375,
+     32,
+     132994,
+     32,
+     61462,
+     4,
+     72010,
+     178,
+     0,
+     1,
+     22151,
+     32,
+     91189,
+     769,
+     4,
+     2,
+     85848,
+     228465,
+     122,
+     0,
+     1,
+     1,
+     1000,
+     42921,
+     4,
+     2,
+     30623,
+     28755,
+     75,
+     1,
+     898148,
+     27279,
+     1,
+     51775,
+     558,
+     1,
+     39184,
+     1000,
+     60594,
+     1,
+     141895,
+     32,
+     83150,
+     32,
+     15299,
+     32,
+     76049,
+     1,
+     13169,
+     4,
+     22100,
+     10,
+     28999,
+     74,
+     1,
+     28999,
+     74,
+     1,
+     43285,
+     552,
+     1,
+     44749,
+     541,
+     1,
+     33852,
+     32,
+     68246,
+     32,
+     72362,
+     32,
+     7243,
+     32,
+     7391,
+     32,
+     11546,
+     32,
+     85848,
+     228465,
+     122,
+     0,
+     1,
+     1,
+     90434,
+     519,
+     0,
+     1,
+     74433,
+     32,
+     85848,
+     228465,
+     122,
+     0,
+     1,
+     1,
+     85848,
+     228465,
+     122,
+     0,
+     1,
+     1,
+     955506,
+     213312,
+     0,
+     2,
+     270652,
+     22588,
+     4,
+     1457325,
+     64566,
+     4,
+     20467,
+     1,
+     4,
+     0,
+     141992,
+     32,
+     100788,
+     420,
+     1,
+     1,
+     81663,
+     32,
+     59498,
+     32,
+     20142,
+     32,
+     24588,
+     32,
+     20744,
+     32,
+     25933,
+     32,
+     24623,
+     32,
+     43053543,
+     10,
+     53384111,
+     14333,
+     10,
+     43574283,
+     26308,
+     10,
+     1293828,
+     28716,
+     63,
+     0,
+     1,
+     1006041,
+     43623,
+     251,
+     0,
+     1,
+     16000,
+     100,
+     16000,
+     100,
+     962335,
+     18,
+     2780678,
+     6,
+     442008,
+     1,
+     52538055,
+     3756,
+     18,
+     267929,
+     18,
+     76433006,
+     8868,
+     18,
+     52948122,
+     18,
+     1995836,
+     36,
+     3227919,
+     12,
+     901022,
+     1,
+     166917843,
+     4307,
+     36,
+     284546,
+     36,
+     158221314,
+     26549,
+     36,
+     74698472,
+     36,
+     333849714,
+     1,
+     254006273,
+     72,
+     2174038,
+     72,
+     2261318,
+     64571,
+     4,
+     207616,
+     8310,
+     4,
+     100181,
+     726,
+     719,
+     0,
+     1,
+     100181,
+     726,
+     719,
+     0,
+     1,
+     100181,
+     726,
+     719,
+     0,
+     1,
+     107878,
+     680,
+     0,
+     1,
+     95336,
+     1,
+     281145,
+     18848,
+     0,
+     1,
+     180194,
+     159,
+     1,
+     1,
+     158519,
+     8942,
+     0,
+     1,
+     159378,
+     8813,
+     0,
+     1,
+     107490,
+     3298,
+     1,
+     106057,
+     655,
+     1,
+     1964219,
+     24520,
+     3,
+     607153,
+     231697,
+     53144,
+     0,
+     1,
+     116711,
+     1957,
+     4,
+     231883,
+     10,
+     1000,
+     24838,
+     7,
+     1,
+     232010,
+     32,
+     321837444,
+     25087669,
+     18,
+     617887431,
+     67302824,
+     36,
+     356924,
+     18413,
+     45,
+     21,
+     219951,
+     9444,
+     1,
+     1000,
+     172116,
+     183150,
+     6,
+     24,
+     21,
+     213283,
+     618401,
+     1998,
+     28258,
+     1,
+     1000,
+     38159,
+     2,
+     22,
+     1000,
+     95933,
+     1,
+     1,
+     11,
+     1000,
+     277577,
+     12,
+     21
+    ],
+    "plutus:v3": [
+     100788,
+     420,
+     1,
+     1,
+     1000,
+     173,
+     0,
+     1,
+     1000,
+     59957,
+     4,
+     1,
+     11183,
+     32,
+     201305,
+     8356,
+     4,
+     16000,
+     100,
+     16000,
+     100,
+     16000,
+     100,
+     16000,
+     100,
+     16000,
+     100,
+     16000,
+     100,
+     100,
+     100,
+     16000,
+     100,
+     94375,
+     32,
+     132994,
+     32,
+     61462,
+     4,
+     72010,
+     178,
+     0,
+     1,
+     22151,
+     32,
+     91189,
+     769,
+     4,
+     2,
+     85848,
+     123203,
+     7305,
+     -900,
+     1716,
+     960,
+     57,
+     85848,
+     0,
+     1,
+     1,
+     1000,
+     42921,
+     4,
+     2,
+     30623,
+     28755,
+     75,
+     1,
+     898148,
+     27279,
+     1,
+     51775,
+     558,
+     1,
+     39184,
+     1000,
+     60594,
+     1,
+     141895,
+     32,
+     83150,
+     32,
+     15299,
+     32,
+     76049,
+     1,
+     13169,
+     4,
+     22100,
+     10,
+     28999,
+     74,
+     1,
+     28999,
+     74,
+     1,
+     43285,
+     552,
+     1,
+     44749,
+     541,
+     1,
+     33852,
+     32,
+     68246,
+     32,
+     72362,
+     32,
+     7243,
+     32,
+     7391,
+     32,
+     11546,
+     32,
+     85848,
+     123203,
+     7305,
+     -900,
+     1716,
+     960,
+     57,
+     85848,
+     0,
+     1,
+     90434,
+     519,
+     0,
+     1,
+     74433,
+     32,
+     85848,
+     123203,
+     7305,
+     -900,
+     1716,
+     960,
+     57,
+     85848,
+     0,
+     1,
+     1,
+     85848,
+     123203,
+     7305,
+     -900,
+     1716,
+     960,
+     57,
+     85848,
+     0,
+     1,
+     955506,
+     213312,
+     0,
+     2,
+     270652,
+     22588,
+     4,
+     1457325,
+     64566,
+     4,
+     20467,
+     1,
+     4,
+     0,
+     141992,
+     32,
+     100788,
+     420,
+     1,
+     1,
+     81663,
+     32,
+     59498,
+     32,
+     20142,
+     32,
+     24588,
+     32,
+     20744,
+     32,
+     25933,
+     32,
+     24623,
+     32,
+     43053543,
+     10,
+     53384111,
+     14333,
+     10,
+     43574283,
+     26308,
+     10,
+     16000,
+     100,
+     16000,
+     100,
+     962335,
+     18,
+     2780678,
+     6,
+     442008,
+     1,
+     52538055,
+     3756,
+     18,
+     267929,
+     18,
+     76433006,
+     8868,
+     18,
+     52948122,
+     18,
+     1995836,
+     36,
+     3227919,
+     12,
+     901022,
+     1,
+     166917843,
+     4307,
+     36,
+     284546,
+     36,
+     158221314,
+     26549,
+     36,
+     74698472,
+     36,
+     333849714,
+     1,
+     254006273,
+     72,
+     2174038,
+     72,
+     2261318,
+     64571,
+     4,
+     207616,
+     8310,
+     4,
+     1293828,
+     28716,
+     63,
+     0,
+     1,
+     1006041,
+     43623,
+     251,
+     0,
+     1,
+     100181,
+     726,
+     719,
+     0,
+     1,
+     100181,
+     726,
+     719,
+     0,
+     1,
+     100181,
+     726,
+     719,
+     0,
+     1,
+     107878,
+     680,
+     0,
+     1,
+     95336,
+     1,
+     281145,
+     18848,
+     0,
+     1,
+     180194,
+     159,
+     1,
+     1,
+     158519,
+     8942,
+     0,
+     1,
+     159378,
+     8813,
+     0,
+     1,
+     107490,
+     3298,
+     1,
+     106057,
+     655,
+     1,
+     1964219,
+     24520,
+     3,
+     607153,
+     231697,
+     53144,
+     0,
+     1,
+     116711,
+     1957,
+     4,
+     231883,
+     10,
+     1000,
+     24838,
+     7,
+     1,
+     232010,
+     32,
+     321837444,
+     25087669,
+     18,
+     617887431,
+     67302824,
+     36,
+     356924,
+     18413,
+     45,
+     21,
+     219951,
+     9444,
+     1,
+     1000,
+     172116,
+     183150,
+     6,
+     24,
+     21,
+     213283,
+     618401,
+     1998,
+     28258,
+     1,
+     1000,
+     38159,
+     2,
+     22,
+     1000,
+     95933,
+     1,
+     1,
+     11,
+     1000,
+     277577,
+     12,
+     21
+    ]
+   },
+   "scriptExecutionPrices": {
+    "memory": "577/10000",
+    "cpu": "721/10000000"
+   },
+   "maxExecutionUnitsPerTransaction": {
+    "memory": 16500000,
+    "cpu": 10000000000
+   },
+   "maxExecutionUnitsPerBlock": {
+    "memory": 72000000,
+    "cpu": 20000000000
+   },
+   "maxValueSize": {
+    "bytes": 5000
+   },
+   "collateralPercentage": 150,
+   "maxCollateralInputs": 3,
+   "version": {
+    "major": 11,
+    "minor": 0
+   },
+   "stakePoolVotingThresholds": {
+    "noConfidence": "51/100",
+    "constitutionalCommittee": {
+     "default": "51/100",
+     "stateOfNoConfidence": "51/100"
+    },
+    "hardForkInitiation": "51/100",
+    "protocolParametersUpdate": {
+     "security": "51/100"
+    }
+   },
+   "delegateRepresentativeVotingThresholds": {
+    "noConfidence": "67/100",
+    "constitutionalCommittee": {
+     "default": "67/100",
+     "stateOfNoConfidence": "3/5"
+    },
+    "constitution": "3/4",
+    "hardForkInitiation": "3/5",
+    "protocolParametersUpdate": {
+     "network": "67/100",
+     "economic": "67/100",
+     "technical": "67/100",
+     "governance": "3/4"
+    },
+    "treasuryWithdrawals": "67/100"
+   },
+   "constitutionalCommitteeMinSize": 3,
+   "constitutionalCommitteeMaxTermLength": 365,
+   "governanceActionLifetime": 30,
+   "governanceActionDeposit": {
+    "ada": {
+     "lovelace": 1000000000
+    }
+   },
+   "delegateRepresentativeDeposit": {
+    "ada": {
+     "lovelace": 500000000
+    }
+   },
+   "delegateRepresentativeMaxIdleTime": 31
+  },
+  "id": "queryLedgerState/protocolParameters"
+ },
+ "queryLedgerState/tip": {
+  "jsonrpc": "2.0",
+  "method": "queryLedgerState/tip",
+  "result": {
+   "slot": 131186033,
+   "id": "772b85dcd8ce7f4593cafe3ec51a4b85e046b580c6ce0fca2529d9b70ec620df"
+  },
+  "id": "queryLedgerState/tip"
+ },
+ "queryLedgerState/utxo": {
+  "jsonrpc": "2.0",
+  "method": "queryLedgerState/utxo",
+  "result": [
+   {
+    "transaction": {
+     "id": "f727a7049182955ce826841636f2e6ad43664d09aeab0a48c4432f9c16fca294"
+    },
+    "index": 0,
+    "address": "addr_test1qrn0qrpdvn0xwn7x6927uj4fr6qgehdwx9ld4wzlxc2g0hswek55q5uusgpty45wc80wl3fzuje2aa2cugn7tfalc5cqxmyxh8",
+    "value": {
+     "ada": {
+      "lovelace": 2000000
+     },
+     "919d4c2c9455016289341b1a14dedf697687af31751170d56a31466e": {
+      "74444a4544": 1000000000000000,
+      "74534e454b": 1000000000000000,
+      "7455534443": 1000000000000000
+     }
+    }
+   },
+   {
+    "transaction": {
+     "id": "f727a7049182955ce826841636f2e6ad43664d09aeab0a48c4432f9c16fca294"
+    },
+    "index": 1,
+    "address": "addr_test1qpra73rp80lu857srkr5uypclqypn89ugu02jtws98wvasn5ujld45v7gdqer5sdsgurudwr9dwnv7clftkg3tt9fqaslw7ujv",
+    "value": {
+     "ada": {
+      "lovelace": 2000000
+     },
+     "919d4c2c9455016289341b1a14dedf697687af31751170d56a31466e": {
+      "74444a4544": 1000000000000000,
+      "74534e454b": 1000000000000000,
+      "7455534443": 1000000000000000
+     }
+    }
+   },
+   {
+    "transaction": {
+     "id": "f727a7049182955ce826841636f2e6ad43664d09aeab0a48c4432f9c16fca294"
+    },
+    "index": 2,
+    "address": "addr_test1qzknm45qxxep9txeyw9j2g02ejy54gf9p38df7f4ju49pcscp460fxkxznq3z5738z7v8e0n3l97f6ln4skpy4p7ng0qhm0hda",
+    "value": {
+     "ada": {
+      "lovelace": 2000000
+     },
+     "919d4c2c9455016289341b1a14dedf697687af31751170d56a31466e": {
+      "74444a4544": 1000000000000000,
+      "74534e454b": 1000000000000000,
+      "7455534443": 1000000000000000
+     }
+    }
+   }
+  ],
+  "id": "queryLedgerState/utxo"
+ },
+ "evaluateTransaction": {
+  "jsonrpc": "2.0",
+  "method": "evaluateTransaction",
+  "error": {
+   "code": 3010,
+   "message": "Some scripts of the transactions terminated with error(s).",
+   "data": [
+    {
+     "validator": {
+      "index": 0,
+      "purpose": "mint"
+     },
+     "error": {
+      "code": 3004,
+      "message": "Unable to create the evaluation context from the given transaction.",
+      "data": {
+       "reason": "Unknown transaction input (missing from UTxO set): c8277915643367a1a73b4bf932ee22ff31cc6e7868344f668c8839b53c2e67a6#15"
+      }
+     }
+    }
+   ]
+  },
+  "id": "evaluateTransaction"
+ },
+ "submitTransaction": {
+  "jsonrpc": "2.0",
+  "method": "submitTransaction",
+  "error": {
+   "code": 3997,
+   "message": "The transaction couldn't be added to the mempool. A justification is given as 'data.error'.",
+   "data": {
+    "error": "All inputs are spent. Transaction has probably already been included"
+   }
+  },
+  "id": "submitTransaction"
+ },
+ "acquireMempool": {
+  "jsonrpc": "2.0",
+  "method": "acquireMempool",
+  "result": {
+   "acquired": "mempool",
+   "slot": 131186040
+  },
+  "id": "acquireMempool"
+ },
+ "hasTransaction": {
+  "jsonrpc": "2.0",
+  "method": "hasTransaction",
+  "result": false,
+  "id": "hasTransaction"
+ },
+ "nextTransaction": {
+  "jsonrpc": "2.0",
+  "method": "nextTransaction",
+  "result": {
+   "transaction": null
+  },
+  "id": "nextTransaction"
+ },
+ "sizeOfMempool": {
+  "jsonrpc": "2.0",
+  "method": "sizeOfMempool",
+  "result": {
+   "maxCapacity": {
+    "bytes": 178176
+   },
+   "currentSize": {
+    "bytes": 0
+   },
+   "transactions": {
+    "count": 0
+   }
+  },
+  "id": "sizeOfMempool"
+ },
+ "releaseMempool": {
+  "jsonrpc": "2.0",
+  "method": "releaseMempool",
+  "result": {
+   "released": "mempool"
+  },
+  "id": "releaseMempool"
+ },
+ "findIntersection.origin": {
+  "jsonrpc": "2.0",
+  "method": "findIntersection",
+  "result": {
+   "intersection": "origin",
+   "tip": {
+    "slot": 131186039,
+    "id": "9092aa830208a9146eded7672f98fe913494b59fa6dc046fd86b762e983947ae",
+    "height": 4979814
+   }
+  },
+  "id": "findIntersection.origin"
+ },
+ "findIntersection.tip": {
+  "jsonrpc": "2.0",
+  "method": "findIntersection",
+  "result": {
+   "intersection": {
+    "slot": 131186033,
+    "id": "772b85dcd8ce7f4593cafe3ec51a4b85e046b580c6ce0fca2529d9b70ec620df"
+   },
+   "tip": {
+    "slot": 131186039,
+    "id": "9092aa830208a9146eded7672f98fe913494b59fa6dc046fd86b762e983947ae",
+    "height": 4979814
+   }
+  },
+  "id": "findIntersection.tip"
+ },
+ "findIntersection.behind10": {
+  "jsonrpc": "2.0",
+  "method": "findIntersection",
+  "result": {
+   "intersection": {
+    "slot": 131185698,
+    "id": "edcfce12cd6ffb69860d25446842e308e40145bb531ef75e921d8da40bba93ff"
+   },
+   "tip": {
+    "slot": 131186039,
+    "id": "9092aa830208a9146eded7672f98fe913494b59fa6dc046fd86b762e983947ae",
+    "height": 4979814
+   }
+  },
+  "id": "findIntersection.behind10"
+ },
+ "nextBlock.1": {
+  "jsonrpc": "2.0",
+  "method": "nextBlock",
+  "result": {
+   "direction": "backward",
+   "point": {
+    "slot": 131185698,
+    "id": "edcfce12cd6ffb69860d25446842e308e40145bb531ef75e921d8da40bba93ff"
+   },
+   "tip": {
+    "slot": 131186039,
+    "id": "9092aa830208a9146eded7672f98fe913494b59fa6dc046fd86b762e983947ae",
+    "height": 4979814
+   }
+  },
+  "id": "nextBlock.1"
+ },
+ "nextBlock.2": {
+  "jsonrpc": "2.0",
+  "method": "nextBlock",
+  "result": {
+   "direction": "forward",
+   "block": {
+    "type": "praos",
+    "era": "conway",
+    "id": "d8ea31db7046e67a4f0d0249effe9a1bc9401d92b59a6d838cce75c52f352bcb",
+    "size": {
+     "bytes": 1961
+    },
+    "height": 4979800,
+    "slot": 131185740,
+    "ancestor": "edcfce12cd6ffb69860d25446842e308e40145bb531ef75e921d8da40bba93ff",
+    "issuer": {
+     "verificationKey": "86fba7b8ee921d32033eb730f6b33cb7515a7900f9611586e51fef3ce276bcf8",
+     "vrfVerificationKey": "937b628784d34a1e560a94ffb762945601f52b3703070182113f2b45af679da7",
+     "operationalCertificate": {
+      "count": 3,
+      "sigma": "6be8457f4f7e209bb995a5383b69ef416558ee80b498d62957e3d33712346c5f0b76ba7f957631b5a7e93fcb57557d8c4e8b98fc366a8e336af3447c94be1a06",
+      "kes": {
+       "period": 988,
+       "verificationKey": "568acfbad50a4c649d0c4f80ef2759467aee983f7dec891c46f90f7f847e36c6"
+      }
+     },
+     "leaderValue": {
+      "output": "0dd4b31e10992be844caf5b870a9f59e597c81551bc01227b16251966d1e8dd5fc5cb8ec429e730ac1dbaf3e600b9f1c53d1dd2876c13b687cfaba320c85a7b8",
+      "proof": "1669092e4dd90a5678ab685691ecd7ab5ef0f53a6fc69ef8a7313d265a0a78158ba452c78e65265f4ee050f164fcdd01039b8af142cce57bc95b772fb8885ae7d4132c818845062a4f55dd7c83475203"
+     }
+    },
+    "protocol": {
+     "version": {
+      "major": 11,
+      "minor": 1
+     }
+    },
+    "transactions": [
+     {
+      "id": "464f803e7fa3fe31ed991a60eee48fdab67f5186ba14f6a6a26550967741ead1",
+      "spends": "inputs",
+      "inputs": [
+       {
+        "transaction": {
+         "id": "35c8fbc1ab2d760997edd29cbfc006ec5b4d5c58244a61d57c04338308b89d77"
+        },
+        "index": 0
+       },
+       {
+        "transaction": {
+         "id": "35c8fbc1ab2d760997edd29cbfc006ec5b4d5c58244a61d57c04338308b89d77"
+        },
+        "index": 2
+       }
+      ],
+      "references": [
+       {
+        "transaction": {
+         "id": "33e8969632a4a63f433bd8c5961de18f574be02f56a5eee1263ca0027310c427"
+        },
+        "index": 0
+       }
+      ],
+      "outputs": [
+       {
+        "address": "addr_test1wzhhs67lh09pj08tsdftgptkguwqmh9x6cnpwcjy3tgrjlcxuypv6",
+        "value": {
+         "ada": {
+          "lovelace": 5000000
+         },
+         "af786bdfbbca193ceb8352b40576471c0ddca6d6261762448ad0397f": {
+          "746970": 1
+         }
+        },
+        "datum": "d8799fd8799f191d9258205f0f0f8f51258342cb09aa2ce2ff58110f0d32e5036287d63f1f4044000000001b000001a297b73cd0c2581d08c70c83a64e9387023af7298c5684b60cfade91141086b9d353de3d62ffff"
+       },
+       {
+        "address": "addr_test1vp477wf3mvvcaufzk84agz2dr7rdmhntzdtdsup5repp00qk3je7n",
+        "value": {
+         "ada": {
+          "lovelace": 1500000
+         },
+         "af786bdfbbca193ceb8352b40576471c0ddca6d6261762448ad0397f": {
+          "57484154": 5000000000
+         }
+        }
+       },
+       {
+        "address": "addr_test1vpn4c5vmwe808pkljpp8lc3kzpyp30vhzevxwt068g5fu0cxayqjf",
+        "value": {
+         "ada": {
+          "lovelace": 288100519
+         }
+        }
+       }
+      ],
+      "collaterals": [
+       {
+        "transaction": {
+         "id": "35c8fbc1ab2d760997edd29cbfc006ec5b4d5c58244a61d57c04338308b89d77"
+        },
+        "index": 2
+       }
+      ],
+      "collateralReturn": {
+       "address": "addr_test1vpn4c5vmwe808pkljpp8lc3kzpyp30vhzevxwt068g5fu0cxayqjf",
+       "value": {
+        "ada": {
+         "lovelace": 289442669
+        }
+       }
+      },
+      "totalCollateral": {
+       "ada": {
+        "lovelace": 473549
+       }
+      },
+      "mint": {
+       "af786bdfbbca193ceb8352b40576471c0ddca6d6261762448ad0397f": {
+        "57484154": 5000000000
+       }
+      },
+      "scriptIntegrityHash": "06a688d6c3ddee025c9877b169a5771c92f080641eccdd006a9fa03dac59deb7",
+      "fee": {
+       "ada": {
+        "lovelace": 315699
+       }
+      },
+      "validityInterval": {
+       "invalidBefore": 131185698,
+       "invalidAfter": 131185808
+      },
+      "signatories": [
+       {
+        "key": "066b1bc33828259ea42a0192db67c4bedb3259995f722082e224ded0bc04b72b",
+        "signature": "df6f14ea2ba26854fdc6e5f58c3c20c2c7e256e059baf282c2c1d2017f812136f8281e87de4340259173e8b596cd461669e8f0964ff4fc89b8e4dd4fac8adb04"
+       }
+      ],
+      "redeemers": [
+       {
+        "validator": {
+         "index": 0,
+         "purpose": "spend"
+        },
+        "redeemer": "d8799f5f584004000000fa97e4ee13ff5af59367c1f45dfda10a95ff4563d9607ae6dc2ab5bf130000001ceb53fb33991716097c58700575096e49ab37682eb2f12953e427a2502f6efa9528e3286bad130d1dd47b0400ff5f58405748415400001d920029d8799fd8799f581c6bef3931db198ef122b1ebd4094d1f86ddde6b1356d870341e4217bcffd87a80ff923918e403bf43c34b4ef6b48e5823b2ee04babed17320d8d1b9ff9ad086e86f44ec0000000a0100000074e6bf0ea00a4715ffff",
+        "executionUnits": {
+         "memory": 580216,
+         "cpu": 191307562
+        }
+       },
+       {
+        "validator": {
+         "index": 0,
+         "purpose": "mint"
+        },
+        "redeemer": "d87a9fd8799f582035c8fbc1ab2d760997edd29cbfc006ec5b4d5c58244a61d57c04338308b89d7700ffff",
+        "executionUnits": {
+         "memory": 105134,
+         "cpu": 34727061
+        }
+       }
+      ]
+     },
+     {
+      "id": "5a255bd200066b4a1bc84a5dbbbb35af84339f83e1ab915bb05b3e1836ae87bc",
+      "spends": "inputs",
+      "inputs": [
+       {
+        "transaction": {
+         "id": "45a6a6c2460033b0c7ef7b7ab2c9323fe157431e46cf010cc4e5be3eb221a292"
+        },
+        "index": 0
+       },
+       {
+        "transaction": {
+         "id": "5595927fe91141b6acbfe20d7db8b94095f5ea1c3b6f75e76bbe7f0f409f4028"
+        },
+        "index": 0
+       },
+       {
+        "transaction": {
+         "id": "5595927fe91141b6acbfe20d7db8b94095f5ea1c3b6f75e76bbe7f0f409f4028"
+        },
+        "index": 1
+       },
+       {
+        "transaction": {
+         "id": "d4af431ec9d086acc933219abd49a44bc15692394c40a5d94dbbf70d3ae25b93"
+        },
+        "index": 0
+       },
+       {
+        "transaction": {
+         "id": "d4af431ec9d086acc933219abd49a44bc15692394c40a5d94dbbf70d3ae25b93"
+        },
+        "index": 1
+       }
+      ],
+      "outputs": [
+       {
+        "address": "addr_test1vr6tp8vm6s3xmen7dtrtydf92n2df2n7gp0palxp749njqclkxu25",
+        "value": {
+         "ada": {
+          "lovelace": 2000000
+         },
+         "4bba53d510bf2af7d08e8edf57c3a49ccdb6b0406c8470eea03081ef": {
+          "41454749535f50524943455f464545445f4144415f5553445f5631": 1
+         }
+        },
+        "datum": "d87981d87b81a5001a0001f720011b000001a297b79e7e021b000001a297f7b4be031a0001f6e2041b000001a297b5dc78"
+       },
+       {
+        "address": "addr_test1vr6tp8vm6s3xmen7dtrtydf92n2df2n7gp0palxp749njqclkxu25",
+        "value": {
+         "ada": {
+          "lovelace": 2000000
+         },
+         "a4c4f9bbedb66781126f775add62ab0eacb6f4d93b79ba336d29a716": {
+          "41454749535f50524943455f464545445f4254435f5553445f5631": 1
+         }
+        },
+        "datum": "d87981d87b81a5001b0000000a96e24848011b000001a297b79e7e021b000001a297f7b4be031b0000000a950e1bab041b000001a296d1ae68"
+       },
+       {
+        "address": "addr_test1vr6tp8vm6s3xmen7dtrtydf92n2df2n7gp0palxp749njqclkxu25",
+        "value": {
+         "ada": {
+          "lovelace": 2000000
+         },
+         "964dfd9449ad27e985af025be939c7afa269c9be7a936972f6116fc7": {
+          "41454749535f50524943455f464545445f4554485f5553445f5631": 1
+         }
+        },
+        "datum": "d87981d87b81a5001a59893808011b000001a297b79e7e021b000001a297f7b4be031a5909f553041b000001a296873018"
+       },
+       {
+        "address": "addr_test1vr6tp8vm6s3xmen7dtrtydf92n2df2n7gp0palxp749njqclkxu25",
+        "value": {
+         "ada": {
+          "lovelace": 2000000
+         },
+         "89e30ef6634ef796c26bf51c31fec4c0eb6893f5ecce3f2f7dd5da05": {
+          "41454749535f50524943455f464545445f555344545f5553445f5631": 1
+         }
+        },
+        "datum": "d87981d87b81a5001a000f3f66011b000001a297b79e7e021b000001a297f7b4be031a000f3eb6041b000001a293939040"
+       },
+       {
+        "address": "addr_test1vr6tp8vm6s3xmen7dtrtydf92n2df2n7gp0palxp749njqclkxu25",
+        "value": {
+         "ada": {
+          "lovelace": 7419914030
+         }
+        }
+       }
+      ],
+      "fee": {
+       "ada": {
+        "lovelace": 199029
+       }
+      },
+      "validityInterval": {
+       "invalidAfter": 131185998
+      },
+      "signatories": [
+       {
+        "key": "6bb87e09581f92d5bcc1012197db846517e0efec6eecd37f3ff23307a4d8f56f",
+        "signature": "ff2bfa3eccab3dcb8298c1feab8d57199f46573d691b184dd666a68e694b87ba40761371b211f11aaea985fefc32229575df57ed2ca15cbeb8fe821dac9dcf08"
+       }
+      ]
+     }
+    ]
+   },
+   "tip": {
+    "slot": 131186039,
+    "id": "9092aa830208a9146eded7672f98fe913494b59fa6dc046fd86b762e983947ae",
+    "height": 4979814
+   }
+  },
+  "id": "nextBlock.2"
+ },
+ "nextBlock.3": {
+  "jsonrpc": "2.0",
+  "method": "nextBlock",
+  "result": {
+   "direction": "forward",
+   "block": {
+    "type": "praos",
+    "era": "conway",
+    "id": "90dd0988e71f20a1bbe9418bfb35c84971b3fbf682ac83672eb0853ed7a7d783",
+    "size": {
+     "bytes": 4
+    },
+    "height": 4979801,
+    "slot": 131185747,
+    "ancestor": "d8ea31db7046e67a4f0d0249effe9a1bc9401d92b59a6d838cce75c52f352bcb",
+    "issuer": {
+     "verificationKey": "e5a48d9abc9d6a943c5fe65f2f376b6ff9c3d9b534fa74d99fd2171ca16b51be",
+     "vrfVerificationKey": "94e35b4efadba0693ed823f30bf1c08378c96ede64666fcb391f3c6e5cb4a8e3",
+     "operationalCertificate": {
+      "count": 588,
+      "sigma": "3a430c56ade010d9b12ba4df346c2d990448d2bc3045283c95007c10b5c6076f0100bb23b9a636e7b051056a889fbb33ef47b9eae9a7d98a41ac42383dce220e",
+      "kes": {
+       "period": 1010,
+       "verificationKey": "e3cb6ced6fa685cbc669ec247028fcef1d8a4e67e90271bf8375c39c5b3ea1b2"
+      }
+     },
+     "leaderValue": {
+      "output": "de7c7865f642b7d3d6fa0a016d745b98a6df8c252899b46e029fffe7dfef0e106bec8e28de8686e882854e788faf167977309b80f8f8f2889c0c0e3e48235d25",
+      "proof": "8aec1f4ff0ddc0b20fe489ba7b69da4bfb48a96b2ea89be55f3bfb3e06b26289b4a935c4561ca12b064782a5a9fea90354e3f19aa2ef92f036f49f16a924408bab8c7fa1fb652ed4721e75f43953f90d"
+     }
+    },
+    "protocol": {
+     "version": {
+      "major": 11,
+      "minor": 6
+     }
+    },
+    "transactions": []
+   },
+   "tip": {
+    "slot": 131186039,
+    "id": "9092aa830208a9146eded7672f98fe913494b59fa6dc046fd86b762e983947ae",
+    "height": 4979814
+   }
+  },
+  "id": "nextBlock.3"
+ }
+}

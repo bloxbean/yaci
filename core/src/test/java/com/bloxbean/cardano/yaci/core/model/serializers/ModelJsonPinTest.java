@@ -1,7 +1,9 @@
 package com.bloxbean.cardano.yaci.core.model.serializers;
 
 import co.nstant.in.cbor.model.Map;
+import com.bloxbean.cardano.client.common.cbor.CborSpan;
 import com.bloxbean.cardano.client.metadata.cbor.CBORMetadata;
+import com.bloxbean.cardano.yaci.core.util.CborLoader;
 import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
 import com.bloxbean.cardano.yaci.core.util.HexUtil;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -28,6 +30,12 @@ import static org.assertj.core.api.Assertions.assertThat;
  * (yaci-store#1215). An entry that differs must match once each {@code metadataCbor} is re-encoded canonically, as
  * Yaci wrote it at the pin; three fixture blocks have metadata whose source is not canonical.
  * <p>
+ * And a 12-item (Leios) header's block hash: since cardano-ledger 40ab7c1582 it is Blake2b-256 of the header body
+ * and the KES signature, not of the whole header (see {@link DijkstraBlockTest#headerHash}), and the header's
+ * {@code header_version_info} pair is read into {@code highestSupportedMajorVersion} and {@code softwareTag}. A
+ * Dijkstra entry must match once its {@code blockHash} is the whole header's hash again and those two fields are
+ * taken out.
+ * <p>
  * And fields added since, each taken from the source bytes and checked by SourceHashesTest and MetadataSourceCborTest:
  * a Plutus script's {@code scriptHash}, an output's {@code inlineDatumHash} and {@code referenceScriptHash}, and aux
  * data's {@code metadataLabels}. Every entry must match once they are taken out.
@@ -45,6 +53,9 @@ class ModelJsonPinTest {
             "perasHealingFactor", "perasCertBoost", "perasTargetCommitteeSize", "perasBootstrapRound",
             "perasQuorumThresholdSafetyMargin", "refInputsCostPerMultiAssetPolicy", "refInputsCostPerDatumByte");
 
+    /** The JSON names of the header_version_info fields of a 12-item header. */
+    private static final Set<String> HEADER_VERSION_FIELDS = Set.of("highestSupportedMajorVersion", "softwareTag");
+
     /** The JSON names of the fields taken from the source bytes since M7a, besides a Plutus script's scriptHash. */
     private static final Set<String> SOURCE_FIELDS = Set.of("inlineDatumHash", "referenceScriptHash",
             "metadataLabels");
@@ -57,6 +68,8 @@ class ModelJsonPinTest {
         int dijkstra = 0;
         int dijkstraFields = 0;
         int sourceFields = 0;
+        int headerVersionFields = 0;
+        int leiosHashes = 0;
         for (String pin : pins) {
             String[] parts = pin.split(" ");
             String json = ModelJsonPin.json(parts[0]);
@@ -77,6 +90,8 @@ class ModelJsonPinTest {
             dijkstra++;
             JsonNode tree = ModelJsonPin.JSON.readTree(json);
             dijkstraFields += strip(tree);
+            headerVersionFields += stripHeaderVersion(tree);
+            leiosHashes += wholeHeaderHash(tree, parts[0]);
             sourceFields += stripSource(tree);
             if (!sha256(ModelJsonPin.JSON.writeValueAsString(tree)).equals(parts[2]))
                 changed.add(parts[0]);
@@ -86,6 +101,9 @@ class ModelJsonPinTest {
         // The Leios fields of the four Musashi blocks' 12-item headers, at least
         assertThat(dijkstraFields).isGreaterThanOrEqualTo(8);
         assertThat(sourceFields).as("source fields taken out").isGreaterThan(100);
+        // The four Musashi blocks, in both forms
+        assertThat(headerVersionFields).as("header_version_info fields taken out").isEqualTo(2 * 2 * 4);
+        assertThat(leiosHashes).as("Leios block hashes set back to the whole header's").isEqualTo(2 * 4);
         assertThat(changed).as("entries whose JSON changed").isEmpty();
         assertThat(metadataSource).as("entries whose metadataCbor is now the source").containsExactlyInAnyOrder(
                 "plain:block/preprod292507.txt", "plain:block/preprod292683.txt", "plain:block/preprod4974662.txt",
@@ -115,6 +133,35 @@ class ModelJsonPinTest {
         for (JsonNode child : node)
             removed += strip(child);
         return removed;
+    }
+
+    /** Takes the header_version_info fields out of a tree, and counts them. */
+    private static int stripHeaderVersion(JsonNode node) {
+        int removed = 0;
+        if (node instanceof ObjectNode object) {
+            for (String field : HEADER_VERSION_FIELDS)
+                if (object.remove(field) != null)
+                    removed++;
+        }
+        for (JsonNode child : node)
+            removed += stripHeaderVersion(child);
+        return removed;
+    }
+
+    /**
+     * Sets a 12-item header's blockHash back to the hash of the whole header, the rule when the pin was taken; returns
+     * 1 if it differed.
+     */
+    private static int wholeHeaderHash(JsonNode tree, String entry) {
+        byte[] header = CborSpan.of(ModelJsonPin.enveloped(CborLoader.getHexBytes(entry.substring(entry.indexOf(':') + 1))))
+                .get(1).get(0).bytes();
+        ObjectNode body = (ObjectNode) tree.path("header").path("headerBody");
+        String whole = IndependentCbor.blake2b256(header);
+        if (whole.equals(body.path("blockHash").asText()))
+            return 0;
+        assertThat(body.path("blockHash").asText()).as(entry).isEqualTo(DijkstraBlockTest.headerHash(header));
+        body.put("blockHash", whole);
+        return 1;
     }
 
     /** Takes the fields added from the source bytes out of a tree, and counts them. */

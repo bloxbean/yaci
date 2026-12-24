@@ -70,7 +70,8 @@ class ParentBlockLookup {
             throws Exception {
         Connection connection = new Connection(deadline.remainingMillis());
         try {
-            connection.start();
+            //admitted with cancellation: a stopped start or a given-up attempt dials nothing
+            deadline.admitDial("before a parent lookup", () -> connection.start(deadline::isCancelled));
             deadline.await(connection.ready, connection.closed, "handshake for the parent lookup",
                     EndorserBlockResolver.HANDSHAKE_CAP_MILLIS);
             Point point = knownPoint != null && parentHash.equals(knownPoint.getHash())
@@ -176,9 +177,16 @@ class ParentBlockLookup {
             });
         }
 
-        void start() {
+        /** @param cancelled the lookup's cancellation: checked right before the connect and after it */
+        void start(java.util.function.BooleanSupplier cancelled) {
             starting = true;
-            Thread thread = new Thread(() -> {
+            //no inheritable thread-locals: the dialing thread may hold the start's dial lock (Codex F65)
+            Thread thread = new Thread(null, () -> {
+                if (closed.isDone() || cancelled.getAsBoolean()) { //ended or stopped since admission: connect nothing
+                    starting = false;
+                    ClientRetirement.shutdownNow(client, client::shutdown);
+                    return;
+                }
                 try {
                     client.start();
                 } catch (Throwable e) {
@@ -186,9 +194,9 @@ class ParentBlockLookup {
                 } finally {
                     starting = false;
                 }
-                if (closed.isDone()) //connected after its close: shut down once; the close scheduled the rechecks
+                if (closed.isDone() || cancelled.getAsBoolean()) //connected after its end: shut down at once
                     ClientRetirement.shutdownNow(client, client::shutdown);
-            }, "yaci-leios-parent-connect");
+            }, "yaci-leios-parent-connect", 0, false);
             thread.setDaemon(true);
             thread.start();
         }

@@ -1,5 +1,5 @@
 [versions]
-cardano-client-lib = "0.8.0-pre8"
+cardano-client-lib = "0.8.0-pre9-SNAPSHOT"
 
 [libraries]
 cardano-client-core = { module = "com.bloxbean.cardano:cardano-client-core", version.ref = "cardano-client-lib" }
@@ -24,5 +24,6 @@ mockito-junit-jupiter="org.mockito:mockito-junit-jupiter:5.23.0"
 assertj-core="org.assertj:assertj-core:3.21.0"
 bouncycastle-bcprov="org.bouncycastle:bcprov-jdk18on:1.86"
 jackson-datatype-jdk8="com.fasterxml.jackson.datatype:jackson-datatype-jdk8:2.21.0"
+testcontainers="org.testcontainers:testcontainers:2.0.5"
 
 reload4j="ch.qos.reload4j:reload4j:1.2.22"

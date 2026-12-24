@@ -12,6 +12,7 @@ import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.messages.MsgLeiosBlock
 import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.messages.MsgLeiosBlockTxs;
 import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.messages.MsgLeiosBlockTxsRequest;
 import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.messages.MsgLeiosFetchError;
+import io.netty.channel.Channel;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.Queue;
@@ -20,7 +21,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 @Slf4j
-public class LeiosFetchAgent extends Agent<LeiosFetchAgentListener> {
+public class LeiosFetchAgent extends Agent<LeiosFetchAgentListener> implements LeiosFetchSegmentObserver {
     private static final long WRITE_TIMEOUT_SECONDS = 30;
 
     private final Queue<Message> requestQueue = new ConcurrentLinkedQueue<>();
@@ -43,6 +44,11 @@ public class LeiosFetchAgent extends Agent<LeiosFetchAgentListener> {
      */
     public void segmentReceived() {
         lastSegmentNanos = System.nanoTime();
+    }
+
+    @Override
+    public void segmentReceived(Channel channel) {
+        segmentReceived();
     }
 
     /**
@@ -264,8 +270,37 @@ public class LeiosFetchAgent extends Agent<LeiosFetchAgentListener> {
 
         writeInFlight = true;
         long generation = ++writeGeneration;
-        writeMessage(message, () -> completeWrite(message, generation));
+        // A caller may have queued this request before the handshake. Keep the original for queue removal.
+        Message wire = message;
+        var version = getProtocolVersion();
+        if (message instanceof MsgLeiosBlockTxsRequest txs && version != null)
+            wire = txs.forVersion(version.getVersionNumber());
+        try {
+            writeMessage(wire, () -> completeWrite(message, generation));
+        } catch (RuntimeException e) {
+            unwritable(message, e);
+            return;
+        }
         scheduleWriteTimeout(generation);
+    }
+
+    /**
+     * {@code message} could not be written: its serialization threw, as V16 does for a transaction offset of 17,142 or
+     * more. Nothing reached the channel (Netty reports a failed write through its promise, not by throwing), so the
+     * protocol is still idle: only this request fails, and the next one is written. A failed MsgClientDone ends the
+     * stream.
+     */
+    private void unwritable(Message message, RuntimeException e) {
+        log.warn("LeiosFetch {} could not be written: {}", messageName(message), e.toString());
+        writeInFlight = false;
+        writeGeneration++;
+        if (!(message instanceof MsgLeiosBlockRequest || message instanceof MsgLeiosBlockTxsRequest)) {
+            failFetchStream(e);
+            return;
+        }
+        requestQueue.remove(message);
+        failRequest(message, e);
+        writeNextMessageIfReady();
     }
 
     private synchronized void completeWrite(Message message, long generation) {

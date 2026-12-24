@@ -26,14 +26,17 @@ import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant;
 import com.bloxbean.cardano.yaci.core.protocol.keepalive.KeepAliveAgent;
+import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.PipelinedLeiosFetchAgent;
 import com.bloxbean.cardano.yaci.core.protocol.txsubmission.TxSubmissionAgent;
 import com.bloxbean.cardano.yaci.core.protocol.txsubmission.TxSubmissionListener;
 import com.bloxbean.cardano.yaci.core.protocol.txsubmission.messges.RequestTxIds;
 import com.bloxbean.cardano.yaci.core.protocol.txsubmission.messges.RequestTxs;
 import com.bloxbean.cardano.yaci.helper.api.Fetcher;
+import com.bloxbean.cardano.yaci.helper.listener.BlockChainDataListener;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
+import java.util.function.Function;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -65,6 +68,7 @@ public class N2NPeerFetcher implements Fetcher<Block> {
     private KeepAliveAgent keepAliveAgent;
     private ChainsyncAgent chainSyncAgent;
     private BlockfetchAgent blockFetchAgent;
+    private PipelinedLeiosFetchAgent leiosFetch;
     private TxSubmissionAgent txSubmissionAgent;
     private TCPNodeClient n2nClient;
 
@@ -170,14 +174,29 @@ public class N2NPeerFetcher implements Fetcher<Block> {
         validateAppProtocolConfiguration();
     }
 
+    boolean droppedV16() {
+        return Long.valueOf(N2NVersionTableConstant.PROTOCOL_V16).equals(handshakeAgent.getDroppedVersion());
+    }
+
+    PeerLeiosDelivery enableLeiosDelivery(BlockChainDataListener listener,
+                                            Function<String, BlockHeader> lookup) {
+        var versions = versionTable.getVersionDataMap();
+        if (nodeClientConfig.isAutoReconnect() || (!versions.containsKey(N2NVersionTableConstant.PROTOCOL_V16)
+                && !versions.containsKey(N2NVersionTableConstant.PROTOCOL_V15)))
+            throw new IllegalArgumentException("Ordered delivery needs V15 or V16 and a supervised connection");
+        leiosFetch = new PipelinedLeiosFetchAgent();
+        return new PeerLeiosDelivery(listener, lookup, blockFetchAgent, leiosFetch, this::shutdown);
+    }
+
     private void ensureClientInitialized() {
         if (n2nClient != null)
             return;
 
         validateAppProtocolConfiguration();
 
-        List<Agent<?>> allAgents = new ArrayList<>(List.of(
-                keepAliveAgent, chainSyncAgent, blockFetchAgent, txSubmissionAgent));
+        List<Agent<?>> allAgents = new ArrayList<>(List.of(keepAliveAgent, chainSyncAgent, blockFetchAgent));
+        allAgents.add(txSubmissionAgent);
+        if (leiosFetch != null) allAgents.add(leiosFetch);
         allAgents.addAll(appProtocolManager.getAgents());
         n2nClient = new TCPNodeClient(host, port, nodeClientConfig, handshakeAgent, allAgents.toArray(new Agent<?>[0]));
     }
@@ -205,7 +224,7 @@ public class N2NPeerFetcher implements Fetcher<Block> {
                 //by invoking startXXX() methods.
                 appProtocolManager.onHandshakeComplete(handshakeAgent.getProtocolVersion());
 
-                if (firstTimeHandshake) {
+                if (firstTimeHandshake || leiosFetch != null) {
                     firstTimeHandshake = false;
                     log.info("First time handshake completed. Waiting for explicit sync start.");
                 } else {
@@ -286,6 +305,13 @@ public class N2NPeerFetcher implements Fetcher<Block> {
         });
 
         txSubmissionAgent.addListener(new TxSubmissionListener() {
+            @Override
+            public void onDisconnect() {
+                // A terminal protocol error has already closed the channel. Release the supervised session too.
+                if (!nodeClientConfig.isAutoReconnect() && txSubmissionAgent.isDone())
+                    N2NPeerFetcher.this.shutdown();
+            }
+
             @Override
             public void handleRequestTxs(RequestTxs requestTxs) {
                 txSubmissionAgent.sendNextMessage();
@@ -386,6 +412,7 @@ public class N2NPeerFetcher implements Fetcher<Block> {
                 block.getHeader().getHeaderBody().getSlot(),
                 block.getHeader().getHeaderBody().getBlockHash()
         );
+        if (leiosFetch != null) return;
         chainSyncAgent.confirmBlock(fetchedPoint);
 
         sendChainSyncMessage();
@@ -401,6 +428,7 @@ public class N2NPeerFetcher implements Fetcher<Block> {
                 byronBlock.getHeader().getBlockHash()
         );
 
+        if (leiosFetch != null) return;
         chainSyncAgent.confirmBlock(fetchedPoint);
 
         sendChainSyncMessage();
@@ -416,6 +444,7 @@ public class N2NPeerFetcher implements Fetcher<Block> {
                 absoluteSlot,
                 byronEbBlock.getHeader().getBlockHash()
         );
+        if (leiosFetch != null) return;
         chainSyncAgent.confirmBlock(fetchedPoint);
 
         sendChainSyncMessage();
@@ -544,8 +573,10 @@ public class N2NPeerFetcher implements Fetcher<Block> {
 
     @Override
     public void shutdown() {
-        if (n2nClient != null)
-            n2nClient.shutdown();
+        // Disposal waits for callbacks that can themselves call stop(). Never wait behind another disposer.
+        var client = n2nClient;
+        if (client != null)
+            ClientRetirement.shutdownNow(client, client::shutdown);
     }
 
     public void fetch(Point from, Point to) {

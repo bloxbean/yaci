@@ -54,8 +54,17 @@ class DijkstraBlockTest {
         YaciConfig.INSTANCE.setReturnFullTxCbor(originalFullTx);
     }
 
-    /** {@code txCount} is null where the source records none. */
-    private record Vector(String name, long blockNumber, long slot, String blockHash, Integer txCount) {
+    /**
+     * {@code txCount} is null where the source records none. {@code recordedHash} is the block hash the source
+     * records. The Musashi blocks come from Leios prototypes before cardano-ledger 40ab7c1582, which hashed the whole
+     * header; {@link #recordedHashesAreWholeHeaderHashes} checks that, and Yaci's block hash follows the current rule,
+     * {@link #headerHash}.
+     */
+    private record Vector(String name, long blockNumber, long slot, String recordedHash, Integer txCount) {
+        byte[] header() {
+            return CborSpan.of(bytes()).get(1).get(0).bytes();
+        }
+
         byte[] bytes() {
             byte[] cbor = CborLoader.getHexBytes("block/dijkstra/" + name + ".txt");
             // The DijkstraNet block was recorded without its [era, block] envelope.
@@ -324,7 +333,32 @@ class DijkstraBlockTest {
         HeaderBody body = header.getHeaderBody();
         assertThat(body.getBlockNumber()).as(vector.name()).isEqualTo(vector.blockNumber());
         assertThat(body.getSlot()).as(vector.name()).isEqualTo(vector.slot());
-        assertThat(body.getBlockHash()).as(vector.name()).isEqualTo(vector.blockHash());
+        assertThat(body.getBlockHash()).as(vector.name()).isEqualTo(headerHash(vector.header()));
+    }
+
+    /** The hashes the sources record are those of the whole header, the rule of the prototypes they come from. */
+    @Test
+    void recordedHashesAreWholeHeaderHashes() {
+        for (Vector vector : BLOCKS)
+            assertThat(IndependentCbor.blake2b256(vector.header())).as(vector.name()).isEqualTo(vector.recordedHash());
+        assertThat(headerHash(DIJKSTRANET_FIRST.header())).isEqualTo(DIJKSTRANET_FIRST.recordedHash());
+        assertThat(headerHash(MUSASHI_ONE_TX.header())).isNotEqualTo(MUSASHI_ONE_TX.recordedHash());
+    }
+
+    /**
+     * A block's hash from its header bytes, read independently. A 12-item (Leios) header body: Blake2b-256 of the
+     * body's bytes followed by the KES signature's bytes, without the enclosing array or the signature's head
+     * (cardano-ledger 40ab7c1582, SafeToHash of the Leios BlockHeader). Any other header: Blake2b-256 of the header.
+     */
+    static String headerHash(byte[] header) {
+        CborSpan body = CborSpan.of(header).get(0);
+        if (body.size() != 12)
+            return IndependentCbor.blake2b256(header);
+        byte[] signature = (byte[]) IndependentCbor.get(IndependentCbor.read(header), 1);
+        byte[] hashed = new byte[body.bytes().length + signature.length];
+        System.arraycopy(body.bytes(), 0, hashed, 0, body.bytes().length);
+        System.arraycopy(signature, 0, hashed, body.bytes().length, signature.length);
+        return IndependentCbor.blake2b256(hashed);
     }
 
     private static BlockHeader throughChainSync(byte[] header, int variant) {

@@ -39,6 +39,10 @@ final class ClientRetirement {
         return thread;
     });
 
+    /** Runs after a caller claimed a client's shutdown, before it runs; tests put a barrier there. */
+    static volatile java.util.function.Consumer<Object> beforeShutdown = client -> {
+    };
+
     private ClientRetirement() {
     }
 
@@ -94,6 +98,7 @@ final class ClientRetirement {
         if (!SHUTTING_DOWN.add(client))
             return; //another caller is shutting it down
         try {
+            beforeShutdown.accept(client);
             shutdown.run();
         } catch (RuntimeException e) {
             log.warn("Shutting down a retired client failed", e);

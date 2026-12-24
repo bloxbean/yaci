@@ -144,6 +144,43 @@ class LeiosFetchAgentTest {
     }
 
     @Test
+    void aV16RequestThatCannotBeSerializedFailsAloneAndTheNextRequestIsSent() {
+        LeiosFetchAgent agent = new LeiosFetchAgent();
+        EmbeddedChannel channel = new EmbeddedChannel();
+        agent.setChannel(channel);
+        agent.setProtocolVersion(new com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion(16,
+                new com.bloxbean.cardano.yaci.core.protocol.handshake.messages.N2NVersionData(164L, true, 0, false)));
+        List<LeiosPoint> failed = new ArrayList<>();
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        agent.addListener(new LeiosFetchAgentListener() {
+            @Override
+            public void onFetchError(LeiosPoint requestedPoint, Throwable observed) {
+                failed.add(requestedPoint);
+                error.set(observed);
+            }
+        });
+
+        //V16 bitmaps stop at offset 17,141: this one cannot be serialized
+        agent.requestBlockTxs(point(8), LeiosTxBitmap.fromIndices(17_142));
+
+        assertEquals(List.of(point(8)), failed);
+        assertInstanceOf(IllegalArgumentException.class, error.get());
+        assertNull(channel.readOutbound());
+        assertEquals(LeiosFetchState.StIdle, agent.getCurrentState());
+        assertEquals(0, agent.getQueueSize());
+        assertNull(agent.getOutstandingRequest());
+
+        agent.requestBlockTxs(point(9), LeiosTxBitmap.fromIndices(17_141));
+        Segment sent = channel.readOutbound();
+        MsgLeiosBlockTxsRequest request = assertInstanceOf(MsgLeiosBlockTxsRequest.class,
+                LeiosFetchStateBase.deserialize(sent.getPayload()));
+        assertEquals(point(9), request.getPoint());
+        assertEquals(MsgLeiosBlockTxsRequest.BitmapEncoding.BYTE_STRING, request.getEncoding());
+        assertEquals(LeiosFetchState.StBlockTxs, agent.getCurrentState());
+        assertEquals(1, failed.size());
+    }
+
+    @Test
     void requestSentFromInsideOnBlockGetsItsAnswer() {
         //A client that fetches an EB and then its transactions sends the second request from the onBlock callback.
         //EmbeddedChannel completes writes inline, as the event loop can: the new request must stay outstanding.

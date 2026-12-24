@@ -55,7 +55,7 @@ public class MiniProtoClientInboundHandler extends ChannelInboundHandlerAdapter 
                     return;
                 }
                 Message message = handshakeAgent.deserializeResponse(segment.getPayload());
-                handshakeAgent.receiveResponse(message);
+                handshakeAgent.receiveResponse(ctx.channel(), message);
             } else {
                 if (handshakeAgent instanceof HandshakeAgent handshake && handshake.isAppOnly()
                         && (!handshake.isHandshakeSuccessful() || !ctx.channel().isActive())) {
@@ -73,7 +73,7 @@ public class MiniProtoClientInboundHandler extends ChannelInboundHandlerAdapter 
                             continue;
                         }
                         Message message = agent.deserializeResponse(segment.getPayload());
-                        agent.receiveResponse(message);
+                        agent.receiveResponse(ctx.channel(), message);
                         break;
                     }
                 }

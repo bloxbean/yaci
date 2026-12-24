@@ -30,5 +30,16 @@ public enum MsgFailureSerializer implements Serializer<MsgFailure> {
 
     }
 
-    //TODO -- serialize() is not required now as it's used in server
+    /** Server side: {@code [2, 0]} point too old, {@code [2, 1]} point not on chain. */
+    @Override
+    public DataItem serializeDI(MsgFailure msgFailure) {
+        int failureCode = switch (msgFailure.getReason()) {
+            case ACQUIRE_FAILURE_POINT_TOO_OLD -> 0;
+            case ACQUIRE_FAILURE_POINT_NOT_ON_CHAIN -> 1;
+        };
+        Array array = new Array();
+        array.add(new UnsignedInteger(2));
+        array.add(new UnsignedInteger(failureCode));
+        return array;
+    }
 }
