@@ -40,6 +40,10 @@ public final class ConwayPParamsEncoder {
     }
 
     public static byte[] encode(ProtocolParamUpdate p) {
+        return CborSerializationUtil.serialize(fields(p), false);
+    }
+
+    static Array fields(ProtocolParamUpdate p) {
         Objects.requireNonNull(p, "protocol parameters");
         Array a = new Array();
         a.add(uint(p.getMinFeeA(), "minFeeA"));
@@ -76,7 +80,7 @@ public final class ConwayPParamsEncoder {
         if (a.getDataItems().size() != CONWAY_PPARAMS_SIZE) {
             throw new IllegalStateException("Conway parameters are " + CONWAY_PPARAMS_SIZE + " fields");
         }
-        return CborSerializationUtil.serialize(a, false);
+        return a;
     }
 
     /**

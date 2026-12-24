@@ -156,6 +156,33 @@ class LocalNodeServerTest {
     }
 
     @Test
+    void shutdownLeavesReplacementAlone() throws Exception {
+        Path socket = dir.resolve("n2c.sock");
+        LocalNodeServer s = server(socket);
+        s.start();
+        Files.move(socket, dir.resolve("old.sock"));
+        Files.writeString(socket, "replacement");
+        s.shutdown();
+        assertTrue(Files.isRegularFile(socket), "shutdown removed a different file");
+        assertEquals("replacement", Files.readString(socket));
+    }
+
+    @Test
+    void shutdownLeavesReplacementListenerAlone() throws Exception {
+        Path socket = dir.resolve("n2c.sock");
+        LocalNodeServer first = server(socket);
+        first.start();
+        Files.delete(socket);
+        server(socket).start();
+
+        first.shutdown();
+        first.shutdown();
+        SocketChannel connection = rawConnect(socket);
+        sendHandshake(connection, N2CVersionTableConstant.v17ToV23(MAGIC));
+        assertTrue(readSegment(connection).length > 0);
+    }
+
+    @Test
     void handshakeOverUnixSocket() throws Exception {
         Path socket = dir.resolve("n2c.sock");
         server(socket).start();
@@ -285,6 +312,9 @@ class LocalNodeServerTest {
         server.shutdown();
 
         assertFalse(Files.exists(socket));
+        try (var entries = Files.list(dir)) {
+            assertThat(entries).isEmpty();
+        }
         assertEquals(0, server.activeConnections());
         assertEquals(-1, connection.read(ByteBuffer.allocate(1)), "the server must close its connections");
     }

@@ -109,6 +109,7 @@ public final class GoldenProviders {
             case ServerQuery.CurrentEra _ -> new CurrentEraQuery();
             case ServerQuery.Interpreter _ -> new InterpreterQuery();
             case ServerQuery.LedgerTip x -> new LedgerTipQuery(x.era());
+            case ServerQuery.GenesisConfig x -> new GenesisConfigQuery(x.era());
             case ServerQuery.CurrentPParams x -> new CurrentProtocolParamsQuery(x.era());
             case ServerQuery.UtxoByTxIn x -> new UtxoByTxInQuery(x.era(), x.inputs());
             case ServerQuery.UtxoByAddress _ -> throw new IllegalStateException("not recorded");

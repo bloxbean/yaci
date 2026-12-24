@@ -2,6 +2,7 @@ package com.bloxbean.cardano.yaci.core.protocol.localstate.server;
 
 import com.bloxbean.cardano.yaci.core.util.Waits;
 import com.bloxbean.cardano.client.transaction.spec.TransactionInput;
+import com.bloxbean.cardano.yaci.core.model.ProtocolParamUpdate;
 import com.bloxbean.cardano.yaci.core.network.NodeClientConfig;
 import com.bloxbean.cardano.yaci.core.network.UnixSocketNodeClient;
 import com.bloxbean.cardano.yaci.core.network.server.LocalNodeServer;
@@ -9,6 +10,9 @@ import com.bloxbean.cardano.yaci.core.network.server.N2CProviders;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgent;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgentListener;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.N2CVersionData;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.ProposedVersions;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2CVersionTableConstant;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.LocalStateQueryAgent;
@@ -20,11 +24,16 @@ import com.bloxbean.cardano.yaci.core.protocol.localstate.api.QueryResult;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.messages.MsgFailure;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.queries.ChainPointQuery;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.queries.CurrentEraQuery;
+import com.bloxbean.cardano.yaci.core.protocol.localstate.queries.CurrentProtocolParamsQuery;
+import com.bloxbean.cardano.yaci.core.protocol.localstate.queries.GenesisConfigQuery;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.queries.SystemStartQuery;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.queries.SystemStartResult;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.queries.UtxoByTxInQuery;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.queries.UtxoByTxInQueryResult;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.server.ServerQueryRoundTripTest.StubSnapshot;
+import com.bloxbean.cardano.yaci.core.types.NonNegativeInterval;
+import com.bloxbean.cardano.yaci.core.types.UnitInterval;
+import com.bloxbean.cardano.yaci.core.util.CborSerializationUtil;
 import com.bloxbean.cardano.yaci.core.util.HexUtil;
 import org.apache.log4j.AppenderSkeleton;
 import org.apache.log4j.Logger;
@@ -38,6 +47,7 @@ import java.io.IOException;
 import java.net.UnixDomainSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -525,6 +535,62 @@ class LocalStateQueryServerAgentTest {
     }
 
     @Test
+    void dijkstraParametersMatchNode113OverV23AndV24() throws Exception {
+        checkDijkstraParams("pparams.hex", N2CVersionTableConstant.PROTOCOL_V23, false);
+        checkDijkstraParams("pparams-leverage.hex", N2CVersionTableConstant.PROTOCOL_V24, true);
+    }
+
+    private void checkDijkstraParams(String fixture, long version, boolean leverage) throws Exception {
+        String expected = dijkstraFixture(fixture);
+        String genesis = dijkstraFixture(version == N2CVersionTableConstant.PROTOCOL_V23
+                ? "genesis23.hex" : "genesis24.hex");
+        var data = new N2CVersionData(MAGIC, false);
+        var query = new CurrentProtocolParamsQuery(Era.Dijkstra);
+        var params = query.deserializeResult(new AcceptVersion(version, data),
+                CborSerializationUtil.deserialize(HexUtil.decodeHexString(expected))).getProtocolParams();
+        assertThat(params.getProtocolMajorVer()).isEqualTo(12);
+        assertThat(params.getMinPoolMargin()).isEqualTo(UnitInterval.fromString("3/200"));
+        assertThat(params.getLeiosCommitteeSize()).isEqualTo(900);
+        assertThat(params.getMaxEndorserBlockExSteps()).isEqualTo("200000000000");
+        assertThat(params.getRefInputsCostPerDatumByte()).isZero();
+        if (leverage) {
+            assertThat(params.getMaxPledgeLeverage()).contains(NonNegativeInterval.fromString("25/1"));
+            assertThat(params.getPerasBootstrapRound()).isEmpty();
+        } else {
+            assertThat(params.getMaxPledgeLeverage()).isEmpty();
+            assertThat(params.getPerasBootstrapRound()).contains(0L);
+        }
+
+        Path socket = start(StubProvider.serving(() -> new StubSnapshot() {
+            @Override public Era currentEra() { return Era.Dijkstra; }
+            @Override public ProtocolParamUpdate currentPParams() { return params; }
+            @Override public byte[] genesisConfig(long negotiated) {
+                return negotiated == version ? HexUtil.decodeHexString(genesis.substring(6)) : null;
+            }
+        }));
+        SocketChannel connection = rawHandshake(socket, new VersionTable(Map.of(version, data)));
+        sendSegment(connection, 7, "8108");
+        assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("8101");
+        sendSegment(connection, 7, "8203820082008207810b");
+        byte[] reply = readSegment(connection);
+        assertThat(HexUtil.encodeHexString(reply)).isEqualTo(genesis);
+        var config = new GenesisConfigQuery(Era.Dijkstra).deserializeResult(
+                new AcceptVersion(version, data), CborSerializationUtil.deserialize(reply));
+        assertThat(config.getSystemStartPicoSecondsOfDay()).isEqualTo(29_367_000_000_000_000L);
+        sendSegment(connection, 7, "82038200820082078103");
+        assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo(expected);
+        sendSegment(connection, 7, "8203820082028101");
+        assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("820407");
+    }
+
+    private static String dijkstraFixture(String fixture) throws IOException {
+        String path = "/n2c/golden/node-11.3.0-dijkstra/" + fixture;
+        try (var in = LocalStateQueryServerAgentTest.class.getResourceAsStream(path)) {
+            return new String(in.readAllBytes(), StandardCharsets.US_ASCII).trim();
+        }
+    }
+
+    @Test
     void immutableTipAcquireAndReAcquire() throws Exception {
         StubProvider provider = StubProvider.serving(StubSnapshot::new);
         SocketChannel connection = rawHandshake(start(provider));
@@ -580,10 +646,14 @@ class LocalStateQueryServerAgentTest {
     // ---- raw socket helpers ----
 
     private SocketChannel rawHandshake(Path socket) throws IOException {
+        return rawHandshake(socket, N2CVersionTableConstant.v17ToV23(MAGIC));
+    }
+
+    private SocketChannel rawHandshake(Path socket, VersionTable table) throws IOException {
         SocketChannel channel = SocketChannel.open(UnixDomainSocketAddress.of(socket));
         raw.add(channel);
         sendSegment(channel, 0, HexUtil.encodeHexString(
-                new ProposedVersions(N2CVersionTableConstant.v17ToV23(MAGIC)).serialize()));
+                new ProposedVersions(table).serialize()));
         byte[] reply = readSegment(channel);
         assertThat(reply[1]).as("MsgAcceptVersion").isEqualTo((byte) 1);
         return channel;

@@ -89,6 +89,12 @@ void shutdown();         // closes sessions, unlinks the socket file
 int activeConnections();
 ```
 
+- **Socket ownership.** Both native Netty transports remove the bind pathname on close.
+  Bind inside a private temporary directory in the socket parent and publish the socket
+  with a hard link. This requires a local filesystem supporting hard links and enough
+  space in the Unix socket path for the private name. Use a service-owned directory.
+  Shutdown checks the device and inode without following links before unlinking the
+  public path. A file or listener that has replaced the original socket stays in place.
 - **Stale socket file.** If a host crashed, its socket file is left at the path. `start()`
   removes it only if the path is a socket (`isOther()`, without following links) and a connect
   attempt is refused. A regular file or directory at the path is never deleted, and the socket of
@@ -210,7 +216,15 @@ The native-image `reflect-config.json` gains `KQueueServerDomainSocketChannel` a
   result's CBOR bytes as they go into `MsgResult`. An era-scoped query for an era other than
   `s.currentEra()` gets the `QueryIfCurrent` era-mismatch answer.
 - `ConwayPParamsEncoder` encodes `ProtocolParamUpdate` in the ledger's Conway CBOR, including
-  cost-model key order.
+  cost-model key order. For Dijkstra the first 31 fields are identical in layout.
+  Append update keys 34 through 56 in order. The Peras bootstrap round uses an empty
+  or one-element list, while the maximum pledge leverage uses null or a rational.
+  The client reads the same 54 fields. Two cardano-node 11.3.0 responses in
+  `core/src/test/resources/n2c/golden/node-11.3.0-dijkstra` pin the encoding over a live socket.
+- The CLI bundled with cardano-node 11.3.0 first sends `GetGenesisConfig`.
+  Providers serving the CLI supply the network's unwrapped Shelley genesis CBOR via
+  `LedgerSnapshot.genesisConfig(n2cVersion)`. V23 uses 15 fields and V24 uses 16.
+  Providers that omit it retain the unsupported-query behaviour.
 - The four missing client queries are added first (`CurrentEraQuery`, `InterpreterQuery`,
   `LedgerTipQuery`, `UtxoByTxInQuery`), so every server decoder and encoder has a client
   counterpart to round-trip against. The serializers gain their server-direction halves.
@@ -231,7 +245,7 @@ The native-image `reflect-config.json` gains `KQueueServerDomainSocketChannel` a
   message (tag 3), and the server closes the connection, as cardano-node does.
 - `AcceptVersionSerializer` writes N2C version data as `[magic, query]` (a bare magic for
   `OldN2CVersionData`) and reads it back as `N2CVersionData`.
-- `N2CVersionTableConstant.v17ToV23(long networkMagic)` gives the server's table: V17 to V23,
+- `N2CVersionTableConstant.v17ToV24(long networkMagic)` offers V17 through V24,
   each `N2CVersionData(magic, false)`.
 - The `System.out.println` in `prepareConfirmMessage` is removed.
 

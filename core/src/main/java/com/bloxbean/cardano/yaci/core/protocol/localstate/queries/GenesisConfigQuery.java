@@ -35,7 +35,7 @@ public class GenesisConfigQuery implements EraQuery<GenesisConfigQueryResult> {
         List<DataItem> systemStart = ((Array)dataItems.get(0)).getDataItems();
         int year = ((UnsignedInteger)systemStart.get(0)).getValue().intValue();
         int dayOfYear = ((UnsignedInteger)systemStart.get(1)).getValue().intValue();
-        long picoSecondsOfDay = ((UnsignedInteger)systemStart.get(2)).getValue().intValue();
+        long picoSecondsOfDay = ((UnsignedInteger)systemStart.get(2)).getValue().longValueExact();
 
         long networkMagic = ((UnsignedInteger)dataItems.get(1)).getValue().longValue();
         long networkId = ((UnsignedInteger)dataItems.get(2)).getValue().longValue();

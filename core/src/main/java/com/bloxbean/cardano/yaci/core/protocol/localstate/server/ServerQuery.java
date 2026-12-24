@@ -46,7 +46,7 @@ public sealed interface ServerQuery permits ServerQuery.SystemStart, ServerQuery
     }
 
     /** A query wrapped in QueryIfCurrent {@code [0, [0, [era, query]]]}: answered only when the ledger is in {@link #era()}. */
-    sealed interface EraScoped extends ServerQuery permits LedgerTip, CurrentPParams, UtxoByTxIn, UtxoByAddress {
+    sealed interface EraScoped extends ServerQuery permits LedgerTip, CurrentPParams, GenesisConfig, UtxoByTxIn, UtxoByAddress {
         Era era();
     }
 
@@ -60,6 +60,13 @@ public sealed interface ServerQuery permits ServerQuery.SystemStart, ServerQuery
     /** GetCurrentPParams {@code [3]} */
     record CurrentPParams(Era era) implements EraScoped {
         public CurrentPParams {
+            Objects.requireNonNull(era, "era");
+        }
+    }
+
+    /** GetGenesisConfig {@code [11]} */
+    record GenesisConfig(Era era) implements EraScoped {
+        public GenesisConfig {
             Objects.requireNonNull(era, "era");
         }
     }

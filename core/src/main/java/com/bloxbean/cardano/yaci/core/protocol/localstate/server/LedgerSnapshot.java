@@ -37,6 +37,15 @@ public interface LedgerSnapshot extends AutoCloseable {
      */
     List<EraSummary> interpreter();
 
+    /**
+     * The network's Shelley genesis CBOR for GetGenesisConfig, without MsgResult or QueryIfCurrent.
+     * The provider can cache it per negotiated wire version (V23 has 15 fields, V24 has 16).
+     * Return null if unavailable. The CLI requests it before querying protocol parameters.
+     */
+    default byte[] genesisConfig(long n2cVersion) {
+        return null;
+    }
+
     /** The protocol parameters in force. Answers GetCurrentPParams. */
     ProtocolParamUpdate currentPParams();
 
