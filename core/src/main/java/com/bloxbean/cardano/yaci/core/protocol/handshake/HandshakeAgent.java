@@ -22,6 +22,10 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
     private boolean suppressConnectionInfoLog = false;
 
     private ProposedVersions proposedVersions;
+    /** The channel whose response is being processed, while it is; else null. */
+    private volatile Channel responseChannel;
+    /** The version this connection's refusal dropped from the table (see {@link #getDroppedVersion()}), or null. */
+    private volatile Long droppedVersion;
 
     public HandshakeAgent(VersionTable versionTable) {
         this(versionTable,true);
@@ -50,46 +54,62 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
     }
 
     private Message prepareConfirmMessage() {
-        var versionDataMap = proposedVersions.getVersionTable().getVersionDataMap();
+        var proposed = proposedVersions.getVersionTable().getVersionDataMap();
+        var supported = versionTable.getVersionDataMap();
 
-        List<Long> supportedProtocolVersions = new ArrayList<>();
-        for (var entry : versionDataMap.entrySet()) {
-            long proposedVersion = entry.getKey();
-            if (versionTable.getVersionDataMap().containsKey(proposedVersion) &&
-                versionTable.getVersionDataMap().get(proposedVersion).getNetworkMagic() ==
-                entry.getValue().getNetworkMagic()) {
-                supportedProtocolVersions.add(proposedVersion);
+        // Versions both sides know, with version data of the same kind (N2N, N2C, or pre-V15 N2C).
+        // N2N keeps its behaviour: a proposal for another network is not a common version. N2C is refused
+        // with its reason below, so the client learns the network is the problem.
+        List<Long> commonVersions = new ArrayList<>();
+        for (var entry : proposed.entrySet()) {
+            if (isCommonVersion(supported.get(entry.getKey()), entry.getValue()))
+                commonVersions.add(entry.getKey());
+        }
+
+        if (commonVersions.isEmpty()) {
+            var versions = proposed.keySet().stream().collect(Collectors.toList());
+            return new Refuse(new ReasonVersionMismatch(versions));
+        }
+
+        commonVersions.sort(Long::compareTo);
+        long highestVersion = commonVersions.get(commonVersions.size() - 1);
+        VersionData requested = proposed.get(highestVersion);
+        VersionData ours = supported.get(highestVersion);
+
+        if (requested.getNetworkMagic() != ours.getNetworkMagic()) {
+            return new Refuse(new ReasonRefused(highestVersion, "Network magic mismatch: proposed "
+                    + requested.getNetworkMagic() + ", this node serves network magic " + ours.getNetworkMagic()));
+        }
+
+        return switch (requested) {
+            case N2NVersionData requestedN2N -> {
+                N2NVersionData supportedN2N = (N2NVersionData) ours;
+                var acceptedVersionData = new N2NVersionData(
+                        requestedN2N.getNetworkMagic(),
+                        requestedN2N.getInitiatorOnlyDiffusionMode(),
+                        negotiatedPeerSharing(requestedN2N, supportedN2N),
+                        Boolean.TRUE.equals(requestedN2N.getQuery())
+                                && Boolean.TRUE.equals(supportedN2N.getQuery()));
+
+                // Accept the highest version
+                yield new AcceptVersion(highestVersion, acceptedVersionData);
             }
-        }
+            case N2CVersionData requestedN2C -> requestedN2C.isQuery()
+                    ? new MsgQueryReply(versionTable)
+                    : new AcceptVersion(highestVersion, new N2CVersionData(requestedN2C.getNetworkMagic(), false));
+            // pre-V15 N2C: the version data is the network magic alone
+            default -> new AcceptVersion(highestVersion, new OldN2CVersionData(requested.getNetworkMagic()));
+        };
+    }
 
-        if (supportedProtocolVersions.size() > 0) {
-            supportedProtocolVersions.sort(Long::compareTo);
-            long highestVersion = supportedProtocolVersions.get(supportedProtocolVersions.size() - 1);
-
-            N2NVersionData requestedVersionData = (N2NVersionData) versionDataMap.get(highestVersion);
-            N2NVersionData supportedVersionData = (N2NVersionData) versionTable.getVersionDataMap().get(highestVersion);
-
-            var acceptedVersionData = new N2NVersionData(
-                    requestedVersionData.getNetworkMagic(),
-                    requestedVersionData.getInitiatorOnlyDiffusionMode(),
-                    negotiatedPeerSharing(requestedVersionData, supportedVersionData),
-                    Boolean.TRUE.equals(requestedVersionData.getQuery())
-                            && Boolean.TRUE.equals(supportedVersionData.getQuery()));
-
-            // Accept the highest version
-            var acceptVersion = new AcceptVersion(highestVersion, acceptedVersionData);
-            System.out.println("Accept Version constructed !!!");
-            return acceptVersion;
-        } else {
-            var versions = proposedVersions.getVersionTable().getVersionDataMap().keySet()
-                    .stream().collect(Collectors.toList());
-
-            Reason reason = new ReasonVersionMismatch(versions);
-            Refuse refuse = new Refuse(reason);
-
-            return refuse;
-        }
-
+    /**
+     * Whether a proposed version is one both sides know with version data of the same kind; for N2N also on the
+     * same network.
+     */
+    private static boolean isCommonVersion(VersionData ours, VersionData theirs) {
+        if (ours == null || ours.getClass() != theirs.getClass())
+            return false;
+        return !(ours instanceof N2NVersionData) || ours.getNetworkMagic() == theirs.getNetworkMagic();
     }
 
     private int negotiatedPeerSharing(N2NVersionData requestedVersionData, N2NVersionData supportedVersionData) {
@@ -145,10 +165,48 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
             //TODO -- Will be implemented for N2N 11,12 / N2C 15,16 with query attribute
             throw new UnsupportedOperationException("msgQueryReply is not supported yet");
         } else {
-            log.error("Handshake failed!!! {}", message);
             setProtocolVersion(null);
+            //a refusal we recover from by offering lower versions is logged as a warning by the drop, not as an error
+            if (!dropUndecodableVersion(message instanceof Refuse refuse ? refuse.getReason() : message))
+                log.error("Handshake failed!!! {}", message);
             handshakeError(message);
         }
+    }
+
+    /**
+     * A peer that knows a version but cannot decode the version data offered for it refuses the whole handshake
+     * with a decode error that names the version, and does not fall back to a lower one. cardano-node 11.2.0 does so
+     * for V16, whose data there carries a fifth field (perasSupport) that the Leios w49 nodes and ouroboros-network
+     * main reject. The version is removed from the offered table, so the next proposal from this table, on a
+     * reconnect or by another agent sharing it, offers the versions below it.
+     * <p>
+     * The caller's table is mutated: the drop lasts for the table's lifetime and applies to every peer that uses the
+     * table, not only the one that refused. Only a version above V15 (one added on top of the base table) is
+     * dropped, and only while a lower Cardano version is still offered, so a table never empties.
+     */
+    private boolean dropUndecodableVersion(Object reason) {
+        if (!(reason instanceof ReasonHandshakeDecodeError decodeError) || !isClient() || isAppOnly())
+            return false;
+        long version = decodeError.getVersionNumber();
+        if (version <= N2NVersionTableConstant.PROTOCOL_V15 || N2NVersionTableConstant.isAppLayerVersion(version))
+            return false;
+        boolean lowerOffered = versionTable.getVersionDataMap().keySet().stream()
+                .anyMatch(offered -> offered < version && !N2NVersionTableConstant.isAppLayerVersion(offered));
+        if (lowerOffered && versionTable.remove(version)) {
+            droppedVersion = version;
+            log.warn("The peer could not decode the version data of V{} ({}); it is no longer offered to this peer",
+                    version, decodeError.getStr());
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * The version the peer's refusal of this handshake removed from the offered table because it could not decode
+     * it, or null. The refusal is not final: a connection made now negotiates without that version.
+     */
+    public Long getDroppedVersion() {
+        return droppedVersion;
     }
 
     private void handshakeOk() {
@@ -182,16 +240,37 @@ public class HandshakeAgent extends Agent<HandshakeAgentListener> {
     }
 
     /** A completed negotiation with a validated accepted version, rather than a refusal. */
+    /** Records the channel {@code message} arrived on while it is processed: see {@link #getResponseChannel()}. */
+    @Override
+    public synchronized void receiveResponse(Channel source, Message message) {
+        responseChannel = source;
+        try {
+            receiveResponse(message);
+        } finally {
+            responseChannel = null;
+        }
+    }
+
+    /**
+     * The channel whose handshake response is being processed, so a listener of {@code handshakeOk} or
+     * {@code handshakeError} knows which connection the result belongs to; null outside that processing.
+     */
+    public Channel getResponseChannel() {
+        return responseChannel;
+    }
+
     public boolean isHandshakeSuccessful() {
         return handshakeFinished && getProtocolVersion() != null;
     }
 
     @Override
-    public boolean isDone() {
+    public synchronized boolean isDone() {
+        // A session must observe the accepted version or refusal after receiveResponse has notified its agents.
         return isAppOnly() ? handshakeFinished : currentState == HandshkeState.Done;
     }
 
     public void reset() {
+        droppedVersion = null;
         if (isAppOnly()) {
             handshakeFinished = false;
             setProtocolVersion(null);

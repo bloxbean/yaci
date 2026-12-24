@@ -338,8 +338,15 @@ class DijkstraModelsTest {
         assertThat(certifying.getLeiosCertificate().getSigners()).isEqualTo("c0");
         assertLeiosSignature(certifying, "rc-2026w41-certifying-block");
         Block announcing = block("rc-2026w41-announcing-block");
+        // rc-2026w41 predates cardano-ledger 40ab7c1582: its prev_hash is the hash of the announcing block's whole
+        // header, not the block hash Yaci gives under the current rule.
+        byte[] announcingHeader = CborSpan.of(ModelJsonPin.enveloped(
+                CborLoader.getHexBytes("block/dijkstra/rc-2026w41-announcing-block.txt"))).get(1).get(0).bytes();
         assertThat(certifying.getHeader().getHeaderBody().getPrevHash())
-                .isEqualTo(announcing.getHeader().getHeaderBody().getBlockHash());
+                .isEqualTo(blake2b256(announcingHeader))
+                .isNotEqualTo(announcing.getHeader().getHeaderBody().getBlockHash());
+        assertThat(announcing.getHeader().getHeaderBody().getBlockHash())
+                .isEqualTo(DijkstraBlockTest.headerHash(announcingHeader));
         assertThat(announcing.getLeiosCertificate()).isNull();
         assertThat(announcing.getHeader().getHeaderBody().getEbAnnouncement()).isNotNull();
 

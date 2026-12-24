@@ -18,5 +18,10 @@ public enum MsgReleaseSerializer implements Serializer<MsgRelease> {
         return array;
     }
 
-    //TODO -- deserializeDI() is not required now as it's done in Server
+    /** Server side: {@code [5]}. */
+    @Override
+    public MsgRelease deserializeDI(DataItem di) {
+        checkMsgType(di, 5);
+        return new MsgRelease();
+    }
 }

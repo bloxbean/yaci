@@ -1,0 +1,5 @@
+{
+  "ByronGenesisFile": "byron-genesis.json",
+  "ShelleyGenesisFile": "shelley-genesis.json",
+  "RequiresNetworkMagic": "RequiresMagic"
+}

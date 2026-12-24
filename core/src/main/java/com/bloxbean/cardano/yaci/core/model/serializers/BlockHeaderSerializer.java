@@ -123,6 +123,8 @@ public enum BlockHeaderSerializer implements Serializer<BlockHeader> {
         header.leaderVrf().ifPresent(vrf -> body.leaderVrf(vrfCert(vrf)));
         // A 12-item Dijkstra header's Leios fields (D4b; experimental, as Dijkstra is not final).
         header.leiosCertInBody().ifPresent(body::leiosCertInBody);
+        header.highestSupportedMajorVersion().ifPresent(body::highestSupportedMajorVersion);
+        header.selfReportedSoftwareTag().ifPresent(body::softwareTag);
         header.ebReferencesAnnouncement()
                 .ifPresent(announcement -> body.ebAnnouncement(new EbAnnouncement(hex(announcement.hash()),
                         announcement.size())));

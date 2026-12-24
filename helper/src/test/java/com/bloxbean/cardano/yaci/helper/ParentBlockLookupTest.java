@@ -13,7 +13,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * ADR 0016 D4b against a local fake peer serving w42 blocks 10026 (the parent, announcing EB f951f865…) and 10027.
+ * ADR 0016 D4b against a local fake peer serving w49 blocks 31395 (the parent, announcing EB d0a14566…) and 31396.
  */
 class ParentBlockLookupTest {
     private FakeN2NPeer peer;
@@ -24,9 +24,9 @@ class ParentBlockLookupTest {
     @BeforeEach
     void setUp() throws Exception {
         peer = new FakeN2NPeer();
-        peer.serve(FakeN2NPeer.fixture("block-10026.hex")).serve(FakeN2NPeer.fixture("block-10027.hex"));
-        parent = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-10026.hex")).getHeader().getHeaderBody();
-        child = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-10027.hex")).getHeader().getHeaderBody();
+        peer.serve(FakeN2NPeer.fixture("block-31395.hex")).serve(FakeN2NPeer.fixture("block-31396.hex"));
+        parent = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-31395.hex")).getHeader().getHeaderBody();
+        child = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-31396.hex")).getHeader().getHeaderBody();
         lookup = new ParentBlockLookup("127.0.0.1", peer.port(), N2NVersionTableConstant.v4AndAbove(FakeN2NPeer.MAGIC));
     }
 
@@ -75,7 +75,7 @@ class ParentBlockLookupTest {
 
     @Test
     void aBlockWithAnotherHashIsRejected() throws Exception {
-        peer.servedInstead = FakeN2NPeer.fixture("block-10428.hex");
+        peer.servedInstead = FakeN2NPeer.fixture("block-31573.hex");
 
         assertThatThrownBy(() -> lookup.find(child.getPrevHash(), child.getSlot(),
                 new Point(parent.getSlot(), parent.getBlockHash()), deadline(5_000)))

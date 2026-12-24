@@ -14,6 +14,7 @@ import com.bloxbean.cardano.yaci.helper.model.Transaction;
 import com.bloxbean.cardano.yaci.helper.model.leios.EndorserBlockUnavailableEvent;
 
 import java.util.List;
+import java.util.function.Function;
 
 public interface BlockChainDataListener {
     default void onByronBlock(ByronMainBlock byronBlock) {}
@@ -22,21 +23,44 @@ public interface BlockChainDataListener {
     default void onBlock(Era era, Block block, List<Transaction> transactions) {}
 
     /**
-     * Leios (experimental): {@link com.bloxbean.cardano.yaci.helper.BlockSync} and
-     * {@link com.bloxbean.cardano.yaci.helper.BlockRangeSync} could not get the transactions of the endorser block
-     * that a block certifies. Called on the connection's thread, once per failed attempt; an exception thrown here is
-     * logged and ignored.
+     * Opt in to ordered delivery for supervised PeerClient header sync and range fetch.
+     * V16 completes certified blocks via LeiosFetch. A V15 peer can deliver ordinary blocks,
+     * but encountering a certificate closes the range before releasing that block or its tail.
+     * The lookup runs on the delivery thread for a range-start parent missing from this connection.
+     * Return its header by hash or null if unavailable. A null function keeps ordinary peer delivery.
+     * <p>
+     * The worker admits 512 waiting callbacks and 64 MiB of ranking block bytes including the current
+     * callback. These limits apply to the backlog, so larger ranges work when the consumer keeps up.
+     * On overflow or an uncaught callback failure the connection closes and pending work is discarded.
+     * Resume from the last durably applied block. A V15 certificate first reports {@code SYNC_HALTED}
+     * through {@link #onEndorserBlockUnavailable} with the negotiated version in the reason.
+     */
+    default Function<String, BlockHeader> leiosParentLookup() { return null; }
+
+    /**
+     * A verified endorser payload on the PeerClient connection. The original ranking block,
+     * inner reference map and complete ordered transactions are supplied without re-encoding.
+     * Verification here covers the data commitments, not the certificate signature.
+     */
+    default void onCertifiedBlock(Block block, List<Transaction> transactions, byte[] rankingBlock,
+                                  byte[] references, List<byte[]> endorsedTransactions) {
+        onBlock(block.getEra(), block, transactions);
+    }
+
+    /**
+     * A certifying block needs endorser transactions that could not be obtained. Called once per failed attempt.
+     * Supervised PeerClient ranges report on their worker and close on listener failure. BlockSync and
+     * BlockRangeSync use their delivery threads and handle ordinary listener exceptions separately.
      * <ul>
      *   <li>{@code RETRYING}: Yaci tries again within the block's 45 s budget.</li>
      *   <li>{@code DELIVERED_WITHOUT_EB_TXS}: the budget ran out and
      *       {@code LeiosConfig.skipUnavailableEndorserBlocks} is set: the block
      *       is delivered as received, without the endorser block's transactions.</li>
-     *   <li>{@code SYNC_HALTED}: the budget ran out (strict, the default). The block is not delivered, nothing more
-     *       is delivered from this start (a halted {@code BlockRangeSync} sends no {@code batchDone}), the connection
-     *       is closed and {@code isRunning()} is false. This event is the signal to restart from the application's
-     *       own cursor ({@code startSync}, or {@code restart} then {@code fetch}). Do that from another thread: like
-     *       {@code stop()} from {@code onBlock}, calling it on this thread closes the connection from its own event
-     *       loop.</li>
+     *   <li>{@code SYNC_HALTED}: strict delivery cannot continue, for example because the peer lacks V16
+     *       or the retry budget was exhausted. The block, its tail and the batch completion are withheld.
+     *       The connection closes. A PeerClient may still be disconnecting during the report.
+     *       Restart from the application's durable cursor on another thread. Choose a V16 peer when
+     *       the reason identifies a version mismatch.</li>
      * </ul>
      * A stop, restart or startSync while a certifying block waits for its endorser block cancels the wait: that block
      * and the blocks behind it on that connection are not delivered, and nothing is reported for it.

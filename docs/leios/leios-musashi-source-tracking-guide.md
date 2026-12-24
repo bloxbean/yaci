@@ -1,6 +1,6 @@
 # Leios / Musashi: Source Tracking & Change-Handling Guide
 
-Last updated: 2026-11-19 (branch `feat/leios-on-next`, ADR 0016)
+Last updated: 2026-12-11 (branch `feat/leios-w49`, ADR 0016)
 
 This is the operational guide for anyone maintaining Yaci's Linear Leios
 (CIP-0164) support against the **Musashi** prototype testnet: where the wire
@@ -92,7 +92,8 @@ protocol major version 12), N2N handshake version **≥ 15**, mini-protocols
 | ADR 0007 (mini-protocols) + ADR 0010 (serialization) | `188183b` (2026-06-29) | w25/w26 | segmented Dijkstra body, placeholder certs, trailing `[eb_hash, eb_size]` header extension, 4-element votes |
 | ADR 0011 | `93276ab` sync / head `cb1de23` (2026-07-06) | w27 | `block = [header, block_body]` with nested whole transactions, real `leios_certificate`, 12-item header (certified flag + announcement/nil), 3-element votes |
 | w40a re-pin | ledger `d93c6546` | `prototype-2026w40a` | 3-item body `[txs, leios_cert, peras_cert]`, `block_transaction` with `is_valid` |
-| w42 re-pin (**current**) | ledger `9df9f98c`, consensus `840e789b` | **`rc-2026w42`** | renumbered LeiosNotify/LeiosFetch tags, `MsgLeiosBlockTxs = [4, [* #6.24(block_transaction)]]`, witness key 8 (Plutus V4); on `feat/leios-on-next` the ledger part is read by CCL `0.8.0-pre8` |
+| w42 re-pin | ledger `9df9f98c`, consensus `840e789b` | `rc-2026w42` | renumbered LeiosNotify/LeiosFetch tags, `MsgLeiosBlockTxs = [4, [* #6.24(block_transaction)]]`, witness key 8 (Plutus V4); on `feat/leios-on-next` the ledger part is read by CCL `0.8.0-pre8` |
+| w49 re-pin (**current**) | ledger `4c43974d0e`, consensus `9a86feeb`, network `7732e7ec` | **`rc-2026w49`** | Leios header hash = blake2b-256(header_body ‖ KES signature) (CCL `0.8.0-pre9-SNAPSHOT`); N2N V16; on V16 the EB is `#6.24`-wrapped and the tx bitmap uses 8-byte windows; `header_version_info` fields |
 
 ---
 
@@ -139,7 +140,7 @@ non-breaking; a re-pin cycle for breaking):
    certifying), an EB and its transaction list through
    `adr/leios-evidence/leios_fetch_probe.py`, and the db-sync transaction ids
    of a certifying block. Save them under
-   `core/src/test/resources/leios/wXX/` with a README, as `w42/` does.
+   `core/src/test/resources/leios/wXX/` with a README, as `w49/` does.
    Fixtures pin the *actual* wire truth — the CDDL has drifted from the wire
    before.
 5. **Change the code.** Dijkstra-only paths; pre-Dijkstra behaviour must stay

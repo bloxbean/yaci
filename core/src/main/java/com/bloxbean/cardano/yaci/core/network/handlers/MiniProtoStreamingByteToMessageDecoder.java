@@ -1,11 +1,12 @@
 package com.bloxbean.cardano.yaci.core.network.handlers;
 
+import com.bloxbean.cardano.yaci.core.protocol.LocalClose;
 import com.bloxbean.cardano.client.common.cbor.CborSpan;
 import com.bloxbean.cardano.client.exception.CborRuntimeException;
 import com.bloxbean.cardano.yaci.core.protocol.Agent;
 import com.bloxbean.cardano.yaci.core.protocol.Segment;
 import com.bloxbean.cardano.yaci.core.protocol.leios.LeiosProtocolConstants;
-import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.LeiosFetchAgent;
+import com.bloxbean.cardano.yaci.core.protocol.leiosfetch.LeiosFetchSegmentObserver;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.DecoderException;
@@ -29,22 +30,44 @@ public class MiniProtoStreamingByteToMessageDecoder
     private final Set<Integer> registeredProtocols = new HashSet<>();
     private final int maxIncompleteLeiosBytes;
     /** The connection's LeiosFetch agent, told of each LeiosFetch segment received; null on other connections. */
-    private final LeiosFetchAgent leiosFetchAgent;
+    private final LeiosFetchSegmentObserver leiosFetchObserver;
+    /** Told the protocol of each non-empty segment received from a responder; may be null. */
+    private final java.util.function.IntConsumer responderSegments;
+    /**
+     * The responder protocol whose segment payload is still arriving (its mux header read, its payload not all in),
+     * or -1: bytes arriving for it are progress too, so one slow large segment does not look stalled (ADR 0018 D3).
+     */
+    private int arrivingResponderProtocol = -1;
 
     public MiniProtoStreamingByteToMessageDecoder(Agent... agents) {
-        this(MAX_INCOMPLETE_LEIOS_BYTES, agents);
+        this(MAX_INCOMPLETE_LEIOS_BYTES, null, agents);
+    }
+
+    /**
+     * @param responderSegments told the protocol id of each non-empty segment a responder sends, before it completes a
+     *                          message, and of bytes of one still arriving: a stall watchdog sees a large reply
+     *                          arriving, also inside one slow segment (ADR 0018 D3)
+     */
+    public MiniProtoStreamingByteToMessageDecoder(java.util.function.IntConsumer responderSegments, Agent... agents) {
+        this(MAX_INCOMPLETE_LEIOS_BYTES, responderSegments, agents);
     }
 
     MiniProtoStreamingByteToMessageDecoder(int maxIncompleteLeiosBytes, Agent... agents) {
+        this(maxIncompleteLeiosBytes, null, agents);
+    }
+
+    MiniProtoStreamingByteToMessageDecoder(int maxIncompleteLeiosBytes, java.util.function.IntConsumer responderSegments,
+                                           Agent... agents) {
         this.maxIncompleteLeiosBytes = maxIncompleteLeiosBytes;
+        this.responderSegments = responderSegments;
         registeredProtocols.add(0); //handshake
-        LeiosFetchAgent fetchAgent = null;
+        LeiosFetchSegmentObserver observer = null;
         for (Agent agent: agents) {
             registeredProtocols.add(agent.getProtocolId());
-            if (agent instanceof LeiosFetchAgent leiosFetch)
-                fetchAgent = leiosFetch;
+            if (agent instanceof LeiosFetchSegmentObserver segmentObserver)
+                observer = segmentObserver;
         }
-        this.leiosFetchAgent = fetchAgent;
+        this.leiosFetchObserver = observer;
     }
 
     /** A Leios protocol holding this many bytes without a complete CBOR item is malformed. */
@@ -63,8 +86,16 @@ public class MiniProtoStreamingByteToMessageDecoder
                 protocol = protocol + 32768;
             int payloadLen = in.readUnsignedShort();
 
+            if (responder && payloadLen > 0) {
+                boolean firstLook = arrivingResponderProtocol < 0; //a replay of this header reports nothing again
+                arrivingResponderProtocol = protocol; //until the payload is all in (a replay waits for it)
+                int present = internalBuffer().readableBytes();
+                if (firstLook && present > 0 && present < payloadLen)
+                    progress(ctx, protocol); //the first fragment, read with the header
+            }
             byte[] payload = new byte[payloadLen];
             in.readBytes(payload);
+            arrivingResponderProtocol = -1;
 
             if (log.isTraceEnabled()) {
                 log.trace("Receive: Segment protocol >> " + protocol);
@@ -78,9 +109,8 @@ public class MiniProtoStreamingByteToMessageDecoder
             int streamKey = responder ? protocol | 0x8000 : protocol;
             CborFrameStream stream = streams.computeIfAbsent(streamKey, k -> new CborFrameStream(!leios));
             stream.append(payload);
-            if (protocol == LeiosProtocolConstants.LEIOS_FETCH_PROTOCOL_ID && responder && payloadLen > 0
-                    && leiosFetchAgent != null)
-                leiosFetchAgent.segmentReceived(); //progress of a reply that may span many segments
+            if (responder && payloadLen > 0)
+                progress(ctx, protocol); //progress of a reply that may span many segments
             stream.frame(protocol, timestamp, out);
             if (stream.remaining() == 0 && !registeredProtocols.contains(protocol))
                 streams.remove(streamKey); //no agent handles it: keep nothing for it
@@ -91,6 +121,8 @@ public class MiniProtoStreamingByteToMessageDecoder
                         protocol, incomplete);
                 streams.remove(streamKey);
                 in.markReaderIndex();
+                LocalClose.mark(ctx.channel(), "protocol " + protocol + ": no complete CBOR item in " + incomplete
+                        + " bytes"); //this side closes it: not a peer's close
                 ctx.fireExceptionCaught(new DecoderException("Protocol " + protocol + ": " + incomplete
                         + " bytes without a complete CBOR item"));
                 ctx.close();
@@ -100,6 +132,23 @@ public class MiniProtoStreamingByteToMessageDecoder
         } catch (Exception e) {
             log.error("Decoding error", e);
         }
+    }
+
+    /** Bytes arrived while a responder's segment is still incomplete: progress of that protocol, before decoding. */
+    @Override
+    public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+        int arriving = arrivingResponderProtocol;
+        if (arriving >= 0 && msg instanceof io.netty.buffer.ByteBuf bytes && bytes.isReadable())
+            progress(ctx, arriving);
+        super.channelRead(ctx, msg);
+    }
+
+    /** A responder sent bytes of {@code protocol}: its stall clocks see progress. */
+    private void progress(ChannelHandlerContext ctx, int protocol) {
+        if (protocol == LeiosProtocolConstants.LEIOS_FETCH_PROTOCOL_ID && leiosFetchObserver != null)
+            leiosFetchObserver.segmentReceived(ctx.channel());
+        if (responderSegments != null)
+            responderSegments.accept(protocol);
     }
 
     /** The streams held: one per protocol and direction with an agent, or with a message still arriving. */

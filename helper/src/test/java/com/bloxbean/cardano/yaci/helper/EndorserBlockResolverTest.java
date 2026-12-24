@@ -35,11 +35,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * ADR 0016 D3a and D4a against a local fake peer serving the Musashi w42 fixtures: EB {@code f951f865…} (8,534 bytes,
- * 237 transactions), announced by block 10026 at slot 204753.
+ * ADR 0016 D3a and D4a against a local fake peer serving the Musashi w49 fixtures: EB {@code d0a14566…} (8,734 bytes,
+ * 236 transactions), announced by block 31395 at slot 655205.
  */
 class EndorserBlockResolverTest {
-    static final String EB = "f951f865a92d7a26817cce411b9d75b4e6e86315649602808f581e97f80675e5";
+    static final String EB = "d0a14566ac4cb78567d19d8cb1615f080dabadd5d151d98c938701ce4927f672";
 
     private FakeN2NPeer peer;
     private EndorserBlockResolver resolver;
@@ -52,14 +52,14 @@ class EndorserBlockResolverTest {
     @BeforeEach
     void setUp() throws Exception {
         peer = new FakeN2NPeer();
-        peer.blockReply = FakeN2NPeer.fixture("msg-leios-block-f951f865.hex");
-        peer.txsReply = FakeN2NPeer.fixture("msg-leios-block-txs-f951f865.hex");
-        Block announcing = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-10026.hex"));
+        peer.blockReply = FakeN2NPeer.fixture("msg-leios-block-d0a14566.hex");
+        peer.txsReply = FakeN2NPeer.fixture("msg-leios-block-txs-d0a14566.hex");
+        Block announcing = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-31395.hex"));
         announcement = announcing.getHeader().getHeaderBody().getEbAnnouncement();
         point = new LeiosPoint(announcing.getHeader().getHeaderBody().getSlot(), HexUtil.decodeHexString(EB));
         transactions = ((MsgLeiosBlockTxs) LeiosFetchStateBase.deserialize(peer.txsReply)).getTransactions();
-        certifying = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-10027.hex"));
-        resolver = resolver(EndorserBlockResolver.MAX_AGE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS);
+        certifying = BlockSerializer.INSTANCE.deserialize(FakeN2NPeer.fixture("block-31396.hex"));
+        resolver = resolver(EndorserBlockResolver.KEEP_ALIVE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS);
     }
 
     @AfterEach
@@ -69,28 +69,56 @@ class EndorserBlockResolverTest {
     }
 
     @Test
-    void fetchesTheEndorserBlockAndAllItsTransactions() throws Exception {
-        assertThat(announcement.getHash()).isEqualTo(EB);
-        assertThat(point.getSlot()).isEqualTo(204753);
+    void v15SideConnectionNeverSendsLeiosFetch() {
+        peer.acceptVersion = 15;
+        assertThatThrownBy(() -> complete(announcement, deadline(5_000)))
+                .hasMessageContaining("V16").hasMessageContaining("V15");
+        assertThat(peer.received(19)).isEmpty();
+    }
 
-        List<String> fetched = complete(announcement, deadline(5_000));
-
-        assertThat(fetched).containsExactlyElementsOf(FakeN2NPeer.dbSyncIds());
-        //one request for the EB, one for all its transactions
+    @Test
+    void v16UsesByteStringsForEachTransactionWindow() throws Exception {
+        peer.acceptVersion = 16;
+        peer.ebTransactions = transactions;
+        assertThat(complete(announcement, deadline(5_000))).containsExactlyElementsOf(FakeN2NPeer.txIds());
         assertThat(peer.received(19)).extracting(FakeN2NPeer.Received::tag).containsExactly(1, 3);
+        byte[] request = peer.received(19).get(1).payload();
+        //byte for byte the request the w49 relay answered with the fixture (leios/w49/README.md)
+        assertThat(HexUtil.encodeHexString(request)).isEqualTo("8303821a0009ff655820" + EB
+                + "bf0048ffffffffffffffff0148ffffffffffffffff0248ffffffffffffffff0348fffffffffff00000ff");
+    }
+
+    @Test
+    void theResolverReportsTheEndorserBlockTransactionsBytesAsReceivedWithTheCborFlagsOff() throws Exception {
+        cache.put(certifying.getHeader().getHeaderBody().getPrevHash(), point.getSlot(), announcement);
+        CompleteBlockAssembler.Completed completed = resolver.completeCounted(certifying, null, deadline(5_000));
+
+        long received = transactions.stream().mapToLong(tx -> tx.length).sum();
+        assertThat(completed.block().getTransactionBodies()).allMatch(body -> body.getCbor() == null); //flags off
+        assertThat(received).isPositive();
+        assertThat(completed.transactionBytes()).isEqualTo(received);
+    }
+
+    @Test
+    void neitherEndorserBlockSourceKeepsACompletedBlock() {
+        for (Class<?> source : List.of(EndorserBlockResolver.class, PooledEndorserBlockSource.class)) {
+            assertThat(java.util.Arrays.stream(source.getDeclaredFields()).map(java.lang.reflect.Field::getType))
+                    .as(source.getSimpleName() + " has no field that could hold a block")
+                    .doesNotContain(Block.class, CompleteBlockAssembler.Completed.class, Object.class);
+        }
     }
 
     @Test
     void transactionsAreRequestedInBatchesARelayEnforcingTheLimitAccepts() throws Exception {
-        long limit = 20_000; //the fixture's 237 transactions need several batches
+        long limit = 20_000; //the fixture's 236 transactions need several batches
         peer.ebTransactions = transactions;
         peer.txsRequestLimit = limit;
         resolver.close();
-        resolver = resolver(EndorserBlockResolver.MAX_AGE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS, limit);
+        resolver = resolver(EndorserBlockResolver.KEEP_ALIVE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS, limit);
 
         List<String> fetched = complete(announcement, deadline(10_000));
 
-        assertThat(fetched).containsExactlyElementsOf(FakeN2NPeer.dbSyncIds()); //all, in EB order
+        assertThat(fetched).containsExactlyElementsOf(FakeN2NPeer.txIds()); //all, in EB order
         long total = transactions.stream().mapToLong(tx -> tx.length).sum();
         assertThat(peer.txsRequestBytes).hasSizeGreaterThan(1).allMatch(bytes -> bytes <= limit);
         assertThat(peer.txsRequestBytes.stream().mapToLong(Long::longValue).sum()).isEqualTo(total);
@@ -115,7 +143,7 @@ class EndorserBlockResolverTest {
         resolver.close();
         cache = new EbAnnouncementCache();
         resolver = new EndorserBlockResolver(() -> new PeerAddress("127.0.0.1", peer.port()), () -> FakeN2NPeer.MAGIC,
-                cache, null, EndorserBlockResolver.MAX_AGE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS, 1_000,
+                cache, null, EndorserBlockResolver.KEEP_ALIVE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS, 1_000,
                 20_000);
 
         long start = System.nanoTime();
@@ -135,7 +163,7 @@ class EndorserBlockResolverTest {
         served.set(200, wrong);
         peer.ebTransactions = served;
         resolver.close();
-        resolver = resolver(EndorserBlockResolver.MAX_AGE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS, 20_000);
+        resolver = resolver(EndorserBlockResolver.KEEP_ALIVE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS, 20_000);
 
         assertThatThrownBy(() -> complete(announcement, deadline(10_000)))
                 .hasMessageContaining("transaction 200 does not match");
@@ -165,7 +193,7 @@ class EndorserBlockResolverTest {
         byte[] references = references(entry(new byte[32], 600));
         peer.blockReply = new MsgLeiosBlock(LeiosRawCbor.of(references)).serialize();
         resolver.close();
-        resolver = resolver(EndorserBlockResolver.MAX_AGE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS, 500);
+        resolver = resolver(EndorserBlockResolver.KEEP_ALIVE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS, 500);
 
         assertThatThrownBy(() -> complete(announce(references), deadline(5_000)))
                 .hasMessageContaining("above the 500-byte request ceiling");
@@ -176,8 +204,8 @@ class EndorserBlockResolverTest {
     void aRangeBitmapSpansWindows() {
         assertThat(EndorserBlockResolver.range(62, 66).getWindows())
                 .containsExactly(java.util.Map.entry(0, 0b11L), java.util.Map.entry(1, 0b11L << 62));
-        assertThat(EndorserBlockResolver.range(0, 237)).isEqualTo(
-                com.bloxbean.cardano.yaci.core.protocol.leios.LeiosTxBitmap.firstN(237));
+        assertThat(EndorserBlockResolver.range(0, 236)).isEqualTo(
+                com.bloxbean.cardano.yaci.core.protocol.leios.LeiosTxBitmap.firstN(236));
     }
 
     @Test
@@ -189,7 +217,7 @@ class EndorserBlockResolverTest {
             resolver.close();
             cache = new EbAnnouncementCache();
             resolver = new EndorserBlockResolver(main::get, () -> FakeN2NPeer.MAGIC, cache, null,
-                    EndorserBlockResolver.MAX_AGE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS,
+                    EndorserBlockResolver.KEEP_ALIVE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS,
                     EndorserBlockResolver.STALL_MILLIS, EndorserBlockResolver.MAX_TXS_REQUEST_BYTES);
 
             complete(announcement, deadline(5_000));
@@ -265,7 +293,7 @@ class EndorserBlockResolverTest {
     void aReplyThatDoesNotComeWithinTheCapFailsTheAttemptAndTheNextUsesAFreshConnection() throws Exception {
         resolver.close();
         resolver = new EndorserBlockResolver("127.0.0.1", peer.port(), () -> FakeN2NPeer.MAGIC, cache, null,
-                EndorserBlockResolver.MAX_AGE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS, 500);
+                EndorserBlockResolver.KEEP_ALIVE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS, 500);
         peer.silentLeiosFetchConnections = 1;
 
         long start = System.nanoTime();
@@ -273,7 +301,7 @@ class EndorserBlockResolverTest {
                 .isInstanceOf(TimeoutException.class).hasMessageContaining("within 500 ms");
         assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isLessThan(5_000);
 
-        assertThat(complete(announcement, deadline(60_000))).hasSize(237);
+        assertThat(complete(announcement, deadline(60_000))).hasSize(236);
         assertThat(peer.connections.get()).isEqualTo(2);
     }
 
@@ -281,12 +309,12 @@ class EndorserBlockResolverTest {
     void aReplyThatKeepsArrivingMayTakeLongerThanTheStallLimit() throws Exception {
         resolver.close();
         resolver = new EndorserBlockResolver("127.0.0.1", peer.port(), () -> FakeN2NPeer.MAGIC, cache, null,
-                EndorserBlockResolver.MAX_AGE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS, 1_000);
+                EndorserBlockResolver.KEEP_ALIVE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS, 1_000);
         peer.leiosFetchSegmentBytes = 6_000; //the transactions reply: 10 segments, 200 ms apart
         peer.leiosFetchSegmentDelayMillis = 200;
 
         long start = System.nanoTime();
-        assertThat(complete(announcement, deadline(30_000))).hasSize(237);
+        assertThat(complete(announcement, deadline(30_000))).hasSize(236);
         assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isGreaterThan(1_500); //> the limit
         assertThat(peer.connections.get()).isEqualTo(1);
     }
@@ -295,7 +323,7 @@ class EndorserBlockResolverTest {
     void aReplyThatStopsArrivingFailsAtTheStallLimit() throws Exception {
         resolver.close();
         resolver = new EndorserBlockResolver("127.0.0.1", peer.port(), () -> FakeN2NPeer.MAGIC, cache, null,
-                EndorserBlockResolver.MAX_AGE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS, 1_000);
+                EndorserBlockResolver.KEEP_ALIVE_MILLIS, EndorserBlockResolver.MAX_IDLE_MILLIS, 1_000);
         peer.leiosFetchSegmentBytes = 6_000;
         peer.leiosFetchSegmentDelayMillis = 100;
         peer.leiosFetchTxsSegmentsThenSilent = 3;
@@ -345,17 +373,17 @@ class EndorserBlockResolverTest {
     @Test
     void aTransactionThatDoesNotMatchItsEntryIsRejected() throws Exception {
         List<byte[]> tampered = new ArrayList<>(transactions);
-        byte[] last = tampered.get(236).clone();
+        byte[] last = tampered.get(235).clone();
         last[last.length - 2] ^= 1;
-        tampered.set(236, last);
+        tampered.set(235, last);
         peer.txsReply = txsMessage(tampered);
 
         assertThatThrownBy(() -> complete(announcement, deadline(5_000)))
-                .hasMessageContaining("transaction 236");
+                .hasMessageContaining("transaction 235");
 
-        peer.txsReply = txsMessage(transactions.subList(0, 236));
+        peer.txsReply = txsMessage(transactions.subList(0, 235));
         assertThatThrownBy(() -> complete(announcement, deadline(5_000)))
-                .hasMessageContaining("Expected 237");
+                .hasMessageContaining("Expected 236");
     }
 
     @Test
@@ -370,7 +398,7 @@ class EndorserBlockResolverTest {
 
     @Test
     void aVersionThatWasNotOfferedOrBeforeV15OrAWrongMagicIsRejected() {
-        peer.acceptVersion = 16;
+        peer.acceptVersion = 17;
         assertThatThrownBy(() -> complete(announcement, deadline(5_000)))
                 .hasMessageContaining("not offered");
 
@@ -430,7 +458,7 @@ class EndorserBlockResolverTest {
                 .isInstanceOf(TimeoutException.class);
 
         peer.fetch = FakeN2NPeer.Fetch.ANSWER;
-        assertThat(complete(announcement, deadline(5_000))).hasSize(237);
+        assertThat(complete(announcement, deadline(5_000))).hasSize(236);
 
         List<FakeN2NPeer.Received> requests = peer.received(19).stream().filter(r -> r.tag() == 1).toList();
         assertThat(requests).hasSize(2);
@@ -446,7 +474,7 @@ class EndorserBlockResolverTest {
         assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isLessThan(5_000);
 
         peer.fetch = FakeN2NPeer.Fetch.ANSWER;
-        assertThat(complete(announcement, deadline(5_000))).hasSize(237);
+        assertThat(complete(announcement, deadline(5_000))).hasSize(236);
     }
 
     @Test
@@ -458,7 +486,7 @@ class EndorserBlockResolverTest {
         waitUntil(() -> first.get() != null, 1_000);
 
         peer.fetch = FakeN2NPeer.Fetch.ANSWER;
-        assertThat(complete(announcement, deadline(5_000))).hasSize(237);
+        assertThat(complete(announcement, deadline(5_000))).hasSize(236);
         EndorserBlockResolver.Side second = resolver.currentSide();
         assertThat(second).isNotSameAs(first.get());
 
@@ -468,17 +496,138 @@ class EndorserBlockResolverTest {
 
         assertThat(resolver.currentSide()).isSameAs(second);
         assertThat(second.closed).isNotDone();
-        assertThat(complete(announcement, deadline(5_000))).hasSize(237);
+        assertThat(complete(announcement, deadline(5_000))).hasSize(236);
+        assertThat(peer.connections.get()).isEqualTo(2);
+    }
+
+    // ADR 0017 D2: the side connection is kept alive and reused for the whole start
+
+    private long keepAlivesReceived() {
+        return peer.received.stream().filter(m -> m.protocol() == 8 && m.tag() == 0).count();
+    }
+
+    @Test
+    void aKeptAliveSideConnectionIsReusedPastTheOldAgeLimit() throws Exception {
+        resolver.close();
+        resolver = resolver(200, 600_000);
+        complete(announcement, deadline(5_000));
+        Thread.sleep(1_500); //ADR 0016 replaced a side connection this old (with its limits scaled down)
+        complete(announcement, deadline(5_000));
+
+        assertThat(peer.connections.get()).isEqualTo(1);
+        assertThat(keepAlivesReceived()).isGreaterThanOrEqualTo(3); //each answered before the next (I2)
+    }
+
+    @Test
+    void anUnansweredKeepAliveClosesTheSideConnectionAndTheNextFetchOpensANewOne() throws Exception {
+        resolver.close();
+        resolver = resolver(200, 600_000);
+        peer.silentKeepAlive = true;
+        complete(announcement, deadline(5_000));
+        EndorserBlockResolver.Side side = resolver.currentSide();
+
+        waitUntil(() -> side.closed.isDone(), 5_000);
+        assertThat(side.closed).isCompletedExceptionally();
+        assertThat(keepAlivesReceived()).isEqualTo(1); //at most one in flight (I2)
+
+        peer.silentKeepAlive = false;
+        assertThat(complete(announcement, deadline(5_000))).hasSize(236);
         assertThat(peer.connections.get()).isEqualTo(2);
     }
 
     @Test
-    void theSideConnectionIsReplacedWhenOld() throws Exception {
+    void aClosedSideConnectionSendsNoKeepAlive() throws Exception {
         resolver.close();
-        resolver = resolver(1_000, 600_000);
+        resolver = resolver(200, 600_000);
         complete(announcement, deadline(5_000));
-        Thread.sleep(1_500);
+        resolver.close();
+        long sent = keepAlivesReceived();
+
+        Thread.sleep(1_000);
+
+        assertThat(keepAlivesReceived()).isEqualTo(sent); //I3
+    }
+
+    @Test
+    void retiringAnOldSideConnectionDoesNotDetachItsReplacement() throws Exception {
         complete(announcement, deadline(5_000));
+        EndorserBlockResolver.Side first = resolver.currentSide();
+        resolver.close();
+        complete(announcement, deadline(5_000));
+        EndorserBlockResolver.Side second = resolver.currentSide();
+
+        resolver.retire(first, new IllegalStateException("a late close of the old connection")); //I4
+
+        assertThat(resolver.currentSide()).isSameAs(second);
+        assertThat(second.closed).isNotDone();
+    }
+
+    @Test
+    void aKeepAliveTickHeldAcrossCloseAndReplacementSendsNothingAndLeavesTheReplacement() throws Exception {
+        resolver.close();
+        resolver = resolver(200, 600_000);
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean held = new java.util.concurrent.atomic.AtomicBoolean();
+        resolver.beforeKeepAliveTick = () -> {
+            if (held.compareAndSet(false, true)) { //hold the first tick only: the old connection's
+                entered.countDown();
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        complete(announcement, deadline(5_000));
+        EndorserBlockResolver.Side first = resolver.currentSide();
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        long sentByFirst = keepAlivesReceivedOn(1);
+
+        resolver.close(); //the held tick has passed no check yet
+        complete(announcement, deadline(5_000));
+        EndorserBlockResolver.Side second = resolver.currentSide();
+        release.countDown();
+        Thread.sleep(600); //the held tick runs, then the replacement's ticks
+
+        assertThat(first.closed).isDone();
+        assertThat(keepAlivesReceivedOn(1)).isEqualTo(sentByFirst); //I3: the old connection wrote nothing more
+        assertThat(resolver.currentSide()).isSameAs(second); //I4
+        assertThat(second.closed).isNotDone();
+    }
+
+    @Test
+    void aKeepAliveTickThatThrowsClosesTheSideConnection() throws Exception {
+        resolver.close();
+        resolver = resolver(200, 600_000);
+        complete(announcement, deadline(5_000));
+        EndorserBlockResolver.Side side = resolver.currentSide();
+        resolver.beforeKeepAliveTick = () -> {
+            throw new IllegalStateException("a bug in the tick");
+        };
+
+        waitUntil(() -> side.closed.isDone(), 5_000);
+
+        assertThat(side.closed).isCompletedExceptionally();
+        assertThat(resolver.currentSide()).isNull();
+    }
+
+    private long keepAlivesReceivedOn(int connection) {
+        return peer.received.stream()
+                .filter(m -> m.connection() == connection && m.protocol() == 8 && m.tag() == 0).count();
+    }
+
+    @Test
+    void anIdleSideConnectionClosesItself() throws Exception {
+        resolver.close();
+        resolver = resolver(200, 1_000);
+        complete(announcement, deadline(5_000));
+        EndorserBlockResolver.Side side = resolver.currentSide();
+
+        waitUntil(() -> side.closed.isDone(), 5_000);
+
+        waitUntil(() -> peer.openConnections.get() == 0, 5_000);
+        assertThat(complete(announcement, deadline(5_000))).hasSize(236);
         assertThat(peer.connections.get()).isEqualTo(2);
     }
 
@@ -513,17 +662,17 @@ class EndorserBlockResolverTest {
             assertThat(group.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
     }
 
-    private EndorserBlockResolver resolver(long maxAgeMillis, long maxIdleMillis) {
-        return resolver(maxAgeMillis, maxIdleMillis, EndorserBlockResolver.MAX_TXS_REQUEST_BYTES);
+    private EndorserBlockResolver resolver(long keepAliveMillis, long maxIdleMillis) {
+        return resolver(keepAliveMillis, maxIdleMillis, EndorserBlockResolver.MAX_TXS_REQUEST_BYTES);
     }
 
-    private EndorserBlockResolver resolver(long maxAgeMillis, long maxIdleMillis, long maxTxsRequestBytes) {
+    private EndorserBlockResolver resolver(long keepAliveMillis, long maxIdleMillis, long maxTxsRequestBytes) {
         cache = new EbAnnouncementCache();
         return new EndorserBlockResolver(() -> new PeerAddress("127.0.0.1", peer.port()), () -> FakeN2NPeer.MAGIC,
                 cache, new ParentBlockLookup("127.0.0.1", peer.port(),
                         com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant
                                 .v4AndAbove(FakeN2NPeer.MAGIC)),
-                maxAgeMillis, maxIdleMillis, EndorserBlockResolver.STALL_MILLIS, maxTxsRequestBytes);
+                keepAliveMillis, maxIdleMillis, EndorserBlockResolver.STALL_MILLIS, maxTxsRequestBytes);
     }
 
     private static List<RawEbReferences.Entry> sizes(long... sizes) {
@@ -533,7 +682,7 @@ class EndorserBlockResolverTest {
         return entries;
     }
 
-    /** Completes block 10027, whose parent announced {@code announced} at the parent's slot: the tx ids. */
+    /** Completes block 31396, whose parent announced {@code announced} at the parent's slot: the tx ids. */
     private List<String> complete(EbAnnouncement announced, AttemptDeadline deadline) throws Exception {
         return completeBlock(announced, deadline).getTransactionBodies().stream()
                 .map(com.bloxbean.cardano.yaci.core.model.TransactionBody::getTxHash).toList();
