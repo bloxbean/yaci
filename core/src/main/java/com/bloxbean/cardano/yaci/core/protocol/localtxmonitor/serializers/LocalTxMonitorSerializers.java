@@ -44,6 +44,12 @@ public class LocalTxMonitorSerializers {
         INSTANCE;
 
         @Override
+        public MsgDone deserializeDI(DataItem di) {
+            checkMsgType(di, 0);
+            return new MsgDone();
+        }
+
+        @Override
         public byte[] serialize(MsgDone object) {
             Array array = new Array();
             array.add(new UnsignedInteger(0));
@@ -58,6 +64,13 @@ public class LocalTxMonitorSerializers {
 
     public enum MsgAcquireSerializer implements Serializer<MsgAcquire> {
         INSTANCE;
+
+        /** Server side. The wire has one shape for Acquire and AwaitAcquire; the state tells them apart. */
+        @Override
+        public MsgAcquire deserializeDI(DataItem di) {
+            checkMsgType(di, 1);
+            return new MsgAcquire();
+        }
 
         @Override
         public byte[] serialize(MsgAcquire object) {
@@ -114,6 +127,12 @@ public class LocalTxMonitorSerializers {
         INSTANCE;
 
         @Override
+        public MsgRelease deserializeDI(DataItem di) {
+            checkMsgType(di, 3);
+            return new MsgRelease();
+        }
+
+        @Override
         public byte[] serialize(MsgRelease object) {
             Array array = new Array();
             array.add(new UnsignedInteger(3));
@@ -130,6 +149,12 @@ public class LocalTxMonitorSerializers {
         INSTANCE;
 
         @Override
+        public MsgNextTx deserializeDI(DataItem di) {
+            checkMsgType(di, 5);
+            return new MsgNextTx();
+        }
+
+        @Override
         public byte[] serialize(MsgNextTx object) {
             Array array = new Array();
             array.add(new UnsignedInteger(5));
@@ -144,6 +169,26 @@ public class LocalTxMonitorSerializers {
 
     public enum MsgReplyNextTxSerializer implements Serializer<MsgReplyNextTx> {
         INSTANCE;
+
+        /**
+         * Server side: {@code [6]} when there is no transaction, else {@code [6, [eraIndex, tag24(bstr tx)]]}. The
+         * transaction bytes are copied in as they are, never decoded and re-encoded.
+         */
+        @Override
+        public byte[] serialize(MsgReplyNextTx msg) {
+            if (msg.getTransaction() == null)
+                return new byte[]{(byte) 0x81, 0x06};
+
+            ByteString tx = new ByteString(msg.getTransaction());
+            tx.setTag(24);
+            Array wrapped = new Array();
+            wrapped.add(new UnsignedInteger(msg.getEra()));
+            wrapped.add(tx);
+            Array array = new Array();
+            array.add(new UnsignedInteger(6));
+            array.add(wrapped);
+            return CborSerializationUtil.serialize(array);
+        }
 
         @Override
         public MsgReplyNextTx deserializeDI(DataItem di) {
@@ -165,6 +210,30 @@ public class LocalTxMonitorSerializers {
     public enum MsgHasTxSerializer implements Serializer<MsgHasTx> {
         INSTANCE;
 
+        /**
+         * Server side: {@code [7, txId]}, where the id is either the bare 32-byte string (as Yaci's client sends it) or
+         * the hard-fork-combinator form {@code [eraIndex, txId]}; the era index is dropped, because a transaction id
+         * is the same in every era (the recording of cardano-node 11.0.1 against Ogmios shows the era-tagged form).
+         * An id that is not 32 bytes does not decode.
+         */
+        @Override
+        public MsgHasTx deserializeDI(DataItem di) {
+            List<DataItem> items = checkMsgType(di, 7);
+            if (items.size() != 2)
+                throw new IllegalStateException("Invalid length. Expected : 2 Found: " + items.size());
+            DataItem id = items.get(1);
+            if (id instanceof Array era) {
+                List<DataItem> eraItems = era.getDataItems();
+                if (eraItems.size() != 2)
+                    throw new IllegalStateException("Invalid era-tagged tx id length: " + eraItems.size());
+                id = eraItems.get(1);
+            }
+            byte[] txId = ((ByteString) id).getBytes();
+            if (txId.length != 32) // the node's codec rejects it too, which ends the connection
+                throw new IllegalStateException("Invalid tx id length. Expected : 32 Found: " + txId.length);
+            return new MsgHasTx(HexUtil.encodeHexString(txId));
+        }
+
         @Override
         public byte[] serialize(MsgHasTx msgHasTx) {
             Array array = new Array();
@@ -182,6 +251,14 @@ public class LocalTxMonitorSerializers {
 
     public enum MsgReplyHasTxSerializer implements Serializer<MsgReplyHasTx> {
         INSTANCE;
+
+        @Override
+        public byte[] serialize(MsgReplyHasTx msg) {
+            Array array = new Array();
+            array.add(new UnsignedInteger(8));
+            array.add(msg.hasTx() ? SimpleValue.TRUE : SimpleValue.FALSE);
+            return CborSerializationUtil.serialize(array);
+        }
 
         @Override
         public MsgReplyHasTx deserializeDI(DataItem di) {
@@ -205,6 +282,12 @@ public class LocalTxMonitorSerializers {
         INSTANCE;
 
         @Override
+        public MsgGetSizes deserializeDI(DataItem di) {
+            checkMsgType(di, 9);
+            return new MsgGetSizes();
+        }
+
+        @Override
         public byte[] serialize(MsgGetSizes msgGetSizes) {
             Array array = new Array();
             array.add(new UnsignedInteger(9));
@@ -219,6 +302,19 @@ public class LocalTxMonitorSerializers {
 
     public enum MsgReplyGetSizesSerializer implements Serializer<MsgReplyGetSizes> {
         INSTANCE;
+
+        /** Server side: {@code [10, [capacity, size, count]]}; the three are word32, so the ints are read as unsigned. */
+        @Override
+        public byte[] serialize(MsgReplyGetSizes msg) {
+            Array sizes = new Array();
+            sizes.add(new UnsignedInteger(Integer.toUnsignedLong(msg.getCapacityInBytes())));
+            sizes.add(new UnsignedInteger(Integer.toUnsignedLong(msg.getSizeInBytes())));
+            sizes.add(new UnsignedInteger(Integer.toUnsignedLong(msg.getNumberOfTxs())));
+            Array array = new Array();
+            array.add(new UnsignedInteger(10));
+            array.add(sizes);
+            return CborSerializationUtil.serialize(array);
+        }
 
         @Override
         public MsgReplyGetSizes deserializeDI(DataItem di) {

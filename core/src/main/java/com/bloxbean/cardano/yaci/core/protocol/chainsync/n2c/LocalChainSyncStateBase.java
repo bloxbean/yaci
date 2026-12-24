@@ -20,12 +20,16 @@ public interface LocalChainSyncStateBase extends State {
             Array array = (Array) CborSerializationUtil.deserializeOne(bytes);
             int id = ((UnsignedInteger) array.getDataItems().get(0)).getValue().intValue();
             switch (id) {
+                case 0:
+                    return RequestNextSerializer.INSTANCE.deserialize(bytes);
                 case 1:
                     return new AwaitReply();
                 case 2:
                     return LocalRollForwardSerializer.INSTANCE.deserialize(bytes);
                 case 3:
                     return RollbackwardSerializer.INSTANCE.deserialize(bytes);
+                case 4:
+                    return FindIntersectSerializer.INSTANCE.deserialize(bytes);
                 case 5:
                     return IntersectFoundSerializer.INSTANCE.deserialize(bytes);
                 case 6:

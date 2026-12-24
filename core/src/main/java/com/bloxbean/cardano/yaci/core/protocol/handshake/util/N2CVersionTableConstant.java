@@ -84,4 +84,15 @@ public class N2CVersionTableConstant {
 
         return new VersionTable(versionTableMap);
     }
+
+    /**
+     * Version table for N2C V17 to V23 (what a current Ogmios proposes), all with {@code query=false}.
+     */
+    public static VersionTable v17ToV23(long networkMagic) {
+        Map<Long, VersionData> versionTableMap = new HashMap<>();
+        for (long version = PROTOCOL_V17; version <= PROTOCOL_V23; version++) {
+            versionTableMap.put(version, new N2CVersionData(networkMagic, false));
+        }
+        return new VersionTable(versionTableMap);
+    }
 }

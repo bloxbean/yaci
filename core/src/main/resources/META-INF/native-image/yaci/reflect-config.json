@@ -102,7 +102,15 @@
     "name":"io.netty.channel.DefaultFileRegion"
   },
   {
+    "name":"io.netty.channel.epoll.EpollServerDomainSocketChannel",
+    "methods":[{"name":"<init>","parameterTypes":[] }]
+  },
+  {
     "name":"io.netty.channel.kqueue.KQueueDomainSocketChannel",
+    "methods":[{"name":"<init>","parameterTypes":[] }]
+  },
+  {
+    "name":"io.netty.channel.kqueue.KQueueServerDomainSocketChannel",
     "methods":[{"name":"<init>","parameterTypes":[] }]
   },
   {

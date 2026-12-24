@@ -23,5 +23,9 @@ public enum MsgResultSerializer implements Serializer<MsgResult> {
         return new MsgResult(CborSerializationUtil.serialize(di, false));
     }
 
-    //TODO -- serialize() is not required now as it's used in server
+    /** The message bytes as held ({@link MsgResult#of(byte[])} builds them), so a result is never re-encoded. */
+    @Override
+    public byte[] serialize(MsgResult msgResult) {
+        return msgResult.getResult();
+    }
 }

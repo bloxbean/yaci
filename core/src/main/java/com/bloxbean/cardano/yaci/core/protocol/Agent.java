@@ -5,10 +5,13 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelPromise;
 import lombok.extern.slf4j.Slf4j;
 
+import java.io.IOException;
+import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 @Slf4j
 public abstract class Agent<T extends AgentListener> {
@@ -184,8 +187,13 @@ public abstract class Agent<T extends AgentListener> {
                     }
                     log.debug("Segment {}/{} sent successfully", segmentIndex + 1, totalSegments);
                 } else {
-                    log.error("Failed to send segment {}/{} for protocol {}, closing the connection",
-                            segmentIndex + 1, totalSegments, getProtocolId(), future.cause());
+                    if (peerGone(ch, future.cause())) {
+                        log.debug("Failed to send segment {}/{} for protocol {}: the peer has gone ({})",
+                                segmentIndex + 1, totalSegments, getProtocolId(), String.valueOf(future.cause()));
+                    } else {
+                        log.error("Failed to send segment {}/{} for protocol {}, closing the connection",
+                                segmentIndex + 1, totalSegments, getProtocolId(), future.cause());
+                    }
                     // the peer and this agent no longer agree on the protocol state; closing it lets the session's
                     // disconnect handling fail whatever waits on this message
                     LocalClose.mark(ch, "a write of protocol " + getProtocolId() + " failed");
@@ -195,6 +203,18 @@ public abstract class Agent<T extends AgentListener> {
             promises.add(promise);
         }
         return promises;
+    }
+
+    /** Whether a write failed only because the peer closed the connection, which is routine rather than an error. */
+    private static boolean peerGone(Channel ch, Throwable cause) {
+        if (!ch.isActive() || cause instanceof ClosedChannelException) {
+            return true;
+        }
+        if (cause instanceof IOException) {
+            String message = String.valueOf(cause.getMessage()).toLowerCase(Locale.ROOT);
+            return message.contains("broken pipe") || message.contains("connection reset");
+        }
+        return false;
     }
 
     private int calculateElapsedTime() {

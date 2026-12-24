@@ -178,27 +178,34 @@ public class HandshakeSerializers {
                 }
                 return new AcceptVersion(versionNumber, decodeAppOnlyVersionData(versionDataDI));
             }
-            if (versionDataDI.getMajorType() == MajorType.ARRAY) { //N2N
-                Array versionDataArr = (Array) dataItems.get(2);
-                long networkMagic = ((UnsignedInteger) versionDataArr.getDataItems().get(0)).getValue().longValueExact();
-                DataItem initiatorAndResponderDiffusionModeDI = versionDataArr.getDataItems().get(1);
-                boolean iardm = initiatorAndResponderDiffusionModeDI == SimpleValue.TRUE ? true : false;
-
-                // Check if this is protocol v11+ with peer sharing and query support
-                if (versionNumber >= N2NVersionTableConstant.PROTOCOL_V11 && versionDataArr.getDataItems().size() == 4) {
-                    int peerSharing = ((UnsignedInteger) versionDataArr.getDataItems().get(2)).getValue().intValue();
-                    Boolean query = versionDataArr.getDataItems().get(3) == SimpleValue.TRUE ? Boolean.TRUE : Boolean.FALSE;
-                    
-                    return new AcceptVersion(versionNumber, new N2NVersionData(networkMagic, iardm, peerSharing, query));
-                } else {
-                    return new AcceptVersion(versionNumber, new N2NVersionData(networkMagic, iardm));
-                }
+            if (versionDataDI.getMajorType() == MajorType.ARRAY && versionNumber > 32000) { //N2C, V15+
+                List<DataItem> n2cItems = ((Array) versionDataDI).getDataItems();
+                long networkMagic = ((UnsignedInteger) n2cItems.get(0)).getValue().longValueExact();
+                boolean query = n2cItems.get(1) == SimpleValue.TRUE;
+                return new AcceptVersion(versionNumber, new N2CVersionData(networkMagic, query));
+            } else if (versionDataDI.getMajorType() == MajorType.ARRAY) { //N2N
+                return new AcceptVersion(versionNumber, decodeN2NAcceptedVersionData(versionNumber, (Array) dataItems.get(2)));
             } else if (versionDataDI.getMajorType() == MajorType.UNSIGNED_INTEGER) { //N2C
                 UnsignedInteger networkMagic = (UnsignedInteger) dataItems.get(2); //versiondata == networkmagic
 
                 return new AcceptVersion(versionNumber, new OldN2CVersionData(networkMagic.getValue().longValue()));
             } else
                 throw new CborRuntimeException("Parsing error. Invalid dataitem type : " + versionDataDI);
+        }
+
+        private static N2NVersionData decodeN2NAcceptedVersionData(long versionNumber, Array versionDataArr) {
+            long networkMagic = ((UnsignedInteger) versionDataArr.getDataItems().get(0)).getValue().longValueExact();
+            DataItem initiatorAndResponderDiffusionModeDI = versionDataArr.getDataItems().get(1);
+            boolean iardm = initiatorAndResponderDiffusionModeDI == SimpleValue.TRUE;
+
+            // Check if this is protocol v11+ with peer sharing and query support
+            if (versionNumber >= N2NVersionTableConstant.PROTOCOL_V11 && versionDataArr.getDataItems().size() == 4) {
+                int peerSharing = ((UnsignedInteger) versionDataArr.getDataItems().get(2)).getValue().intValue();
+                Boolean query = versionDataArr.getDataItems().get(3) == SimpleValue.TRUE ? Boolean.TRUE : Boolean.FALSE;
+
+                return new N2NVersionData(networkMagic, iardm, peerSharing, query);
+            }
+            return new N2NVersionData(networkMagic, iardm);
         }
 
         @Override
@@ -211,17 +218,23 @@ public class HandshakeSerializers {
             //version number
             array.add(new UnsignedInteger(acceptVersion.getVersionNumber()));
 
-            Array versionData = new Array();
-            versionData.add(new UnsignedInteger(acceptVersion.getVersionData().getNetworkMagic()));
+            VersionData acceptedData = acceptVersion.getVersionData();
+            if (acceptedData instanceof OldN2CVersionData) {
+                //N2C before V15: the version data is the network magic alone
+                array.add(new UnsignedInteger(acceptedData.getNetworkMagic()));
+                return array;
+            }
 
-            //N2N version data
-            if (acceptVersion.getVersionData() instanceof N2NVersionData) {
-                var n2nVersionData = (N2NVersionData) acceptVersion.getVersionData();
+            Array versionData = new Array();
+            versionData.add(new UnsignedInteger(acceptedData.getNetworkMagic()));
+
+            if (acceptedData instanceof N2NVersionData n2nVersionData) {
                 versionData.add(n2nVersionData.getInitiatorOnlyDiffusionMode()? SimpleValue.TRUE: SimpleValue.FALSE);
                 versionData.add(new UnsignedInteger(n2nVersionData.getPeerSharing()));
                 versionData.add(n2nVersionData.getQuery() ? SimpleValue.TRUE: SimpleValue.FALSE);
+            } else if (acceptedData instanceof N2CVersionData n2cVersionData) {
+                versionData.add(n2cVersionData.isQuery() ? SimpleValue.TRUE : SimpleValue.FALSE);
             }
-            //TODO N2C
 
             array.add(versionData);
 
@@ -347,6 +360,21 @@ public class HandshakeSerializers {
             array.add(new UnicodeString(reasonRefused.getStr()));
 
             return array;
+        }
+    }
+
+    public enum MsgQueryReplySerializer implements Serializer<MsgQueryReply> {
+        INSTANCE;
+
+        @Override
+        public DataItem serializeDI(MsgQueryReply queryReply) {
+            return new Array().add(new UnsignedInteger(3))
+                    .add(VersionTableSerializer.INSTANCE.serializeDI(queryReply.getVersionTable()));
+        }
+
+        @Override
+        public MsgQueryReply deserializeDI(DataItem di) {
+            return new MsgQueryReply(VersionTableSerializer.INSTANCE.deserializeDI(checkMsgType(di, 3).get(1)));
         }
     }
 

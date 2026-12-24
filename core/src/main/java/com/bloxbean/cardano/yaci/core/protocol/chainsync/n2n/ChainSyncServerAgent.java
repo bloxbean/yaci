@@ -31,7 +31,7 @@ public class ChainSyncServerAgent extends Agent<ChainSyncAgentListener> {
 
     // Points kept per connection: a fork point plus 2160 blocks after it, so a rollback of up to k = 2160 (mainnet,
     // preprod; smaller elsewhere) finds its target. A deeper rollback finds none and closes the connection.
-    private static final int MAX_CLIENT_CHAIN_POINTS = 2161;
+    public static final int MAX_CLIENT_CHAIN_POINTS = 2161;
 
     private final ChainState chainState;
     // Points on the client's chain, oldest first: those from FindIntersect, then each block sent. Guarded by this.
