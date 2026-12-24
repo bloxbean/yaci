@@ -11,9 +11,11 @@ import com.bloxbean.cardano.yaci.core.protocol.localstate.queries.SystemStartQue
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.DefaultChannelPromise;
+import io.netty.channel.DefaultEventLoop;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.concurrent.ImmediateEventExecutor;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -30,6 +32,13 @@ import static org.mockito.Mockito.*;
 
 @Timeout(15)
 class NodeClientShutdownNotificationTest {
+    private final DefaultEventLoop loop = new DefaultEventLoop();
+
+    @AfterEach
+    void closeLoop() {
+        loop.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+    }
+
     private final SocketAddress peer = new InetSocketAddress("127.0.0.1", 3001);
     private final LocalStateQueryAgent agent = new LocalStateQueryAgent() {
         // Both operations stay pending until the session reports a disconnect.
@@ -47,8 +56,12 @@ class NodeClientShutdownNotificationTest {
         when(bootstrap.connect(peer)).thenReturn(success(oldChannel), success(newChannel));
         var node = node();
         AtomicInteger disconnects = new AtomicInteger();
+        var onLoop = new AtomicBoolean();
         agent.addListener(new LocalStateQueryListener() {
-            @Override public void onDisconnect() { disconnects.incrementAndGet(); }
+            @Override public void onDisconnect() {
+                onLoop.set(loop.inEventLoop());
+                disconnects.incrementAndGet();
+            }
         });
         try {
             node.start();
@@ -64,6 +77,7 @@ class NodeClientShutdownNotificationTest {
             assertTrue(query.isCompletedExceptionally(), "query waiter must finish on shutdown");
             assertTrue(release.isCompletedExceptionally(), "release waiter must finish on shutdown");
             assertEquals(initial + 1, disconnects.get());
+            assertTrue(onLoop.get(), "shutdown must deliver disconnect on the channel event loop");
 
             node.start();
             var pending = queries.acquire().toFuture();
@@ -122,7 +136,8 @@ class NodeClientShutdownNotificationTest {
         }
     }
 
-    private static DefaultChannelPromise delayedClose(Channel channel) {
+    private DefaultChannelPromise delayedClose(Channel channel) {
+        when(channel.eventLoop()).thenReturn(loop);
         var closed = new DefaultChannelPromise(channel, ImmediateEventExecutor.INSTANCE);
         when(channel.isActive()).thenReturn(true);
         when(channel.close()).thenReturn(success(channel));

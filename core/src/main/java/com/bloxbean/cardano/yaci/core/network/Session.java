@@ -5,12 +5,14 @@ import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgent;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
+import io.netty.util.concurrent.Future;
 import lombok.extern.slf4j.Slf4j;
 
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
@@ -233,26 +235,41 @@ class Session implements Disposable {
         if (showConnectionLog())
             log.info("Disposing the session !!!");
         try {
+            if (closing == null || closing.eventLoop().inEventLoop()) {
+                detachAgents(closing);
+            } else {
+                // Serialize shutdown with incoming responses, just like a peer close. Wait for query
+                // waiters and disconnect callbacks before allowing the client to reuse its agents.
+                Future<?> detached;
+                try {
+                    detached = closing.eventLoop().submit(() -> detachAgents(closing));
+                } catch (RejectedExecutionException e) {
+                    // A concurrent shutdown may have already terminated the loop.
+                    detachAgents(closing);
+                    return;
+                }
+                detached.syncUninterruptibly();
+            }
+        } finally {
+            if (closing != null) {
+                ChannelFuture closed = closing.close();
+                if (!closing.eventLoop().inEventLoop())
+                    closed.syncUninterruptibly();
+            }
+        }
+    }
+
+    private void detachAgents(Channel closing) {
+        try {
             if (closing != null) {
                 handshakeAgent.setChannel(null);
                 for (Agent agent: agents)
                     agent.setChannel(null);
             }
-            // Both a peer close and an explicit stop must finish this session's outstanding queries.
             for (Agent agent: agents)
                 agent.disconnected();
         } finally {
             agentsDetached.complete(null);
-            if (closing != null) {
-                try {
-                    closing.close().sync();
-                    if (showConnectionLog())
-                        log.info("Channel closed successfully");
-                } catch (InterruptedException e) {
-                    log.error("Interrupted while shutting down session", e);
-                    Thread.currentThread().interrupt();
-                }
-            }
         }
     }
 
