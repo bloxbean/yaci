@@ -221,6 +221,10 @@ The native-image `reflect-config.json` gains `KQueueServerDomainSocketChannel` a
   or one-element list, while the maximum pledge leverage uses null or a rational.
   The client reads the same 54 fields. Two cardano-node 11.3.0 responses in
   `core/src/test/resources/n2c/golden/node-11.3.0-dijkstra` pin the encoding over a live socket.
+- The CLI bundled with cardano-node 11.3.0 first sends `GetGenesisConfig`.
+  Providers serving the CLI supply the network's unwrapped Shelley genesis CBOR via
+  `LedgerSnapshot.genesisConfig(n2cVersion)`. V23 uses 15 fields and V24 uses 16.
+  Providers that omit it retain the unsupported-query behaviour.
 - The four missing client queries are added first (`CurrentEraQuery`, `InterpreterQuery`,
   `LedgerTipQuery`, `UtxoByTxInQuery`), so every server decoder and encoder has a client
   counterpart to round-trip against. The serializers gain their server-direction halves.

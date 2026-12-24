@@ -9,3 +9,7 @@ Negotiate N2C V23 or V24, acquire the volatile tip (8108 on protocol 7) and send
 on both versions. For pparams-leverage.hex start a fresh database with
 maxPledgeLeverage set to 25 and perasBootstrapRound set to null. This second
 capture on V24 exercises the opposite encodings of both optional fields.
+
+The bundled cardano-cli queries GetGenesisConfig before GetCurrentPParams.
+The two genesis files contain its MsgResult for 8203820082008207810b from
+the same node. The V23 payload has 15 fields and the V24 payload has 16.

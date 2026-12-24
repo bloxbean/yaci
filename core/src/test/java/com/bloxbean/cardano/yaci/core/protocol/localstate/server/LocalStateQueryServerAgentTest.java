@@ -25,6 +25,7 @@ import com.bloxbean.cardano.yaci.core.protocol.localstate.messages.MsgFailure;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.queries.ChainPointQuery;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.queries.CurrentEraQuery;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.queries.CurrentProtocolParamsQuery;
+import com.bloxbean.cardano.yaci.core.protocol.localstate.queries.GenesisConfigQuery;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.queries.SystemStartQuery;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.queries.SystemStartResult;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.queries.UtxoByTxInQuery;
@@ -540,10 +541,9 @@ class LocalStateQueryServerAgentTest {
     }
 
     private void checkDijkstraParams(String fixture, long version, boolean leverage) throws Exception {
-        String expected;
-        try (var in = getClass().getResourceAsStream("/n2c/golden/node-11.3.0-dijkstra/" + fixture)) {
-            expected = new String(in.readAllBytes(), StandardCharsets.US_ASCII).trim();
-        }
+        String expected = dijkstraFixture(fixture);
+        String genesis = dijkstraFixture(version == N2CVersionTableConstant.PROTOCOL_V23
+                ? "genesis23.hex" : "genesis24.hex");
         var data = new N2CVersionData(MAGIC, false);
         var query = new CurrentProtocolParamsQuery(Era.Dijkstra);
         var params = query.deserializeResult(new AcceptVersion(version, data),
@@ -564,14 +564,30 @@ class LocalStateQueryServerAgentTest {
         Path socket = start(StubProvider.serving(() -> new StubSnapshot() {
             @Override public Era currentEra() { return Era.Dijkstra; }
             @Override public ProtocolParamUpdate currentPParams() { return params; }
+            @Override public byte[] genesisConfig(long negotiated) {
+                return negotiated == version ? HexUtil.decodeHexString(genesis.substring(6)) : null;
+            }
         }));
         SocketChannel connection = rawHandshake(socket, new VersionTable(Map.of(version, data)));
         sendSegment(connection, 7, "8108");
         assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("8101");
+        sendSegment(connection, 7, "8203820082008207810b");
+        byte[] reply = readSegment(connection);
+        assertThat(HexUtil.encodeHexString(reply)).isEqualTo(genesis);
+        var config = new GenesisConfigQuery(Era.Dijkstra).deserializeResult(
+                new AcceptVersion(version, data), CborSerializationUtil.deserialize(reply));
+        assertThat(config.getSystemStartPicoSecondsOfDay()).isEqualTo(29_367_000_000_000_000L);
         sendSegment(connection, 7, "82038200820082078103");
         assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo(expected);
         sendSegment(connection, 7, "8203820082028101");
         assertThat(HexUtil.encodeHexString(readSegment(connection))).isEqualTo("820407");
+    }
+
+    private static String dijkstraFixture(String fixture) throws IOException {
+        String path = "/n2c/golden/node-11.3.0-dijkstra/" + fixture;
+        try (var in = LocalStateQueryServerAgentTest.class.getResourceAsStream(path)) {
+            return new String(in.readAllBytes(), StandardCharsets.US_ASCII).trim();
+        }
     }
 
     @Test

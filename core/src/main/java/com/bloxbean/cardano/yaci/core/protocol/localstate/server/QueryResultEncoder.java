@@ -44,16 +44,16 @@ public final class QueryResultEncoder {
      * Ogmios v7.0.0 sends (pinned by the golden transcript).
      *
      * @throws UnknownQueryException for a query this server does not answer against this snapshot: GetCurrentPParams
-     *                               before Conway
+     *                               before Conway or GetGenesisConfig without provider data
      */
-    public static byte[] encodeBytes(ServerQuery q, LedgerSnapshot s, AcceptVersion v) // NOSONAR java:S1172 the negotiated N2C version is part of the documented codec contract (ADR 0020), kept for version-dependent result encodings; callers already pass it
+    public static byte[] encodeBytes(ServerQuery q, LedgerSnapshot s, AcceptVersion v)
             throws UnknownQueryException {
         if (q instanceof ServerQuery.EraScoped eraScoped) {
             Era ledgerEra = s.currentEra();
             if (eraScoped.era() != ledgerEra) {
                 return eraMismatch(eraScoped.era(), ledgerEra);
             }
-            return concat(new byte[]{(byte) 0x81}, eraResult(eraScoped, s)); // QueryIfCurrent match: [result]
+            return concat(new byte[]{(byte) 0x81}, eraResult(eraScoped, s, v)); // QueryIfCurrent match: [result]
         }
         return switch (q) {
             case ServerQuery.SystemStart x -> cbor(systemStart(s.systemStart()));
@@ -65,10 +65,17 @@ public final class QueryResultEncoder {
         };
     }
 
-    private static byte[] eraResult(ServerQuery.EraScoped q, LedgerSnapshot s) throws UnknownQueryException {
+    private static byte[] eraResult(ServerQuery.EraScoped q, LedgerSnapshot s, AcceptVersion version)
+            throws UnknownQueryException {
         return switch (q) {
             // GetLedgerTip: the ledger's Point, [slot, hash] ([] at origin); golden conn 9
             case ServerQuery.LedgerTip x -> cbor(point(s.point()));
+            case ServerQuery.GenesisConfig _ -> {
+                byte[] genesis = s.genesisConfig(version.getVersionNumber());
+                if (genesis == null)
+                    throw new UnknownQueryException("GetGenesisConfig is unavailable for this version", null);
+                yield genesis;
+            }
             case ServerQuery.CurrentPParams(Era era) -> {
                 if (era != Era.Conway && era != Era.Dijkstra)
                     throw new UnknownQueryException("GetCurrentPParams is unavailable in " + era, null);

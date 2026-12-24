@@ -105,6 +105,7 @@ public final class ServerQueryDecoder {
             return switch (tag) {
                 case 0 -> new ServerQuery.LedgerTip(era);
                 case 3 -> new ServerQuery.CurrentPParams(era);
+                case 11 -> new ServerQuery.GenesisConfig(era);
                 default -> null;
             };
         }
