@@ -24,7 +24,8 @@ import java.util.function.Supplier;
 class Session implements Disposable {
     private final SocketAddressProvider socketAddressProvider;
     private final Bootstrap clientBootstrap;
-    private Channel activeChannel;
+    private volatile Channel activeChannel;
+    private volatile Thread detachingThread;
     private final AtomicBoolean shouldReconnect;
     private final AtomicBoolean disposed = new AtomicBoolean();
     private final CompletableFuture<Void> agentsDetached = new CompletableFuture<>();
@@ -266,6 +267,7 @@ class Session implements Disposable {
     }
 
     private void detachAgents(Channel closing) {
+        detachingThread = Thread.currentThread();
         try {
             if (closing != null) {
                 handshakeAgent.setChannel(null);
@@ -275,12 +277,21 @@ class Session implements Disposable {
             for (Agent agent: agents)
                 agent.disconnected();
         } finally {
+            detachingThread = null;
             agentsDetached.complete(null);
         }
     }
 
-    void whenAgentsDetached(Runnable action) {
-        agentsDetached.thenRun(action);
+    CompletableFuture<Void> whenAgentsDetached(Runnable action) {
+        return agentsDetached.thenRun(action);
+    }
+
+    void checkRestartAllowed() {
+        Channel channel = activeChannel;
+        // attach() also delivers onDisconnect, under this session's monitor before the channel is set.
+        if (Thread.holdsLock(this) || Thread.currentThread() == detachingThread
+                || (channel != null && channel.eventLoop().inEventLoop()))
+            throw new IllegalStateException("Restart the client from outside its event loop and disconnect callbacks");
     }
 
     public void disableReconnection() {

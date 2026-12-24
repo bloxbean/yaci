@@ -15,6 +15,8 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.net.SocketAddress;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
 
 @Slf4j
@@ -77,12 +79,15 @@ public abstract class NodeClient {
     }
 
     public void start() {
-        start(null);
+        start(null, null);
     }
 
-    private void start(Session previous) {
+    private void start(Session previous, EventLoopGroup restartGroup) {
         Session attempt;
         synchronized (this) {
+            // A shutdown or a new start while restartSession was waiting takes precedence.
+            if (restartGroup != null && (workerGroup != restartGroup || session != null))
+                return;
             if (previous != null && (session != previous || !previous.shouldReconnect()))
                 return;
             if (previous == null && session != null)
@@ -112,7 +117,7 @@ public abstract class NodeClient {
 
         // A failed start() also ends the reconnects that took over from its session: the caller is told that the
         // client did not start. A failed reconnect attempt ends only its own session.
-        if (!stopSession(attempt, !reconnect, config.isPropagateStartupFailure()) && reconnect)
+        if (stopSession(attempt, !reconnect, config.isPropagateStartupFailure()) == null && reconnect)
             return; // A retired attempt no longer owns the client.
         if (!reconnect && config.isPropagateStartupFailure())
             throw new NodeClientException("Failed to start node client", e);
@@ -171,14 +176,16 @@ public abstract class NodeClient {
     /**
      * Stops the current session if it is {@code expected}, or a reconnect that took over from it when
      * {@code orReplacement} is set. A null {@code expected} matches any session.
+     *
+     * @return completion of session release, or null if the expected session no longer owns the client
      */
-    private boolean stopSession(Session expected, boolean orReplacement, boolean shutdownGroup) {
+    private CompletableFuture<Void> stopSession(Session expected, boolean orReplacement, boolean shutdownGroup) {
         Session current;
         EventLoopGroup group;
         synchronized (this) {
             if (expected != null && session != expected
                     && !(orReplacement && session != null && session.sharesReconnectsWith(expected)))
-                return false;
+                return null;
             current = session;
             if (current != null)
                 current.disableReconnection();
@@ -190,14 +197,15 @@ public abstract class NodeClient {
             if (current != null) {
                 // Another close may already be notifying the shared agents. Keep them assigned
                 // to this session until those listeners have finished, including on a second shutdown.
-                current.whenAgentsDetached(() -> releaseSession(current));
+                var released = current.whenAgentsDetached(() -> releaseSession(current));
                 current.dispose();
+                return released;
             }
+            return CompletableFuture.completedFuture(null);
         } finally {
             if (group != null)
                 group.shutdownGracefully();
         }
-        return true;
     }
 
     private synchronized void releaseSession(Session retired) {
@@ -206,26 +214,42 @@ public abstract class NodeClient {
     }
 
     /**
-     * Stop the current session and start a new one. Do not call this, or {@link #shutdown()} followed by
-     * {@link #start()}, inside an agent's {@code onDisconnect}: the session is released only after those callbacks
-     * return, so {@link #start()} would throw {@link IllegalStateException}. Restart from another thread instead.
+     * Wait for all disconnect callbacks to finish before starting a fresh session. A concurrent shutdown
+     * cancels the pending restart. Delegate a restart from onDisconnect to another thread and let the
+     * callback return without waiting for that thread.
+     *
+     * @throws IllegalStateException if called from the connection event loop or a disconnect callback
      */
     public void restartSession() {
-        stopSession(null, false, false);
+        Session current;
+        EventLoopGroup group;
+        synchronized (this) {
+            current = session;
+            group = workerGroup;
+            if (current != null) {
+                current.checkRestartAllowed();
+                if (group == null)
+                    return; // Shutdown is already releasing this session.
+            }
+        }
+        if (current == null) {
+            start();
+            return;
+        }
 
-        // Session.dispose() now properly waits for channel closure
-        // Small delay to ensure any remaining event loop processing is complete
+        var released = stopSession(current, true, false);
+        if (released == null)
+            return;
         try {
-            Thread.sleep(100);
+            released.get();
         } catch (InterruptedException e) {
-            throw new RuntimeException(e);
+            Thread.currentThread().interrupt();
+            throw new NodeClientException("Interrupted while waiting for session release", e);
+        } catch (ExecutionException e) {
+            throw new NodeClientException("Failed to release session", e.getCause());
         }
-
-        for (var agent: agents) {
-            agent.reset();
-        }
-
-        start();
+        // Session.attach resets the agents once it owns them.
+        start(null, group);
     }
 
     /**
@@ -322,7 +346,7 @@ public abstract class NodeClient {
             } else {
                 log.warn("Trying to reconnect !!!");
             }
-            start(source); // does nothing if the client was shut down during the pause
+            start(source, null); // does nothing if the client was shut down during the pause
         }
 
         @Override

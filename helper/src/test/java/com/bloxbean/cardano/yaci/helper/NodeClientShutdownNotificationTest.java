@@ -2,7 +2,9 @@ package com.bloxbean.cardano.yaci.helper;
 
 import com.bloxbean.cardano.yaci.core.network.NodeClient;
 import com.bloxbean.cardano.yaci.core.network.NodeClientConfig;
+import com.bloxbean.cardano.yaci.core.network.TCPNodeClient;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgent;
+import com.bloxbean.cardano.yaci.core.protocol.handshake.util.N2NVersionTableConstant;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.LocalStateQueryAgent;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.LocalStateQueryListener;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.messages.MsgAcquire;
@@ -24,6 +26,7 @@ import java.net.SocketAddress;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -133,6 +136,83 @@ class NodeClientShutdownNotificationTest {
         } finally {
             finish.countDown();
             node.shutdown();
+        }
+    }
+
+    @Test
+    void restartWaitsForPeerDisconnectBeforeReusingAgents() throws Exception {
+        checkRestart(false, false);
+        checkRestart(true, false);
+    }
+
+    @Test
+    void shutdownCancelsRestartWaitingForPeerDisconnect() throws Exception {
+        checkRestart(true, true);
+    }
+
+    private void checkRestart(boolean autoReconnect, boolean shutdown) throws Exception {
+        try (var remote = new FakeRangePeer()) {
+            var config = NodeClientConfig.builder().autoReconnect(autoReconnect).propagateStartupFailure(true).build();
+            var handshake = new HandshakeAgent(N2NVersionTableConstant.v11AndAbove(FakeRangePeer.MAGIC));
+            var queries = new LocalStateQueryAgent();
+            var client = new TCPNodeClient("127.0.0.1", remote.port(), config, handshake, queries);
+            var entered = new CountDownLatch(1);
+            var finish = new CountDownLatch(1);
+            try {
+                client.start();
+                queries.addListener(new LocalStateQueryListener() {
+                    @Override public void onDisconnect() {
+                        entered.countDown();
+                        try {
+                            assertTrue(finish.await(5, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                    }
+                });
+                remote.dropConnections();
+                assertTrue(entered.await(3, TimeUnit.SECONDS));
+                var restart = CompletableFuture.runAsync(client::restartSession);
+                // The old fixed delay let start() run after 100 ms, while disconnect was still in progress.
+                assertThrows(TimeoutException.class, () -> restart.get(400, TimeUnit.MILLISECONDS));
+                assertEquals(1, remote.connections.get());
+                if (shutdown)
+                    client.shutdown();
+                finish.countDown();
+                restart.get(5, TimeUnit.SECONDS);
+                assertEquals(!shutdown, client.isRunning());
+                assertEquals(shutdown ? 1 : 2, remote.connections.get());
+            } finally {
+                finish.countDown();
+                client.shutdown();
+            }
+        }
+    }
+
+    @Test
+    void restartFromDisconnectFailsFastWithoutBlockingTheEventLoop() throws Exception {
+        var channel = mock(Channel.class);
+        var close = delayedClose(channel);
+        when(bootstrap.connect(peer)).thenReturn(success(channel));
+        var client = node();
+        var rejected = new AtomicBoolean();
+        try {
+            client.start();
+            agent.addListener(new LocalStateQueryListener() {
+                @Override public void onDisconnect() {
+                    try {
+                        client.restartSession();
+                    } catch (IllegalStateException expected) {
+                        rejected.set(true);
+                    }
+                }
+            });
+            loop.submit(() -> close.setSuccess()).get(3, TimeUnit.SECONDS);
+            assertTrue(rejected.get());
+            verify(bootstrap, times(1)).connect(peer);
+        } finally {
+            client.shutdown();
         }
     }
 
