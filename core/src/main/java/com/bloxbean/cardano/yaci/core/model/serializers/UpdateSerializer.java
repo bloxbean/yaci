@@ -149,6 +149,12 @@ public enum UpdateSerializer implements Serializer<Update> {
         if (maxBlock.isPresent())
             builder.maxBlockExMem(maxBlock.get().mem()).maxBlockExSteps(maxBlock.get().steps());
 
+        readDijkstraFields(builder, update);
+        return builder.build();
+    }
+
+    static void readDijkstraFields(ProtocolParamUpdate.ProtocolParamUpdateBuilder builder,
+                                   RawProtocolParamUpdate update) {
         builder.maxRefScriptSizePerBlock(orNull(update.maxRefScriptSizePerBlock()))
                 .maxRefScriptSizePerTx(orNull(update.maxRefScriptSizePerTx()))
                 .refScriptCostStride(orNull(update.refScriptCostStride()))
@@ -181,7 +187,6 @@ public enum UpdateSerializer implements Serializer<Update> {
         if (maxEndorserBlock.isPresent())
             builder.maxEndorserBlockExMem(maxEndorserBlock.get().mem())
                     .maxEndorserBlockExSteps(maxEndorserBlock.get().steps());
-        return builder.build();
     }
 
     private static Integer low32(OptionalLong value) {
@@ -330,6 +335,11 @@ public enum UpdateSerializer implements Serializer<Update> {
         // 33: minFeeRefScriptCostPerByte
         if (ppu.getMinFeeRefScriptCostPerByte() != null) map.put(cborUInt(33), serializeRational(ppu.getMinFeeRefScriptCostPerByte()));
 
+        putDijkstraFields(map, ppu);
+        return map;
+    }
+
+    static void putDijkstraFields(Map map, ProtocolParamUpdate ppu) {
         // 34-56: Dijkstra (experimental, as Dijkstra is not final). Words of 32 bits are written whole.
         putUInt(map, 34, ppu.getMaxRefScriptSizePerBlock());
         putUInt(map, 35, ppu.getMaxRefScriptSizePerTx());
@@ -359,8 +369,6 @@ public enum UpdateSerializer implements Serializer<Update> {
         if (ppu.getRefInputsCostPerMultiAssetPolicy() != null)
             cborMapPutBigUInt(map, 55, ppu.getRefInputsCostPerMultiAssetPolicy());
         if (ppu.getRefInputsCostPerDatumByte() != null) cborMapPutBigUInt(map, 56, ppu.getRefInputsCostPerDatumByte());
-
-        return map;
     }
 
     /** Ex-units, [mem, steps], when either is set; the other is then written as 0. */

@@ -5,6 +5,7 @@ import com.bloxbean.cardano.client.util.Tuple;
 import com.bloxbean.cardano.yaci.core.model.DrepVoteThresholds;
 import com.bloxbean.cardano.yaci.core.model.PoolVotingThresholds;
 import com.bloxbean.cardano.yaci.core.model.ProtocolParamUpdate;
+import com.bloxbean.cardano.yaci.core.model.serializers.DijkstraPParams;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.api.Era;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.api.EraQuery;
@@ -49,6 +50,9 @@ public class CurrentProtocolParamsQuery implements EraQuery<CurrentProtocolParam
     @Override
     public CurrentProtocolParamQueryResult deserializeResult(AcceptVersion protocolVersion, DataItem[] di) {
         List<DataItem> paramsDIList = ((Array) extractResultArray(di[0]).get(0)).getDataItems();
+
+        if (era == Era.Dijkstra)
+            return deserializeResult(di);
 
         if (protocolVersion.getVersionNumber() < PROTOCOL_V14 || protocolVersion.getVersionNumber() == PROTOCOL_V15) {
             return deserializeResultTillV13(di);
@@ -430,7 +434,7 @@ public class CurrentProtocolParamsQuery implements EraQuery<CurrentProtocolParam
             minFeeRefScriptCostPerByte = itemDI != null ? toNonNegativeInterval(itemDI) : null;
         }
 
-        ProtocolParamUpdate protocolParams = ProtocolParamUpdate.builder()
+        var builder = ProtocolParamUpdate.builder()
                 .minFeeA(minFeeA)
                 .minFeeB(minFeeB)
                 .maxBlockSize(maxBlockSize)
@@ -482,10 +486,11 @@ public class CurrentProtocolParamsQuery implements EraQuery<CurrentProtocolParam
                 .govActionDeposit(governanceActionDeposit)
                 .drepDeposit(drepDeposit)
                 .drepActivity(drepInactivityPeriod)
-                .minFeeRefScriptCostPerByte(minFeeRefScriptCostPerByte)
-                .build();
+                .minFeeRefScriptCostPerByte(minFeeRefScriptCostPerByte);
+        if (era == Era.Dijkstra)
+            DijkstraPParams.readInto(builder, paramsDIList);
 
-        return new CurrentProtocolParamQueryResult(protocolParams);
+        return new CurrentProtocolParamQueryResult(builder.build());
     }
 
     private Tuple<BigInteger, BigInteger> getExUnits(List<DataItem> exunits) {

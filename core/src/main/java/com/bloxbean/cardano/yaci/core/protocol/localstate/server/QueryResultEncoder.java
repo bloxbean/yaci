@@ -8,6 +8,7 @@ import co.nstant.in.cbor.model.Special;
 import co.nstant.in.cbor.model.UnicodeString;
 import co.nstant.in.cbor.model.UnsignedInteger;
 import com.bloxbean.cardano.client.transaction.spec.TransactionInput;
+import com.bloxbean.cardano.yaci.core.model.serializers.DijkstraPParams;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.AcceptVersion;
 import com.bloxbean.cardano.yaci.core.protocol.localstate.api.Era;
@@ -43,7 +44,7 @@ public final class QueryResultEncoder {
      * Ogmios v7.0.0 sends (pinned by the golden transcript).
      *
      * @throws UnknownQueryException for a query this server does not answer against this snapshot: GetCurrentPParams
-     *                               in an era other than Conway
+     *                               before Conway
      */
     public static byte[] encodeBytes(ServerQuery q, LedgerSnapshot s, AcceptVersion v) // NOSONAR java:S1172 the negotiated N2C version is part of the documented codec contract (ADR 0020), kept for version-dependent result encodings; callers already pass it
             throws UnknownQueryException {
@@ -65,13 +66,17 @@ public final class QueryResultEncoder {
     }
 
     private static byte[] eraResult(ServerQuery.EraScoped q, LedgerSnapshot s) throws UnknownQueryException {
-        if (q instanceof ServerQuery.CurrentPParams(Era era) && era != Era.Conway) {
-            throw new UnknownQueryException("GetCurrentPParams is served for Conway only, not " + era, null);
-        }
         return switch (q) {
             // GetLedgerTip: the ledger's Point, [slot, hash] ([] at origin); golden conn 9
             case ServerQuery.LedgerTip x -> cbor(point(s.point()));
-            case ServerQuery.CurrentPParams x -> ConwayPParamsEncoder.encode(s.currentPParams());
+            case ServerQuery.CurrentPParams(Era era) -> {
+                if (era != Era.Conway && era != Era.Dijkstra)
+                    throw new UnknownQueryException("GetCurrentPParams is unavailable in " + era, null);
+                var params = s.currentPParams();
+                Array fields = ConwayPParamsEncoder.fields(params);
+                if (era == Era.Dijkstra) DijkstraPParams.appendTo(fields, params);
+                yield CborSerializationUtil.serialize(fields, false);
+            }
             case ServerQuery.UtxoByTxIn x -> {
                 Map<TransactionInput, byte[]> asked = new TreeMap<>(ServerQuery.TX_IN_ORDER);
                 s.utxoByTxIn(x.inputs()).forEach((in, out) -> {

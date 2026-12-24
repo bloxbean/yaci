@@ -28,6 +28,7 @@ import java.net.UnixDomainSocketAddress;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
@@ -39,7 +40,7 @@ import java.util.function.Supplier;
 
 /**
  * A node-to-client (local) server on a Unix domain socket, the counterpart of cardano-node's {@code node.socket}.
- * A client such as Ogmios connects, negotiates an N2C version (V17 to V23) and then talks the local mini-protocols.
+ * A client such as Ogmios connects, negotiates an N2C version (V17 to V24) and then talks the local mini-protocols.
  * <p>
  * Unlike {@link NodeServer}, an instance keeps its own sessions, {@link #start()} returns once the socket is bound,
  * and an idle connection is never disconnected.
@@ -54,7 +55,8 @@ public class LocalNodeServer {
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
     private Channel serverChannel;
-    private boolean socketBound;
+    private Path bindDirectory;
+    private Object socketKey;
 
     public LocalNodeServer(Path socketPath, long networkMagic, N2CProviders providers) {
         this(socketPath, networkMagic, agents(Objects.requireNonNull(providers, "providers")));
@@ -86,7 +88,7 @@ public class LocalNodeServer {
      */
     public LocalNodeServer(Path socketPath, long networkMagic, Supplier<List<Agent<?>>> agentsPerConnection) {
         this.socketPath = Objects.requireNonNull(socketPath, "socketPath").toAbsolutePath();
-        this.versionTable = N2CVersionTableConstant.v17ToV23(networkMagic);
+        this.versionTable = N2CVersionTableConstant.v17ToV24(networkMagic);
         this.agentsPerConnection = Objects.requireNonNull(agentsPerConnection, "agentsPerConnection");
     }
 
@@ -125,14 +127,20 @@ public class LocalNodeServer {
                             }
                         }
                     });
-            ChannelFuture bound = bootstrap.bind(new DomainSocketAddress(socketPath.toFile())).syncUninterruptibly();
+            // Both native Netty transports unconditionally unlink their bind path on close.
+            // Keep that name private. Publishing a hard link also fails if another listener won the race.
+            bindDirectory = Files.createTempDirectory(socketPath.getParent(), ".");
+            Path boundPath = bindDirectory.resolve("s");
+            ChannelFuture bound = bootstrap.bind(new DomainSocketAddress(boundPath.toFile())).syncUninterruptibly();
             serverChannel = bound.channel();
-            socketBound = true;
+            Object key = Objects.requireNonNull(socketKey(boundPath), "socket file key");
+            Files.createLink(socketPath, boundPath);
+            socketKey = key;
             log.info("LocalNodeServer listening on {}", socketPath);
         } catch (Exception e) {
             // Netty rethrows a failed bind's IOException (NativeIoException) unchecked, so catch Exception, not
             // RuntimeException; the groups' threads are not daemons and would outlive the failed start
-            releaseGroups();
+            shutdown();
             throw new IllegalStateException("Cannot bind the N2C socket " + socketPath + ": " + e, e);
         }
     }
@@ -142,19 +150,27 @@ public class LocalNodeServer {
         for (NodeServerSession session : sessions.values()) {
             session.close();
         }
+        if (socketKey != null) {
+            try {
+                removeIfOwned(socketKey);
+            } catch (IOException e) {
+                log.warn("Could not remove the socket file {}: {}", socketPath, e.toString());
+            }
+            socketKey = null;
+        }
         if (serverChannel != null) {
             serverChannel.close().awaitUninterruptibly();
             serverChannel = null;
         }
         releaseGroups();
         sessions.clear();
-        if (socketBound) {
-            socketBound = false;
+        if (bindDirectory != null) {
             try {
-                Files.deleteIfExists(socketPath);
+                Files.deleteIfExists(bindDirectory);
             } catch (IOException e) {
-                log.warn("Could not remove the socket file {}: {}", socketPath, e.toString());
+                log.warn("Could not remove the bind directory {}: {}", bindDirectory, e.toString());
             }
+            bindDirectory = null;
         }
     }
 
@@ -193,11 +209,17 @@ public class LocalNodeServer {
         }
     }
 
-    private static boolean isOther(Path path) {
+    private static Object socketKey(Path path) throws IOException {
+        BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        return attrs.isOther() ? attrs.fileKey() : null;
+    }
+
+    private void removeIfOwned(Object key) throws IOException {
         try {
-            return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).isOther();
-        } catch (IOException e) {
-            throw new IllegalStateException("Cannot inspect " + path + ": " + e, e);
+            if (key.equals(socketKey(socketPath)))
+                Files.delete(socketPath);
+        } catch (NoSuchFileException ignored) {
+            // Already unlinked.
         }
     }
 
@@ -206,10 +228,15 @@ public class LocalNodeServer {
      * a socket nobody answers on; never a regular file or directory, and never the socket of a live server.
      */
     private void removeStaleSocket() {
-        if (!Files.exists(socketPath, LinkOption.NOFOLLOW_LINKS)) {
+        Object key;
+        try {
+            key = socketKey(socketPath);
+        } catch (NoSuchFileException missing) {
             return;
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot inspect " + socketPath, e);
         }
-        if (!isOther(socketPath)) {
+        if (key == null) {
             throw new IllegalStateException("Refusing to use " + socketPath
                     + " as the N2C socket: it exists and is not a socket");
         }
@@ -220,7 +247,7 @@ public class LocalNodeServer {
         } catch (ConnectException _) {
             log.info("Removing stale socket {}", socketPath);
             try {
-                Files.delete(socketPath);
+                removeIfOwned(key);
             } catch (IOException e) {
                 throw new IllegalStateException("Cannot remove the stale socket " + socketPath + ": " + e, e);
             }

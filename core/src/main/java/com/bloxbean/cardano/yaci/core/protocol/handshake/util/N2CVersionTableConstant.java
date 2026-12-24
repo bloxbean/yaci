@@ -32,6 +32,7 @@ public class N2CVersionTableConstant {
     public final static long PROTOCOL_V21 = 32789;
     public final static long PROTOCOL_V22 = 32790;
     public final static long PROTOCOL_V23 = 32791;
+    public final static long PROTOCOL_V24 = 32792;
 
     public static VersionTable v1AndAbove(long networkMagic) {
         OldN2CVersionData oldVersionData = new OldN2CVersionData(networkMagic);
@@ -61,6 +62,7 @@ public class N2CVersionTableConstant {
         versionTableMap.put(PROTOCOL_V21, versionData);
         versionTableMap.put(PROTOCOL_V22, versionData);
         versionTableMap.put(PROTOCOL_V23, versionData);
+        versionTableMap.put(PROTOCOL_V24, versionData);
 
         return new VersionTable(versionTableMap);
     }
@@ -81,6 +83,7 @@ public class N2CVersionTableConstant {
         versionTableMap.put(PROTOCOL_V21, versionData);
         versionTableMap.put(PROTOCOL_V22, versionData);
         versionTableMap.put(PROTOCOL_V23, versionData);
+        versionTableMap.put(PROTOCOL_V24, versionData);
 
         return new VersionTable(versionTableMap);
     }
@@ -89,8 +92,17 @@ public class N2CVersionTableConstant {
      * Version table for N2C V17 to V23 (what a current Ogmios proposes), all with {@code query=false}.
      */
     public static VersionTable v17ToV23(long networkMagic) {
+        return serverVersions(networkMagic, PROTOCOL_V23);
+    }
+
+    /** Includes both versions offered by cardano-node 11.3.0 and retains older Ogmios clients. */
+    public static VersionTable v17ToV24(long networkMagic) {
+        return serverVersions(networkMagic, PROTOCOL_V24);
+    }
+
+    private static VersionTable serverVersions(long networkMagic, long latest) {
         Map<Long, VersionData> versionTableMap = new HashMap<>();
-        for (long version = PROTOCOL_V17; version <= PROTOCOL_V23; version++) {
+        for (long version = PROTOCOL_V17; version <= latest; version++) {
             versionTableMap.put(version, new N2CVersionData(networkMagic, false));
         }
         return new VersionTable(versionTableMap);
