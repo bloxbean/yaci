@@ -13,6 +13,7 @@ import java.net.SocketAddress;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
@@ -30,6 +31,8 @@ class Session implements Disposable {
     private final HandshakeAgent handshakeAgent;
     private final Agent[] agents;
     private final NodeClientConfig config;
+    private final boolean replacement;
+    private volatile long attachedAtNanos;
 
     private SessionListener sessionListener;
 
@@ -48,6 +51,7 @@ class Session implements Disposable {
         this.clientBootstrap = clientBootstrap;
         this.config = config != null ? config : NodeClientConfig.defaultConfig();
         this.shouldReconnect = new AtomicBoolean(this.config.isAutoReconnect());
+        this.replacement = false;
 
         this.handshakeAgent = handshakeAgent;
         this.agents = agents;
@@ -59,6 +63,7 @@ class Session implements Disposable {
         this.clientBootstrap = clientBootstrap;
         this.config = previous.config;
         this.shouldReconnect = previous.shouldReconnect;
+        this.replacement = true;
         this.handshakeAgent = previous.handshakeAgent;
         this.agents = previous.agents;
     }
@@ -213,6 +218,7 @@ class Session implements Disposable {
         }
 
         activeChannel = channel;
+        attachedAtNanos = System.nanoTime();
 
         handshakeAgent.setChannel(activeChannel);
         for (Agent agent: agents) {
@@ -283,6 +289,25 @@ class Session implements Disposable {
 
     public boolean shouldReconnect() {
         return shouldReconnect.get();
+    }
+
+    /** Whether both sessions belong to the same {@code start()}: one is a reconnect that followed the other. */
+    boolean sharesReconnectsWith(Session other) {
+        return shouldReconnect == other.shouldReconnect;
+    }
+
+    /**
+     * Whether this session was itself a reconnect and closed within the retry delay. The first reconnect after a
+     * start or after a lasting session is immediate.
+     */
+    boolean isShortLivedReplacement() {
+        return replacement
+                && System.nanoTime() - attachedAtNanos < TimeUnit.MILLISECONDS.toNanos(config.getInitialRetryDelayMs());
+    }
+
+    /** Whether this reconnect attempt lost its connection and a later attempt takes over. */
+    private boolean isSuperseded() {
+        return replacement && disposed.get() && shouldReconnect.get();
     }
 
     private boolean shouldRetry(long retriesUsed) {
@@ -361,6 +386,10 @@ class Session implements Disposable {
     public void handshake() {
         //Handshake First
         while (!handshakeAgent.isDone()) {
+            // Only the caller of start() waits for whichever connection completes the shared handshake. A reconnect
+            // attempt ends with its own connection, else every failed one would leave a thread polling here.
+            if (isSuperseded())
+                return;
             // Only a deliberate end (shutdown or retire disable reconnection first) ends the wait: a session the peer
             // closed is disposed on the way to a reconnect, whose handshake completes the shared agent.
             if (disposed.get() && !shouldReconnect.get())
@@ -375,6 +404,8 @@ class Session implements Disposable {
             }
         }
 
+        if (isSuperseded())
+            return;
         requireAppOnlyConnection();
         if (handshakeAgent.isAppOnly() && !handshakeAgent.isHandshakeSuccessful()) {
             throw new IllegalStateException("App-only handshake was refused or invalid");
@@ -384,6 +415,10 @@ class Session implements Disposable {
     }
 
     private void requireAppOnlyConnection() {
+        // A reconnect attempt whose channel closed is about to be disposed and superseded. Failing it here would
+        // race that and could end the reconnects.
+        if (replacement && shouldReconnect.get())
+            return;
         if (handshakeAgent.isAppOnly() && !handshakeAgent.isChannelActive()) {
             throw new IllegalStateException("App-only connection closed before successful handshake");
         }

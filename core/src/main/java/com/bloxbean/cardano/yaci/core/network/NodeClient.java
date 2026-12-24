@@ -110,7 +110,9 @@ public abstract class NodeClient {
         if (e instanceof InterruptedException)
             Thread.currentThread().interrupt();
 
-        if (!stopSession(attempt, config.isPropagateStartupFailure()) && reconnect)
+        // A failed start() also ends the reconnects that took over from its session: the caller is told that the
+        // client did not start. A failed reconnect attempt ends only its own session.
+        if (!stopSession(attempt, !reconnect, config.isPropagateStartupFailure()) && reconnect)
             return; // A retired attempt no longer owns the client.
         if (!reconnect && config.isPropagateStartupFailure())
             throw new NodeClientException("Failed to start node client", e);
@@ -163,14 +165,19 @@ public abstract class NodeClient {
         if (showConnectionLog())
             log.info("Shutdown connection !!!");
 
-        stopSession(null, true);
+        stopSession(null, false, true);
     }
 
-    private boolean stopSession(Session expected, boolean shutdownGroup) {
+    /**
+     * Stops the current session if it is {@code expected}, or a reconnect that took over from it when
+     * {@code orReplacement} is set. A null {@code expected} matches any session.
+     */
+    private boolean stopSession(Session expected, boolean orReplacement, boolean shutdownGroup) {
         Session current;
         EventLoopGroup group;
         synchronized (this) {
-            if (expected != null && session != expected)
+            if (expected != null && session != expected
+                    && !(orReplacement && session != null && session.sharesReconnectsWith(expected)))
                 return false;
             current = session;
             if (current != null)
@@ -198,8 +205,13 @@ public abstract class NodeClient {
             session = null;
     }
 
+    /**
+     * Stop the current session and start a new one. Do not call this, or {@link #shutdown()} followed by
+     * {@link #start()}, inside an agent's {@code onDisconnect}: the session is released only after those callbacks
+     * return, so {@link #start()} would throw {@link IllegalStateException}. Restart from another thread instead.
+     */
     public void restartSession() {
-        stopSession(null, false);
+        stopSession(null, false, false);
 
         // Session.dispose() now properly waits for channel closure
         // Small delay to ensure any remaining event loop processing is complete
@@ -291,9 +303,26 @@ public abstract class NodeClient {
             if (source.shouldReconnect()) {
                 // Netty may complete closeFuture inside a handshake listener. Connecting and
                 // waiting for another handshake here would hold up that same event loop.
-                log.warn("Trying to reconnect !!!");
-                Thread.ofVirtual().name("yaci-reconnect").start(() -> start(source));
+                boolean pause = source.isShortLivedReplacement();
+                Thread.ofVirtual().name("yaci-reconnect").start(() -> reconnect(source, pause));
             }
+        }
+
+        private void reconnect(Session source, boolean pause) {
+            if (pause) {
+                // The peer accepts connections and drops them. Without a pause this would be a tight loop.
+                log.warn("Reconnected session closed early. Trying to reconnect after {} ms",
+                        config.getInitialRetryDelayMs());
+                try {
+                    Thread.sleep(config.getInitialRetryDelayMs());
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            } else {
+                log.warn("Trying to reconnect !!!");
+            }
+            start(source); // does nothing if the client was shut down during the pause
         }
 
         @Override
