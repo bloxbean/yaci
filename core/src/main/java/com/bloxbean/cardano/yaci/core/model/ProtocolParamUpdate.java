@@ -285,4 +285,8 @@ public class ProtocolParamUpdate {
                 minFeeRefScriptCostPerByte, null, null, null, null, null, null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null, null, null, null, null);
     }
+
+    // Javadoc must resolve the builder type in serializer signatures before Lombok generates its methods.
+    public static class ProtocolParamUpdateBuilder {
+    }
 }
