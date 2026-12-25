@@ -438,84 +438,77 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
             return;
         }
 
-        // Enhanced pipelining mode using strategy-based decisions
-        if (enhancedPipeliningEnabled && pipelineManager != null && intersact != null) {
-            PipelineManager.PipelineAction action = pipelineManager.getNextAction();
+        if (enhancedPipeliningEnabled && pipelineManager != null) {
+            sendPipelineRequests();
+        } else if (isPipelining) {
+            sendBatchRequests();
+        } else {
+            super.sendNextMessage();
+        }
+    }
 
-            if (log.isDebugEnabled()) {
-                log.debug("🎯 Pipeline action: {}", action);
-            }
+    private void sendPipelineRequests() {
+        PipelineManager.PipelineAction action = pipelineManager.getNextAction();
+        log.debug("🎯 Pipeline action: {}", action);
 
-            // First, handle collection if needed
-            if (action.shouldCollect() && outstandingRequests.get() > 0) {
-                // Just wait for responses, don't send new requests yet
-                if (log.isDebugEnabled()) {
-                    log.debug("📋 Collecting responses: {} outstanding", outstandingRequests.get());
-                }
-                return;
-            }
-
-            // Send requests based on action
-            if (action.shouldSendRequests()) {
-                int toSend = action.getRequestCount();
-                boolean isPipelined = action.getDecision() == PipelineDecision.PIPELINE ||
-                                    action.getDecision() == PipelineDecision.COLLECT_OR_PIPELINE;
-
-                for (int i = 0; i < toSend; i++) {
-                    RequestNext message = new RequestNext();
-                    writeMessage(message, () -> {
-                        sendRequest(message);
-                        if (isPipelined) {
-                            outstandingRequests.incrementAndGet();
-                        }
-                        pipelineManager.recordRequestSent(message, isPipelined);
-                    });
-                }
-
-                if (log.isDebugEnabled() && toSend > 0) {
-                    log.debug("📤 Sent {} {} requests (outstanding: {})",
-                             toSend, isPipelined ? "pipelined" : "sequential", outstandingRequests.get());
-                }
-            }
-
+        if (action.shouldCollect() && outstandingRequests.get() > 0) {
+            log.debug("📋 Collecting responses: {} outstanding", outstandingRequests.get());
+            return;
+        }
+        if (!action.shouldSendRequests()) {
             return;
         }
 
-        // Legacy sequential batch mode: send multiple RequestNext at once
-        if (isPipelining && intersact != null) {
-            var channel = getChannel();
-            if (channel == null || !channel.isActive())
-                return;
-
-            // A resume can refill the window before Netty completes earlier writes. Reserve
-            // capacity up front. A failed write closes the channel and reset clears the count.
-            int currentOutstanding = outstandingRequests.getAndAccumulate(batchSize, Math::max);
-            int toSend = batchSize - currentOutstanding;
-
-            if (log.isDebugEnabled())
-                log.debug("Current outstanding requests: {}, batch size: {}", currentOutstanding, batchSize);
-
-            if (toSend <= 0) {
-                log.debug("Batch full: {} outstanding requests", currentOutstanding);
-                return;
-            }
-
-            if (log.isDebugEnabled()) {
-                log.debug("Sending {} batch RequestNext messages (outstanding: {})", toSend, currentOutstanding);
-            }
-
-            // Send multiple RequestNext messages
-            for (int i = 0; i < toSend; i++) {
-                Message message = new RequestNext();
-                writeMessage(channel, message, () -> sendRequest(message));
-            }
-
-            if (log.isDebugEnabled())
-                log.info("Sent {} batch RequestNext messages, outstandingRequest: {}, batchSize: {}", toSend, outstandingRequests.get(), batchSize);
-        } else {
-            // Legacy sequential mode
-            super.sendNextMessage();
+        int toSend = action.getRequestCount();
+        boolean pipelined = action.getDecision() == PipelineDecision.PIPELINE ||
+                action.getDecision() == PipelineDecision.COLLECT_OR_PIPELINE;
+        for (int i = 0; i < toSend; i++) {
+            RequestNext message = new RequestNext();
+            writeMessage(message, () -> {
+                sendRequest(message);
+                if (pipelined) {
+                    outstandingRequests.incrementAndGet();
+                }
+                pipelineManager.recordRequestSent(message, pipelined);
+            });
         }
+
+        if (log.isDebugEnabled() && toSend > 0) {
+            log.debug("📤 Sent {} {} requests (outstanding: {})",
+                    toSend, pipelined ? "pipelined" : "sequential", outstandingRequests.get());
+        }
+    }
+
+    private void sendBatchRequests() {
+        var channel = getChannel();
+        if (channel == null || !channel.isActive())
+            return;
+
+        // A resume can refill the window before Netty completes earlier writes. Reserve
+        // capacity up front. A failed write closes the channel and reset clears the count.
+        int currentOutstanding = outstandingRequests.getAndAccumulate(batchSize, Math::max);
+        int toSend = batchSize - currentOutstanding;
+
+        if (log.isDebugEnabled())
+            log.debug("Current outstanding requests: {}, batch size: {}", currentOutstanding, batchSize);
+
+        if (toSend <= 0) {
+            log.debug("Batch full: {} outstanding requests", currentOutstanding);
+            return;
+        }
+
+        if (log.isDebugEnabled()) {
+            log.debug("Sending {} batch RequestNext messages (outstanding: {})", toSend, currentOutstanding);
+        }
+
+        // Send multiple RequestNext messages
+        for (int i = 0; i < toSend; i++) {
+            Message message = new RequestNext();
+            writeMessage(channel, message, () -> sendRequest(message));
+        }
+
+        if (log.isDebugEnabled())
+            log.info("Sent {} batch RequestNext messages, outstandingRequest: {}, batchSize: {}", toSend, outstandingRequests.get(), batchSize);
     }
 
     public void reset() {

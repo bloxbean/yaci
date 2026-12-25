@@ -288,5 +288,8 @@ public class ProtocolParamUpdate {
 
     // Javadoc must resolve the builder type in serializer signatures before Lombok generates its methods.
     public static class ProtocolParamUpdateBuilder {
+        ProtocolParamUpdateBuilder() {
+            // Keep the package-private constructor Lombok would generate.
+        }
     }
 }
