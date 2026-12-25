@@ -483,7 +483,13 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
 
         // Legacy sequential batch mode: send multiple RequestNext at once
         if (isPipelining && intersact != null) {
-            int currentOutstanding = outstandingRequests.get();
+            var channel = getChannel();
+            if (channel == null || !channel.isActive())
+                return;
+
+            // A resume can refill the window before Netty completes earlier writes. Reserve
+            // capacity up front. A failed write closes the channel and reset clears the count.
+            int currentOutstanding = outstandingRequests.getAndAccumulate(batchSize, Math::max);
             int toSend = batchSize - currentOutstanding;
 
             if (log.isDebugEnabled())
@@ -501,10 +507,7 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
             // Send multiple RequestNext messages
             for (int i = 0; i < toSend; i++) {
                 Message message = new RequestNext();
-                writeMessage(message, () -> {
-                    sendRequest(message);
-                    outstandingRequests.incrementAndGet();
-                });
+                writeMessage(channel, message, () -> sendRequest(message));
             }
 
             if (log.isDebugEnabled())

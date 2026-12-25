@@ -33,4 +33,22 @@ class ChainsyncAgentPipeliningTest {
 
         assertThat(channel.writtenMessageIds()).filteredOn(id -> id == REQUEST_NEXT).hasSize(BATCH_SIZE + 1);
     }
+
+    @Test
+    void refillCountsRequestsWhoseWritesHaveNotCompleted() {
+        Point point = new Point(100, "aa".repeat(32));
+        Tip tip = new Tip(new Point(200, "bb".repeat(32)), 200);
+        var channel = new ChainSyncServerAgentConcurrencyTest.StubChannel();
+        var agent = new ChainsyncAgent(new Point[]{point});
+        agent.enablePipelining(true);
+        agent.setChannel(channel);
+        agent.sendNextMessage();
+        agent.receiveResponse(new IntersectFound(point, tip));
+
+        channel.holdWriteCompletion();
+        agent.sendNextMessage();
+        agent.sendNextMessage(); // resume while the previous batch is still queued
+
+        assertThat(channel.writtenMessageIds()).filteredOn(id -> id == REQUEST_NEXT).hasSize(BATCH_SIZE);
+    }
 }
