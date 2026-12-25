@@ -18,7 +18,7 @@ cardano-ledger `4c43974d0e`.
 
 | Layer | Pinned to | Where in Yaci |
 | :--- | :--- | :--- |
-| Ledger CBOR: Dijkstra blocks, headers, transactions, EB references, EB transactions | **CCL `0.8.0-pre9-SNAPSHOT`** ledger-cbor (`gradle/libs.versions.toml`). It hashes a Leios header as blake2b-256(header_body ‖ raw KES signature), following cardano-ledger `40ab7c1582`. Pin a released `0.8.0-pre9` before release | Yaci maps CCL's views to its models; it has no ledger parser of its own (ADR 0016 D1) |
+| Ledger CBOR: Dijkstra blocks, headers, transactions, EB references, EB transactions | **CCL `0.8.0-pre9`** ledger-cbor (`gradle/libs.versions.toml`). It hashes a Leios header as blake2b-256(header_body ‖ raw KES signature), following cardano-ledger `40ab7c1582`. Pin a released `0.8.0-pre9` before release | Yaci maps CCL's views to its models; it has no ledger parser of its own (ADR 0016 D1) |
 | Header: `header_version_info` | same CCL | `HeaderBody.highestSupportedMajorVersion` and `HeaderBody.softwareTag` (null for other headers) |
 | N2N handshake | **V16**, 4-item version data, as on the Leios branches (Peras is V17 on ouroboros-network main and Leios). cardano-node 11.2.0 defines V16 with a fifth item, `perasSupport` | Offered on the side connection and on the one-connection path. If the peer cannot decode a version above V15, Yaci drops it and reconnects at once |
 | Mini-protocols `leios-notify` (18) and `leios-fetch` (19): from V16 the EB in `MsgLeiosBlock` is `#6.24`-wrapped (#259) and the `MsgLeiosBlockTxsRequest` bitmap is `{uint16 => 8-byte MSB-first window}` (#272) | LeiosFetch codec at ouroboros-consensus `9a86feeb` | core agents (ADR 0007); payloads are kept as the bytes received (ADR 0016 D2); the bitmap encoding follows the accepted version |
@@ -38,7 +38,6 @@ Open:
 
 - The WARN "An active channel is already attached to this agent" appears 6 times per full one-connection Musashi
   run. Cause not traced.
-- Pin a released CCL `0.8.0-pre9`.
 - The `BlockSync` one-connection path (ADR 0018 D10) and the parent lookup on the main connection (D4b) are done on
   branch `feat/leios-blocksync-one-connection`; D4c's side connection stays (owner decision).
 

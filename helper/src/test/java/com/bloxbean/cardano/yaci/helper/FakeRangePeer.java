@@ -92,6 +92,7 @@ final class FakeRangePeer implements AutoCloseable {
     final Set<String> missingBodies = ConcurrentHashMap.newKeySet();
     volatile RangeHook rangeHook;
     volatile Consumer<Received> onMessage;
+    volatile boolean delayRollForwardUntilRange;
     volatile java.util.function.Predicate<Received> holdRange;
     final AtomicInteger pipelined = new AtomicInteger();
     /** Connections closed by the peer when their handshake arrives, or right after accepting it. */
@@ -194,6 +195,7 @@ final class FakeRangePeer implements AutoCloseable {
         RangeTestBlock pointer;
         boolean rollBackFirst;
         Received heldRange;
+        Received pendingNext;
     }
 
     private void serve(Socket socket, int connection) {
@@ -250,6 +252,10 @@ final class FakeRangePeer implements AutoCloseable {
                     return false;
             }
             case 2 -> {
+                if (delayRollForwardUntilRange && message.tag() == 0 && !reader.rollBackFirst) {
+                    reader.pendingNext = message;
+                    return true;
+                }
                 var unreadable = unreadableChainSync;
                 if (unreadable != null && unreadable.test(message))
                     send(out, 2, new byte[]{(byte) 0x81, 0x09}); //tag 9: no ChainSync message
@@ -278,7 +284,11 @@ final class FakeRangePeer implements AutoCloseable {
                     reader.heldRange = message;
                     return true;
                 }
-                return blockFetch(message, out);
+                if (!blockFetch(message, out)) return false;
+                if (reader.pendingNext != null) {
+                    chainSync(reader.pendingNext, reader, out);
+                    reader.pendingNext = null;
+                }
             }
             case 4 -> {
                 // W49 TxSubmission2, independent of our codec. Request a window larger than ten.
