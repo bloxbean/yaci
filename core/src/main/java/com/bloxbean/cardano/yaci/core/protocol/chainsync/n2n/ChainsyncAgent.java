@@ -11,6 +11,7 @@ import com.bloxbean.cardano.yaci.core.protocol.Message;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.*;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.pipeline.*;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshkeState;
+import io.netty.channel.Channel;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.concurrent.atomic.AtomicInteger;
@@ -52,7 +53,7 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
 
     private boolean isPipelining = false;
     private int batchSize = 100;
-    private AtomicInteger outstandingRequests = new AtomicInteger(0);
+    private final AtomicInteger outstandingRequests = new AtomicInteger(0);
 
     // Enhanced pipeline management
     private PipelineManager pipelineManager;
@@ -484,9 +485,14 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
         if (channel == null || !channel.isActive())
             return;
 
-        // A resume can refill the window before Netty completes earlier writes. Reserve
-        // capacity up front. A failed write closes the channel and reset clears the count.
-        int currentOutstanding = outstandingRequests.getAndAccumulate(batchSize, Math::max);
+        // Session.attach resets the intersection before installing the new channel. Reserve
+        // under the same lock as reset and setChannel, then release it before writing to Netty.
+        int currentOutstanding;
+        synchronized (this) {
+            if (channel != getChannel() || intersact == null)
+                return;
+            currentOutstanding = outstandingRequests.getAndAccumulate(batchSize, Math::max);
+        }
         int toSend = batchSize - currentOutstanding;
 
         if (log.isDebugEnabled())
@@ -504,14 +510,21 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
         // Send multiple RequestNext messages
         for (int i = 0; i < toSend; i++) {
             Message message = new RequestNext();
-            writeMessage(channel, message, () -> sendRequest(message));
+            writeMessage(channel, message, () -> batchRequestSent(channel, message));
         }
 
         if (log.isDebugEnabled())
             log.info("Sent {} batch RequestNext messages, outstandingRequest: {}, batchSize: {}", toSend, outstandingRequests.get(), batchSize);
     }
 
-    public void reset() {
+    private synchronized void batchRequestSent(Channel channel, Message message) {
+        // A delayed success from the old channel must not move the new session to CanAwait.
+        if (channel == getChannel() && intersact != null)
+            sendRequest(message);
+    }
+
+    @Override
+    public synchronized void reset() {
         this.currentState = Idle;
         this.counter = 0;
         this.requestedPoint = null;
@@ -549,7 +562,7 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
         }
     }
 
-    public void reset(Point point) {
+    public synchronized void reset(Point point) {
         this.currentPoint = null;
         synchronized (recentPoints) {
             recentPoints.clear();
