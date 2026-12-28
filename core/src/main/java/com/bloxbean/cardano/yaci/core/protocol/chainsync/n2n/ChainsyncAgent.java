@@ -11,6 +11,7 @@ import com.bloxbean.cardano.yaci.core.protocol.Message;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.*;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.pipeline.*;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshkeState;
+import io.netty.channel.Channel;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.concurrent.atomic.AtomicInteger;
@@ -52,7 +53,7 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
 
     private boolean isPipelining = false;
     private int batchSize = 100;
-    private AtomicInteger outstandingRequests = new AtomicInteger(0);
+    private final AtomicInteger outstandingRequests = new AtomicInteger(0);
 
     // Enhanced pipeline management
     private PipelineManager pipelineManager;
@@ -438,84 +439,92 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
             return;
         }
 
-        // Enhanced pipelining mode using strategy-based decisions
-        if (enhancedPipeliningEnabled && pipelineManager != null && intersact != null) {
-            PipelineManager.PipelineAction action = pipelineManager.getNextAction();
-
-            if (log.isDebugEnabled()) {
-                log.debug("🎯 Pipeline action: {}", action);
-            }
-
-            // First, handle collection if needed
-            if (action.shouldCollect() && outstandingRequests.get() > 0) {
-                // Just wait for responses, don't send new requests yet
-                if (log.isDebugEnabled()) {
-                    log.debug("📋 Collecting responses: {} outstanding", outstandingRequests.get());
-                }
-                return;
-            }
-
-            // Send requests based on action
-            if (action.shouldSendRequests()) {
-                int toSend = action.getRequestCount();
-                boolean isPipelined = action.getDecision() == PipelineDecision.PIPELINE ||
-                                    action.getDecision() == PipelineDecision.COLLECT_OR_PIPELINE;
-
-                for (int i = 0; i < toSend; i++) {
-                    RequestNext message = new RequestNext();
-                    writeMessage(message, () -> {
-                        sendRequest(message);
-                        if (isPipelined) {
-                            outstandingRequests.incrementAndGet();
-                        }
-                        pipelineManager.recordRequestSent(message, isPipelined);
-                    });
-                }
-
-                if (log.isDebugEnabled() && toSend > 0) {
-                    log.debug("📤 Sent {} {} requests (outstanding: {})",
-                             toSend, isPipelined ? "pipelined" : "sequential", outstandingRequests.get());
-                }
-            }
-
-            return;
-        }
-
-        // Legacy sequential batch mode: send multiple RequestNext at once
-        if (isPipelining && intersact != null) {
-            int currentOutstanding = outstandingRequests.get();
-            int toSend = batchSize - currentOutstanding;
-
-            if (log.isDebugEnabled())
-                log.debug("Current outstanding requests: {}, batch size: {}", currentOutstanding, batchSize);
-
-            if (toSend <= 0) {
-                log.debug("Batch full: {} outstanding requests", currentOutstanding);
-                return;
-            }
-
-            if (log.isDebugEnabled()) {
-                log.debug("Sending {} batch RequestNext messages (outstanding: {})", toSend, currentOutstanding);
-            }
-
-            // Send multiple RequestNext messages
-            for (int i = 0; i < toSend; i++) {
-                Message message = new RequestNext();
-                writeMessage(message, () -> {
-                    sendRequest(message);
-                    outstandingRequests.incrementAndGet();
-                });
-            }
-
-            if (log.isDebugEnabled())
-                log.info("Sent {} batch RequestNext messages, outstandingRequest: {}, batchSize: {}", toSend, outstandingRequests.get(), batchSize);
+        if (enhancedPipeliningEnabled && pipelineManager != null) {
+            sendPipelineRequests();
+        } else if (isPipelining) {
+            sendBatchRequests();
         } else {
-            // Legacy sequential mode
             super.sendNextMessage();
         }
     }
 
-    public void reset() {
+    private void sendPipelineRequests() {
+        PipelineManager.PipelineAction action = pipelineManager.getNextAction();
+        log.debug("🎯 Pipeline action: {}", action);
+
+        if (action.shouldCollect() && outstandingRequests.get() > 0) {
+            log.debug("📋 Collecting responses: {} outstanding", outstandingRequests.get());
+            return;
+        }
+        if (!action.shouldSendRequests()) {
+            return;
+        }
+
+        int toSend = action.getRequestCount();
+        boolean pipelined = action.getDecision() == PipelineDecision.PIPELINE ||
+                action.getDecision() == PipelineDecision.COLLECT_OR_PIPELINE;
+        for (int i = 0; i < toSend; i++) {
+            RequestNext message = new RequestNext();
+            writeMessage(message, () -> {
+                sendRequest(message);
+                if (pipelined) {
+                    outstandingRequests.incrementAndGet();
+                }
+                pipelineManager.recordRequestSent(message, pipelined);
+            });
+        }
+
+        if (log.isDebugEnabled() && toSend > 0) {
+            log.debug("📤 Sent {} {} requests (outstanding: {})",
+                    toSend, pipelined ? "pipelined" : "sequential", outstandingRequests.get());
+        }
+    }
+
+    private void sendBatchRequests() {
+        var channel = getChannel();
+        if (channel == null || !channel.isActive())
+            return;
+
+        // Session.attach resets the intersection before installing the new channel. Reserve
+        // under the same lock as reset and setChannel, then release it before writing to Netty.
+        int currentOutstanding;
+        synchronized (this) {
+            if (channel != getChannel() || intersact == null)
+                return;
+            currentOutstanding = outstandingRequests.getAndAccumulate(batchSize, Math::max);
+        }
+        int toSend = batchSize - currentOutstanding;
+
+        if (log.isDebugEnabled())
+            log.debug("Current outstanding requests: {}, batch size: {}", currentOutstanding, batchSize);
+
+        if (toSend <= 0) {
+            log.debug("Batch full: {} outstanding requests", currentOutstanding);
+            return;
+        }
+
+        if (log.isDebugEnabled()) {
+            log.debug("Sending {} batch RequestNext messages (outstanding: {})", toSend, currentOutstanding);
+        }
+
+        // Send multiple RequestNext messages
+        for (int i = 0; i < toSend; i++) {
+            Message message = new RequestNext();
+            writeMessage(channel, message, () -> batchRequestSent(channel, message));
+        }
+
+        if (log.isDebugEnabled())
+            log.info("Sent {} batch RequestNext messages, outstandingRequest: {}, batchSize: {}", toSend, outstandingRequests.get(), batchSize);
+    }
+
+    private synchronized void batchRequestSent(Channel channel, Message message) {
+        // A delayed success from the old channel must not move the new session to CanAwait.
+        if (channel == getChannel() && intersact != null)
+            sendRequest(message);
+    }
+
+    @Override
+    public synchronized void reset() {
         this.currentState = Idle;
         this.counter = 0;
         this.requestedPoint = null;
@@ -553,7 +562,7 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
         }
     }
 
-    public void reset(Point point) {
+    public synchronized void reset(Point point) {
         this.currentPoint = null;
         synchronized (recentPoints) {
             recentPoints.clear();

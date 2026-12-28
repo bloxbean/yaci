@@ -29,7 +29,7 @@ use and maintain it.
 
 ## The 30-second orientation
 
-- **Parsing.** CCL `0.8.0-pre9-SNAPSHOT` reads all ledger CBOR (Dijkstra blocks, headers, transactions, EB references, EB
+- **Parsing.** CCL `0.8.0-pre9` reads all ledger CBOR (Dijkstra blocks, headers, transactions, EB references, EB
   transactions); Yaci maps it to its models. Yaci has no Dijkstra or Leios ledger parser of its own.
 - **Activation is by era, not by network.** A Dijkstra block whose header has `leiosCertInBody == true` certifies an
   endorser block (EB). Nothing else in Yaci looks at the network magic. On pre-Dijkstra networks (mainnet, preprod,

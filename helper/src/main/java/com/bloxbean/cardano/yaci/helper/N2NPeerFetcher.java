@@ -85,7 +85,7 @@ public class N2NPeerFetcher implements Fetcher<Block> {
 
     private volatile boolean firstTimeHandshake = true;
 
-    private boolean headersOnlyFetch = false;
+    private volatile boolean headersOnlyFetch;
 
     // Latest tip from the network
     private volatile Tip latestTip;
@@ -412,10 +412,7 @@ public class N2NPeerFetcher implements Fetcher<Block> {
                 block.getHeader().getHeaderBody().getSlot(),
                 block.getHeader().getHeaderBody().getBlockHash()
         );
-        if (leiosFetch != null) return;
-        chainSyncAgent.confirmBlock(fetchedPoint);
-
-        sendChainSyncMessage();
+        confirmFetchedBlock(fetchedPoint);
     }
 
     private void handleByronBlockFound(ByronMainBlock byronBlock) {
@@ -428,10 +425,7 @@ public class N2NPeerFetcher implements Fetcher<Block> {
                 byronBlock.getHeader().getBlockHash()
         );
 
-        if (leiosFetch != null) return;
-        chainSyncAgent.confirmBlock(fetchedPoint);
-
-        sendChainSyncMessage();
+        confirmFetchedBlock(fetchedPoint);
     }
 
     private void handleByronEbBlockFound(ByronEbBlock byronEbBlock) {
@@ -444,12 +438,17 @@ public class N2NPeerFetcher implements Fetcher<Block> {
                 absoluteSlot,
                 byronEbBlock.getHeader().getBlockHash()
         );
-        if (leiosFetch != null) return;
-        chainSyncAgent.confirmBlock(fetchedPoint);
-
-        sendChainSyncMessage();
+        confirmFetchedBlock(fetchedPoint);
     }
 
+
+    private void confirmFetchedBlock(Point point) {
+        // Header-only sync already confirmed the RollForward. A separate BlockFetch range
+        // must not release a second RequestNext or move the confirmed header cursor.
+        if (headersOnlyFetch || leiosFetch != null) return;
+        chainSyncAgent.confirmBlock(point);
+        sendChainSyncMessage();
+    }
 
     private void resetBlockFetchAgentAndFetchBlock(long slot, String hash) {
         if (log.isDebugEnabled()) {
@@ -594,6 +593,7 @@ public class N2NPeerFetcher implements Fetcher<Block> {
         if (!isRunning())
             throw new IllegalStateException("startSync() should be called after start()");
 
+        headersOnlyFetch = false;
         chainSyncAgent.enablePipelining(isPipelined);
         //This was missing earlier, so reset the chainSyncAgent to start from the given point
         chainSyncAgent.reset(from);

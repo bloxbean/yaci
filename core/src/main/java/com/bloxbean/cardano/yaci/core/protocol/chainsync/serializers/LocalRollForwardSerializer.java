@@ -53,8 +53,8 @@ public enum LocalRollForwardSerializer implements Serializer<LocalRollForward> {
 
     /**
      * Writes {@code [2, tag24(bstr(block)), tip]}, the form cardano-node sends, with the block copied byte-for-byte
-     * from {@link LocalRollForward#getRawBlock()} inside the tag: a block is served as stored, never decoded and
-     * re-encoded, so it stays byte-identical to what the producer signed and hashed.
+     * from {@code LocalRollForward.getRawBlock()} inside the tag. This preserves the bytes the producer signed
+     * and hashed.
      */
     @Override
     public byte[] serialize(LocalRollForward object) {

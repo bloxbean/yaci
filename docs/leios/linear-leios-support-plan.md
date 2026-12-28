@@ -10,7 +10,7 @@ described in [leios-usage-guide.md](leios-usage-guide.md). Against the plan belo
 
 | Plan item | Status |
 | :--- | :--- |
-| `Era.Dijkstra`, Dijkstra header and block decoding (Phase 1, backlog 1–6) | **Done, by CCL.** CCL `0.8.0-pre9-SNAPSHOT` parses all ledger CBOR; Yaci maps it to `Block`, `HeaderBody.ebAnnouncement`, `HeaderBody.leiosCertInBody`, `Block.leiosCertificate`, `Block.perasCertificate`, `SubTransaction`, `TopLevelGuard`. Yaci has no ledger parser of its own. |
+| `Era.Dijkstra`, Dijkstra header and block decoding (Phase 1, backlog 1–6) | **Done, by CCL.** CCL `0.8.0-pre9` parses all ledger CBOR; Yaci maps it to `Block`, `HeaderBody.ebAnnouncement`, `HeaderBody.leiosCertInBody`, `Block.leiosCertificate`, `Block.perasCertificate`, `SubTransaction`, `TopLevelGuard`. Yaci has no ledger parser of its own. |
 | A prototype feature flag (backlog 2) | **Dropped.** Leios activates by era (`leiosCertInBody == true`), not by flag or network magic. On pre-Dijkstra networks no EB is fetched, but `BlockSync` and `BlockRangeSync` use one connection by default (ADR 0018). |
 | Native EB and vote models (Phase 2) | **Not in Yaci.** EB references and EB transactions are read by CCL and used only to complete blocks. Votes are not parsed. |
 | Ledger-effective transaction view (Phase 2) | **Done.** `BlockSync` and `BlockRangeSync` deliver a certifying block through `onBlock` with the EB's transactions first, and set `Block.leiosEndorserBlock` (`LeiosEndorserBlockRef`). Other fetchers deliver blocks as received. |
